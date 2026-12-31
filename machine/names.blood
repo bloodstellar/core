@@ -1,0 +1,52 @@
+namespace stellar.machine
+
+// how long an address is before it is a text, and as one
+const PLAIN_ADDRESS: u64 = 35
+const PLAIN_TEXT: u64 = 56
+const NUMBERED_ADDRESS: u64 = 43
+const NUMBERED_TEXT: u64 = 69
+
+/// Makes addresses texts, and texts addresses.
+fn Host.on_name(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .AddressToStrkey | .MuxedAddressToStrkey => h.name_of(a[0])?,
+    _ => h.address_named(a[0], import == .StrkeyToMuxedAddress)?,
+  }
+}
+
+fn Host.name_of(mut h: Host, v: u64) -> u64 fails { Fault } {
+  if !is_object(v) { fail BAD_TYPE }
+  h.vs.b.visit(1)?
+  if type_of(v) != ADDRESS_OBJECT && type_of(v) != MUXED_OBJECT { fail BAD_TYPE }
+  h.vs.b.pay_list(LIST, 1, if type_of(v) == ADDRESS_OBJECT { PLAIN_ADDRESS + PLAIN_TEXT } else { NUMBERED_ADDRESS + NUMBERED_TEXT })?
+  let .Address(address) = h.vs.one(v)? else { fail .Of(.Object(.InternalError)) }
+  let key: stellar.strkey.Key = match address {
+    .Account(.PublicKeyTypeEd25519(key)) => .Account(key),
+    .Contract(id) => .Contract(id),
+    .MuxedAccount(both) => .MuxedAccount { key: both.ed25519, id: both.id },
+    .MuxedContract(both) => .MuxedContract { contract: both.contract_id, id: both.id },
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.add(STRING_OBJECT, .One(.String(std.bytes.of_str(stellar.strkey.show(key)))))?
+}
+
+fn Host.address_named(mut h: Host, v: u64, can_be_numbered: bool) -> u64 fails { Fault } {
+  if !is_object(v) { fail BAD_TYPE }
+  h.vs.b.visit(1)?
+  if type_of(v) != BYTES_OBJECT && type_of(v) != STRING_OBJECT { fail BAD_TYPE }
+  let text = bytes_in(h.vs.things, v)?
+  let is_numbered = can_be_numbered && text.len() == NUMBERED_TEXT
+  if text.len() != PLAIN_TEXT && !is_numbered { fail BAD_VALUE }
+  h.vs.b.pay_list(LIST, 1, text.len())?
+  h.vs.b.pay_list(LIST, 1, 2 * (if is_numbered { NUMBERED_ADDRESS } else { PLAIN_ADDRESS }))?
+  let .Some(text) = (try std.text.from_utf8(text.to_vec())).ok() else { fail BAD_VALUE }
+  let .Some(key) = stellar.strkey.read(text) else { fail BAD_VALUE }
+  match key {
+    .Account(key) => h.vs.add(ADDRESS_OBJECT, .One(.Address(.Account(.PublicKeyTypeEd25519(key)))))?,
+    .Contract(id) => h.vs.add(ADDRESS_OBJECT, .One(.Address(.Contract(id))))?,
+    .MuxedAccount { key: ed25519, id } => h.vs.add(MUXED_OBJECT, .One(.Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id, ed25519 }))))?,
+    .MuxedContract { contract: contract_id, id } => h.vs.add(MUXED_OBJECT, .One(.Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id }))))?,
+    _ => { fail BAD_VALUE },
+  }
+}

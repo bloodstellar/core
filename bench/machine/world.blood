@@ -6,9 +6,11 @@ struct Case {
   header: stellar.xdr.LedgerHeader
   tx: stellar.apply.Tx
   scene: stellar.apply.Scene
-  code: Vec<u8>
+  codes: Vec<Vec<u8>>
+  steps: Vec<str> = []
   // if the network has made the code ready before
   is_ready: bool
+  most: u32
 }
 
 /// A network of today, and a transaction on it that does nothing yet.
@@ -47,7 +49,7 @@ fn Dice.data(mut d: Dice, contract: stellar.xdr.ScAddress, key: stellar.xdr.ScVa
   Entry { key: .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: key.clone(), durability }), data, is_writable }
 }
 
-const FUNCTIONS: [(str, u64); 24] = [
+const WANTED: [(str, u64); 24] = [
   ("put", 3), ("put", 3), ("has", 2), ("get", 2), ("get", 2), ("cycle", 3), ("cycle", 3), ("swap", 3), ("swap", 3), ("echo", 1), ("odd_put", 0),
   ("odd_get", 1), ("give", 0), ("give_one", 1), ("narrow", 0), ("nothing", 0), ("slim", 1), ("divide", 0), ("deep", 0), ("grow", 3), ("grow", 3),
   ("a_name_longer_than_nine", 1), ("cycle", 3), ("put", 3),
@@ -57,11 +59,16 @@ const RARE: [(str, u64); 9] = [
 ]
 
 fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
-  let code = d.probe()
-  let hash = std.crypto.sha256(code)
   let contract: stellar.xdr.ScAddress = .Contract(d.hash())
   let pool: Vec<stellar.xdr.ScVal> = []
   for _ in 0..3 { pool.push(d.value(d.below(3))) }
+  let other: stellar.xdr.ScAddress = .Contract(d.hash())
+  if d.often(40) {
+    pool[1] = .Vec(.Some([pool[0].clone(), .Address(other), pool[2].clone()]))
+    pool[0] = .Address(other)
+  }
+  let (code, steps) = d.probe(pool)
+  let hash = std.crypto.sha256(code)
 
   let entries: Vec<Entry> = []
   let storage: Option<Vec<stellar.xdr.ScMapEntry>> = .None
@@ -92,11 +99,67 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     }
   }
   for _ in 0..d.below(4) { entries.push(d.other_entry()) }
+  // another contract, that does the same
+  if d.often(80) { entries.push(d.data(other, .LedgerKeyContractInstance, .Persistent, .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm(hash), storage: .None })), d.often(50))) }
+  let is_mix = d.often(70)
+  let (name, wanted): (str, u64) = if is_mix {
+    ("mix", PARAMS)
+  } else {
+    let (name, wanted) = if d.often(94) { WANTED[d.below(WANTED.len())] } else { RARE[d.below(RARE.len())] }
+    (name.clone(), wanted)
+  }
+  let args: Vec<stellar.xdr.ScVal> = []
+  for i in 0..wanted {
+    if is_mix {
+      args.push(if d.often(99) { pool[i].clone() } else { d.value(2) })
+    } else if i > 0 && i + 1 == wanted {
+      args.push(.U32((if d.often(97) { d.below(3) } else { 3 }).to_u32()))
+    } else {
+      args.push(if d.often(75) { pool[d.below(3)].clone() } else { d.value(2) })
+    }
+  }
+  if d.below(60) == 0 { args.push(.Void) }
+  if d.below(400) == 0 { args = Vec.filled(33, .Void) }
+  let ask: stellar.xdr.HostFunction = .InvokeContract(stellar.xdr.InvokeContractArgs {
+    contract_address: if d.below(100) == 0 { d.address() } else { contract },
+    function_name: std.bytes.of_str(name),
+    args,
+  })
+  // counting with points takes much more than all else
+  let most: u32 = if is_mix && has_points(steps) && d.often(97) { 400_000_000 } else { 8_000_000 }
+  d.finish(net, move entries, ask, [], [code], if is_mix { steps } else { [] }, most)?
+}
+
+/// Makes a call out of what is asked for and what the ledger has.
+// ledgers where counting lifetimes may go wrong, and one like those of today
+const SEQUENCES: [u32; 9] = [0, 1, 60_000_000, 2_147_483_647, 2_147_483_648, std.u32.MAX - 5_000, std.u32.MAX - 11, std.u32.MAX - 1, std.u32.MAX]
+
+fn Dice.finish(
+  mut d: Dice,
+  net: Network,
+  move entries: Vec<Entry>,
+  ask: stellar.xdr.HostFunction,
+  auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
+  codes: Vec<Vec<u8>>,
+  steps: Vec<str>,
+  most: u32,
+) -> Case fails { stellar.xdr.Error } {
+  // the network turns away what names an entry twice
+  let seen: Set<Vec<u8>> = Set.new()
+  let kept: Vec<Entry> = []
+  for entry in entries {
+    let wire: Vec<u8> = []
+    stellar.xdr.LedgerKey.write(entry.key, mut wire)?
+    if seen.insert(wire) { kept.push(entry.clone()) }
+  }
+  entries = kept
   for i in 1..entries.len() {
     let other = d.below(i + 1)
     entries.swap(i, other)
   }
 
+  let header = net.header.clone()
+  if d.often(20) { header.ledger_seq = SEQUENCES[d.below(SEQUENCES.len())] }
   let read_only: Vec<stellar.xdr.LedgerKey> = []
   let read_write: Vec<stellar.xdr.LedgerKey> = []
   let held: Vec<stellar.apply.Held> = []
@@ -110,54 +173,48 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
       } else {
         read_only.push(entry.key.clone())
       }
-      held.push(d.held(entry, net.header.ledger_seq)?)
+      held.push(d.held(entry, header.ledger_seq)?)
     }
   }
 
-  let (name, wanted) = if d.often(94) { FUNCTIONS[d.below(FUNCTIONS.len())] } else { RARE[d.below(RARE.len())] }
-  let args: Vec<stellar.xdr.ScVal> = []
-  for i in 0..wanted {
-    if i > 0 && i + 1 == wanted {
-      args.push(.U32((if d.often(97) { d.below(3) } else { 3 }).to_u32()))
-    } else {
-      args.push(if d.often(75) { pool[d.below(3)].clone() } else { d.value(2) })
-    }
-  }
-  if d.below(60) == 0 { args.push(.Void) }
-  if d.below(400) == 0 { args = Vec.filled(33, .Void) }
-  let ask = stellar.xdr.InvokeContractArgs {
-    contract_address: if d.below(100) == 0 { d.address() } else { contract },
-    function_name: std.bytes.of_str(name),
-    args,
-  }
   let resources = stellar.xdr.SorobanResources {
     footprint: stellar.xdr.LedgerFootprint { read_only, read_write },
-    instructions: 8_000_000,
+    instructions: most,
     disk_read_bytes: 0,
     write_bytes: 0,
   }
   let tx = net.tx.clone()
   tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
-  tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth: [] }) }]
+  tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: ask.clone(), auth: auth.clone() }) }]
   let terms = net.terms.clone()
+  if d.often(20) { header.scp_value.close_time = d.number() }
   if d.often(40) { d.change_terms(mut terms) }
   Case {
     terms,
-    header: net.header.clone(),
+    header,
     tx,
     scene: stellar.apply.Scene { network: [7; 32], source: .PublicKeyTypeEd25519([1; 32]), seed: d.hash(), held, restored },
-    code,
+    codes: codes.clone(),
+    steps: steps.clone(),
     is_ready: d.often(75),
+    most,
   }
+}
+
+fn has_points(steps: Vec<str>) -> bool {
+  for step in steps { if step.starts_with("c.") { return true } }
+  false
 }
 
 /// Another network, that keeps things for another time and has other prices.
 fn Dice.change_terms(mut d: Dice, mut terms: stellar.apply.Terms) {
   let s = terms.settings.archival
   let times: [u32; 6] = [0, 1, 7, 4_096, 5_000_000, std.u32.MAX]
+  let longest: [u32; 6] = [0, 1, 2, 5_000, 500_000, std.u32.MAX]
   terms.settings.archival = stellar.xdr.StateArchivalSettings {
     min_temporary_ttl: times[d.below(6)],
     min_persistent_ttl: times[if d.often(95) { 1 + d.below(4) } else { d.below(6) }],
+    max_entry_ttl: if d.often(20) { longest[d.below(6)] } else { s.max_entry_ttl },
     persistent_rent_rate_denominator: d.fee(),
     temp_rent_rate_denominator: d.fee(),
     ..s
@@ -180,9 +237,10 @@ fn Dice.fee(mut d: Dice) -> i64 {
 fn Dice.change_prices(mut d: Dice, wire: [u8]) -> Vec<u8> {
   let out: Vec<u8> = wire.to_vec()
   // every price is three numbers of 4, 8 and 8 bytes
-  for _ in 0..d.below(12) {
-    let at = 4 + d.below(43) * 20
-    let (base, slope) = if d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
+  let is_all = d.often(20)
+  for _ in 0..if is_all { 4 * KINDS } else { d.below(12) } {
+    let at = 4 + d.below(KINDS) * 20
+    let (base, slope) = if !is_all && d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
     let entry: Vec<u8> = []
     stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: base.to_i64(), linear_term: slope.to_i64() }, mut entry)
     let _ = std.slice.copy_from(mut out.slice_mut(at, at + 20), entry)
@@ -233,7 +291,7 @@ fn Dice.held(mut d: Dice, entry: Entry, sequence: u32) -> stellar.apply.Held fai
   stellar.xdr.LedgerEntry.write(stellar.xdr.LedgerEntry { last_modified_ledger_seq: d.below(1_000).to_u32(), data: data.clone(), ext }, mut raw)?
   if !lasts(entry.key) { return stellar.apply.Held { entry: raw, name } }
   let size = raw.len() + d.below(100)
-  let live_until = if d.below(300) == 0 { sequence - 1 } else { sequence + [0u32, 1, 10, 4_000, 3_000_000][d.below(5)] }
+  let live_until = if d.slips(300) { sequence.saturating_sub(1) } else { sequence.saturating_add([0u32, 1, 10, 4_000, 3_000_000][d.below(5)]) }
   stellar.apply.Held { entry: raw, name, live_until, size: (if d.often(30) { size / 2 } else { size }).to_u32() }
 }
 

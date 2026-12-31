@@ -1,0 +1,71 @@
+namespace stellar.machine
+
+// How an account that is not a contract allows something: with signatures of keys that it has named.
+
+const BAD_SIGNATURE: Fault = .Of(.Contract(5))
+const MOST_SIGNATURES: u64 = 20
+const ACCOUNT: u64 = 216
+const ACCOUNT_SIGNER: u64 = 72
+const SPONSOR: u64 = 33
+
+fn Host.check_account(mut h: Host, key: [u8; 32], payload: u64, signature: u64) fails { Fault } {
+  need_type(signature, VEC_OBJECT)?
+  h.vs.b.visit(2)?
+  let n = h.vs.list(signature)?.len()
+  if n > MOST_SIGNATURES || n == 0 { fail BAD_SIGNATURE }
+  let account = h.account(key)?
+  let last: Option<u64> = .None
+  let weight: u32 = 0
+  for i in 0..n {
+    let item = h.vs.item_of(signature, i)?
+    let f = h.vs.fields(item, ["public_key", "signature"])?
+    h.vs.need_bytes(f[0], HASH)?
+    h.vs.need_bytes(f[1], 2 * HASH)?
+    if last is .Some(before) {
+      h.vs.b.visit(4)?
+      if !(h.vs.order_inside(before, f[0])? is .Less) { fail BAD_SIGNATURE }
+    }
+    h.vs.b.visit(3)?
+    h.vs.verify_ed25519(f[0], payload, f[1])?
+    h.vs.b.visit(1)?
+    h.vs.b.pay(COPY, HASH)?
+    let at: u64 = 0
+    let signer = stellar.xdr.read_array32(h.vs.bytes(f[0])?, mut at) catch { _ => fail OTHER_SIZE }
+    h.vs.b.pay(COPY, HASH)?
+    let own = weight_of(account, signer)
+    if own == 0 { fail BAD_SIGNATURE }
+    weight += own
+    last = .Some(f[0])
+  }
+  if weight < account.thresholds[2].to_u32() { fail BAD_SIGNATURE }
+}
+
+/// How much a key counts for an account.
+fn weight_of(account: stellar.xdr.AccountEntry, key: [u8; 32]) -> u32 {
+  let .PublicKeyTypeEd25519(own) = account.account_id
+  if own == key { return account.thresholds[0].to_u32() }
+  for signer in account.signers { if signer.key is .Ed25519(other) && other == key { return std.num.min(signer.weight, 255) } }
+  0
+}
+
+fn Host.account(mut h: Host, key: [u8; 32]) -> stellar.xdr.AccountEntry fails { Fault } {
+  let name = h.vs.b.account_key(key)?
+  let at = h.store.get(mut h.vs.b, name)?
+  h.account_at(at)?
+}
+
+/// Pays for a copy of an account that has been found.
+fn Host.account_at(mut h: Host, at: u64) -> stellar.xdr.AccountEntry fails { Fault } {
+  let .Account(account) = h.store.entry(at)?.data else { fail HOST_FAILED }
+  h.vs.b.pay(COPY, ACCOUNT)?
+  h.vs.b.pay_items(1, account.home_domain.len())?
+  h.vs.b.pay_items(ACCOUNT_SIGNER, account.signers.len())?
+  for signer in account.signers { if signer.key is .Ed25519SignedPayload(signed) { h.vs.b.pay_items(1, signed.payload.len())? } }
+  if account.ext is .V1(first) && first.ext is .V2(second) { h.vs.b.pay_items(SPONSOR, second.signer_sponsoring_i_ds.len())? }
+  account.clone()
+}
+
+fn Budget.account_key(mut b: Budget, key: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } {
+  b.pay(ALLOC, KEY)?
+  .Account(stellar.xdr.LedgerKeyAccount { account_id: .PublicKeyTypeEd25519(key) })
+}

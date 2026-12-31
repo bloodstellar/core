@@ -1,0 +1,1 @@
+Package { name: "stellar.lattice", version: "0.1.0", caps: [] }

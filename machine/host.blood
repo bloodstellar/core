@@ -1,34 +1,30 @@
 namespace stellar.machine
 
-/// The functions of the host that are here.
-@derive(Copy, Eq)
-enum Import { Put, Has, Get, Unknown }
-
 /// What a running contract deals with.
 struct Host {
   vs: Values
   store: Store
-  contract: [u8; 32]
-  imports: Vec<Import> = []
-  // what the contract calls its objects by
-  handles: Vec<u64> = []
-  // the data in the entry of the contract itself, as it is in the ledger and as the contract sees it
-  kept: Option<Vec<stellar.xdr.ScMapEntry>> = .None
-  own: Option<Vec<Pair>> = .None
-  own_changed: bool = false
+  // what runs now, and all that waits for it
+  frame: Frame = Frame {}
+  callers: Vec<Frame> = []
+  auth: Auth
+  now: Now
+  events: Vec<Event> = []
   // until when new entries last
   temporary_until: Option<u32>
   persistent_until: u32
   // what the contract was last told that it may use
   given: u64 = 0
-  // memory that is given back when the contract is done
-  memory: u64 = 0
   fault: Option<Fault> = .None
+  source: Stream
 }
 
-impl stellar.engine.Env for Host {
-  fn call(mut host: Host, function: u64, args: [u64], mut _memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
-    host.dispatch(host.imports[function], args, mut fuel) catch {
+// how many functions the table of a contract may have
+const MOST_ITEMS: u64 = 1_000
+
+impl stellar.engine.Env<Shop> for Host {
+  fn call(mut host: Host, shop: Shop, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
+    host.dispatch(shop, FUNCTIONS[host.frame.imports[function]], args, mut memory, mut fuel) catch {
       fault => {
         host.fault = .Some(fault)
         fail .Host
@@ -42,32 +38,53 @@ impl stellar.engine.Env for Host {
     // a contract that asks for too much ends here, it is not told that there is no more
     if more > b.most_memory.saturating_sub(b.memory) || to > most { return .Limited }
     if (try host.vs.b.pay(ALLOC, more)) is .Err(_) { return .Limited }
-    host.memory = host.memory.saturating_add(host.vs.b.memory_of(ALLOC, more))
+    host.frame.memory = host.frame.memory.saturating_add(host.vs.b.memory_of(ALLOC, more))
     .Allowed
   }
+
+  fn has_room(_host: Host, items: u64) -> bool { items <= MOST_ITEMS }
 }
 
-fn Host.settle(mut h: Host, fuel: u64) fails { Fault } { h.vs.b.pay_for(WASM, h.given - fuel, 0)? }
+/// Pays for what a contract has used of what it was given.
+fn Host.settle(mut h: Host, fuel: u64) fails { Fault } {
+  h.vs.b.pay_for(WASM, h.given - fuel, 0)?
+  h.given = 0
+}
 
-fn Host.dispatch(mut h: Host, import: Import, args: [u64], mut fuel: u64) -> u64 fails { Fault } {
+fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Fault } {
   h.settle(fuel)?
   // from here on the contract itself uses nothing, even if this fails
-  h.given = 0
   fuel = 0
   h.vs.b.pay(DISPATCH, 0)?
-  let key = h.seen(args[0])?
-  let result = match import {
-    .Put => {
-      let val = h.seen(args[1])?
-      h.put(key, val, place_of(args[2])?)?
-      VOID
-    },
-    .Has => if h.has(key, place_of(args[1])?)? { TRUE } else { FALSE },
-    .Get => h.get(key, place_of(args[1])?)?,
-    .Unknown => { fail .Unable(.Import) },
+  let letters = std.bytes.of_str(f.takes)
+  let real: [u64; 10] = [0; 10]
+  for i in 0..args.len() { real[i] = if letters[i] == PLAIN { args[i] } else { h.seen(args[i], letters[i])? } }
+  let a = real[0..args.len()]
+  let result = match f.part {
+    .Context => h.on_context(f.import, a)?,
+    .Calls => h.on_call(shop, f.import, a)?,
+    .Auth => h.on_auth(shop, f.import, a)?,
+    .Code => h.on_code(f.import, a)?,
+    .Create => h.on_create(shop, f.import, a)?,
+    .Numbers => h.on_number(f.import, a)?,
+    .Tables => h.on_table(f.import, a, mut memory)?,
+    .Lists => h.on_list(f.import, a, mut memory)?,
+    .Ledger => h.on_ledger(f.import, a)?,
+    .Bytes => h.on_bytes(f.import, a, mut memory)?,
+    .Arithmetic => h.on_arithmetic(f.import, a)?,
+    .Chance => h.on_chance(f.import, a)?,
+    .Names => h.on_name(f.import, a)?,
+    .Proofs => h.on_proof(f.import, a)?,
+    .Points => h.on_points(f.import, a)?,
+    .Scalars => h.on_scalars(f.import, a)?,
+    .Poseidon => h.on_poseidon(f.import, a)?,
+    .Lattice => h.on_lattice(f.import, a)?,
   }
-  if is_object(result) { h.vs.b.visit(1)? }
-  let answer = h.lend(result)?
+  let answer = result
+  if !f.gives_raw {
+    if is_object(result) { h.vs.b.visit(1)? }
+    answer = h.lend(result)?
+  }
   h.given = h.vs.b.fuel()
   fuel = h.given
   answer
@@ -77,23 +94,23 @@ fn Host.dispatch(mut h: Host, import: Import, args: [u64], mut fuel: u64) -> u64
 fn Host.lend(mut h: Host, v: u64) -> u64 fails { Fault } {
   if !is_object(v) { return v }
   h.vs.b.pay(ALLOC, HANDLE)?
-  h.handles.push(v)
-  h.handles.len() - 1 << 1 << HALF | type_of(v)
+  h.frame.handles.push(v)
+  h.frame.handles.len() - 1 << 1 << HALF | type_of(v)
 }
 
 /// Finds out what a contract means by a value.
 fn Host.known(h: Host, v: u64) -> u64 fails { Fault } {
   if !is_object(v) { return v }
   let at = v >> HALF
-  if at & 1 == 1 || at >> 1 >= h.handles.len() { fail BAD_VALUE }
-  let real = h.handles[at >> 1]
+  if at & 1 == 1 || at >> 1 >= h.frame.handles.len() { fail BAD_VALUE }
+  let real = h.frame.handles[at >> 1]
   if type_of(real) != type_of(v) { fail BAD_VALUE }
   real
 }
 
 /// An argument of a function of the host.
-fn Host.seen(mut h: Host, v: u64) -> u64 fails { Fault } {
-  if !is_good(v) { fail BAD_VALUE }
+fn Host.seen(mut h: Host, v: u64, letter: u8) -> u64 fails { Fault } {
+  if !is_good(v) || !fits_letter(v, letter) { fail BAD_VALUE }
   let real = h.known(v)?
   if is_object(real) { h.vs.b.visit(1)? }
   real
@@ -114,7 +131,7 @@ fn place_of(v: u64) -> Place fails { Fault } {
 
 fn Host.key(mut h: Host, k: u64, place: Place) -> stellar.xdr.LedgerKey fails { Fault } {
   let key = h.vs.give_out(k, .Key)?
-  h.vs.b.data_key(h.contract, move key, durability(place))?
+  h.vs.b.data_key(h.contract(), move key, durability(place))?
 }
 
 fn durability(place: Place) -> stellar.xdr.ContractDataDurability { if place == .Temporary { .Temporary } else { .Persistent } }
@@ -123,7 +140,7 @@ fn Host.has(mut h: Host, k: u64, place: Place) -> bool fails { Fault } {
   if place == .Own {
     let table = h.open_own()?
     let found = h.vs.find(table, k)?.is_some()
-    h.own = .Some(move table)
+    h.frame.own = .Some(move table)
     return found
   }
   let key = h.key(k, place)?
@@ -135,7 +152,7 @@ fn Host.get(mut h: Host, k: u64, place: Place) -> u64 fails { Fault } {
     let table = h.open_own()?
     let .Some(at) = h.vs.find(table, k)? else { fail NOT_THERE }
     let found = table[at].val
-    h.own = .Some(move table)
+    h.frame.own = .Some(move table)
     return found
   }
   let key = h.key(k, place)?
@@ -147,15 +164,9 @@ fn Host.put(mut h: Host, k: u64, v: u64, place: Place) fails { Fault } {
   if type_of(k) == TAG_OBJECT { h.check_code_reference(v, place)? }
   if place == .Own {
     let table = h.open_own()?
-    h.own_changed = true
-    h.vs.b.pay(COPY, HANDLE_PAIR)?
-    match h.vs.seek(table, k)? {
-      .Ok(at) => { table[at] = Pair { key: k, val: v } },
-      .Err(at) => slip_in(mut table, at, Pair { key: k, val: v }),
-    }
-    h.vs.b.pay_list(LIST, HANDLE_PAIR, table.len())?
-    h.vs.check_table(table)?
-    h.own = .Some(move table)
+    h.frame.own_changed = true
+    h.vs.put_pair(mut table, Pair { key: k, val: v })?
+    h.frame.own = .Some(move table)
     return
   }
   let key = h.key(k, place)?
@@ -163,10 +174,8 @@ fn Host.put(mut h: Host, k: u64, v: u64, place: Place) fails { Fault } {
     let at = h.store.get(mut h.vs.b, key)?
     h.vs.b.pay_entry(h.store.data(at)?)?
     let val = h.vs.give_out(v, .Other)?
-    let old = h.store.entry(at)?.to_owned()
-    let .ContractData(data) = old.data else { fail HOST_FAILED }
     h.vs.b.pay(ALLOC, ENTRY)?
-    let entry = stellar.xdr.LedgerEntry { data: .ContractData(stellar.xdr.ContractDataEntry { val, ..data.clone() }), ..old }
+    let entry = h.store.with_value(at, move val)?
     let live_until = h.store.lifetime(at)
     h.store.put(mut h.vs.b, key, move entry, live_until)?
     return
@@ -177,23 +186,45 @@ fn Host.put(mut h: Host, k: u64, v: u64, place: Place) fails { Fault } {
   h.vs.b.pay(ALLOC, ENTRY)?
   let live_until = if place == .Persistent { Option.Some(h.persistent_until) } else { h.temporary_until }
   if live_until.is_none() { fail .Of(.Context(.InternalError)) }
-  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract: .Contract(h.contract), key: name, durability: durability(place), val }
+  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract: .Contract(h.contract()), key: name, durability: durability(place), val }
   h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .ContractData(move data), ext: .V0 }, live_until)?
 }
 
 /// A tag names code that other contracts can run, so it has to lead to some.
 fn Host.check_code_reference(mut h: Host, v: u64, place: Place) fails { Fault } {
   if place != .Persistent || type_of(v) != BYTES_OBJECT { fail .Of(.Storage(.InvalidInput)) }
-  fail .Unable(.Reference)
+  let hash = h.hash_of(v)?
+  h.need_code(hash)?
+}
+
+/// 32 bytes that are a value.
+fn Host.hash_of(mut h: Host, v: u64) -> [u8; 32] fails { Fault } {
+  h.vs.b.visit(1)?
+  if h.vs.bytes(v)?.len() != HASH { fail OTHER_SIZE }
+  h.vs.b.pay(COPY, HASH)?
+  let at: u64 = 0
+  stellar.xdr.read_array32(h.vs.bytes(v)?, mut at) catch { _ => fail OTHER_SIZE }
+}
+
+fn Host.need_code(mut h: Host, hash: [u8; 32]) fails { Fault } {
+  let key = h.vs.b.code_key(hash)?
+  if !h.store.has(mut h.vs.b, key)? { fail NOT_THERE }
 }
 
 /// Takes the data in the entry of the contract itself out of the host. The first time it still
 /// has to be made ready.
 fn Host.open_own(mut h: Host) -> Vec<Pair> fails { Fault } {
   let own: Option<Vec<Pair>> = .None
-  std.mem.swap(mut own, mut h.own)
-  if own is .Some(table) { return table.clone() }
-  let .Some(entries) = h.kept else {
+  std.mem.swap(mut own, mut h.frame.own)
+  match own {
+    .Some(table) => table,
+    .None => h.read_own(h.frame.kept.clone())?,
+  }
+}
+
+/// Makes the data in the entry of a contract itself ready.
+fn Host.read_own(mut h: Host, kept: Option<Vec<stellar.xdr.ScMapEntry>>) -> Vec<Pair> fails { Fault } {
+  let .Some(entries) = kept else {
     h.vs.check_table([])?
     return []
   }
@@ -207,22 +238,36 @@ fn Host.open_own(mut h: Host) -> Vec<Pair> fails { Fault } {
   table
 }
 
-/// Writes the data in the entry of the contract itself back if it has changed.
-fn Host.save_own(mut h: Host) fails { Fault } {
-  if !h.own_changed { return }
+/// Writes the data in the entry of the contract itself back if it has changed. Tells whether it had.
+fn Host.save_own(mut h: Host) -> bool fails { Fault } {
+  if !h.frame.own_changed { return false }
   let table = h.open_own()?
+  h.vs.b.pay_table(table.len())?
   let entries = h.vs.give_out_pairs(table, .Key, .Other)?
+  h.frame.own = .Some(move table)
   h.vs.b.pay(COPY, HASH)?
-  let key = h.vs.b.data_key(h.contract, .LedgerKeyContractInstance, .Persistent)?
+  let key = h.vs.b.data_key(h.contract(), .LedgerKeyContractInstance, .Persistent)?
+  h.store_instance(key, .None, .Some(move entries))?
+  true
+}
+
+/// Gives the entry of a contract other code or other data.
+fn Host.store_instance(
+  mut h: Host,
+  key: stellar.xdr.LedgerKey,
+  move executable: Option<stellar.xdr.ContractExecutable>,
+  move storage: Option<Vec<stellar.xdr.ScMapEntry>>,
+) fails { Fault } {
   if !h.store.has(mut h.vs.b, key)? { fail HOST_FAILED }
   let at = h.store.get(mut h.vs.b, key)?
   h.vs.b.pay_entry(h.store.data(at)?)?
-  let old = h.store.entry(at)?.to_owned()
-  let .ContractData(data) = old.data else { fail HOST_FAILED }
-  let .ContractInstance(instance) = data.val else { fail HOST_FAILED }
+  let .ContractInstance(instance) = h.store.data(at)?.val else { fail HOST_FAILED }
   h.vs.b.pay(ALLOC, ENTRY)?
-  let val = stellar.xdr.ScContractInstance { executable: instance.executable.clone(), storage: .Some(move entries) }
-  let entry = stellar.xdr.LedgerEntry { data: .ContractData(stellar.xdr.ContractDataEntry { val: .ContractInstance(move val), ..data.clone() }), ..old }
+  let val = stellar.xdr.ScContractInstance {
+    executable: executable ?? instance.executable.clone(),
+    storage: if storage.is_some() { storage } else { instance.storage.clone() },
+  }
+  let entry = h.store.with_value(at, .ContractInstance(move val))?
   let live_until = h.store.lifetime(at)
   h.store.put(mut h.vs.b, key, move entry, live_until)?
 }

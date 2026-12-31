@@ -1,0 +1,351 @@
+namespace machine_bench
+
+// Assets, the contracts for them, and contracts that are only made while a call runs.
+
+/// An asset, and its contract if that is on the ledger from the start.
+struct Coin { asset: stellar.xdr.Asset, id: [u8; 32], issuer: Option<[u8; 32]>, admin: stellar.xdr.ScAddress, is_there: bool }
+
+/// A contract that is not on the ledger yet, but whose code may be there.
+struct Plan {
+  place: u64
+  preimage: stellar.xdr.ContractIdPreimageFromAddress
+  // the deed of its start, and one for later
+  start: u64
+  later: u64
+  code: Vec<u8>
+  // where its code is said to be, if it is not named by its hash
+  owner: Option<(stellar.xdr.ScAddress, Vec<u8>)>
+}
+
+const ACTIONS: [str; 18] = [
+  "transfer", "transfer", "transfer_from", "approve", "mint", "burn", "burn_from", "clawback", "set_authorized", "set_admin", "balance",
+  "authorized", "allowance", "admin", "decimals", "name", "symbol", "trust",
+]
+const NO_VALUE: stellar.xdr.Int128Parts = stellar.xdr.Int128Parts { hi: 0, lo: 0 }
+
+fn id_from(preimage: stellar.xdr.ContractIdPreimage) -> [u8; 32] {
+  let wire: Vec<u8> = []
+  let _ = try stellar.xdr.HashIdPreimage.write(.ContractId(stellar.xdr.HashIdPreimageContractId { network_id: [7; 32], contract_id_preimage: preimage.clone() }), mut wire)
+  std.crypto.sha256(wire)
+}
+
+fn account(key: [u8; 32]) -> stellar.xdr.ScAddress { .Account(.PublicKeyTypeEd25519(key)) }
+
+fn wire_of_asset(asset: stellar.xdr.Asset) -> Vec<u8> {
+  let wire: Vec<u8> = []
+  stellar.xdr.Asset.write(asset, mut wire)
+  wire
+}
+
+fn Dice.coin(mut d: Dice, play: Play) -> Coin {
+  let holder = play.holders[d.below(play.holders.len())].key
+  let issuer: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(holder)
+  let is_native = d.often(25)
+  let asset: stellar.xdr.Asset = if is_native {
+    .Native
+  } else if d.often(60) {
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [[85u8, 83, 68, 67], [69, 85, 82, 0], [65, 0, 0, 0]][d.below(3)], issuer })
+  } else {
+    .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: [[76u8, 79, 78, 71, 69, 82, 0, 0, 0, 0, 0, 0], [84, 87, 69, 76, 86, 69, 76, 69, 84, 84, 69, 82]][d.below(2)], issuer })
+  }
+  let admin = if d.often(80) { account(holder) } else { d.who(play) }
+  if d.slips(25) {
+    // codes that no asset may have, and some that only look so
+    if asset is .CreditAlphanum4(a) {
+      let code = a.asset_code
+      code[d.below(4)] = [0u8, ':', '_', 0x80, ' ', '\\'][d.below(6)]
+      asset = .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: code, issuer })
+    } else if asset is .CreditAlphanum12(a) {
+      let code = a.asset_code
+      code[d.below(12)] = [0u8, ':', '_', 0x80, ' ', '\\'][d.below(6)]
+      asset = .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: code, issuer })
+    }
+  }
+  Coin { asset, id: id_from(.Asset(asset)), issuer: if is_native { .None } else { .Some(holder) }, admin, is_there: d.often(80) }
+}
+
+fn i128(x: stellar.xdr.Int128Parts) -> stellar.xdr.ScVal { .I128(x) }
+
+fn small(x: u64) -> stellar.xdr.Int128Parts { stellar.xdr.Int128Parts { hi: 0, lo: x } }
+
+/// How much is moved. Balances are a bit larger most of the time.
+fn Dice.amount(mut d: Dice, reserve: u64) -> stellar.xdr.Int128Parts {
+  if d.often(8) { return small(2 * reserve + d.below(3) - 1) }
+  if d.is_calm || d.often(80) { return small(d.below(20)) }
+  match d.below(6) {
+    0 => stellar.xdr.Int128Parts { hi: -1, lo: std.u64.MAX - d.below(3) },
+    1 => small((1 << 63) - 2 + d.below(4)),
+    2 => stellar.xdr.Int128Parts { hi: std.i64.MAX, lo: std.u64.MAX - d.below(20) },
+    3 => stellar.xdr.Int128Parts { hi: d.high().to_i64(), lo: d.number() },
+    _ => small(d.below(200)),
+  }
+}
+
+fn Dice.balance(mut d: Dice) -> stellar.xdr.Int128Parts {
+  if d.is_calm || d.often(80) { return small(50 + d.below(100)) }
+  match d.below(5) {
+    0 => stellar.xdr.Int128Parts { hi: std.i64.MAX, lo: std.u64.MAX - d.below(20) },
+    1 => stellar.xdr.Int128Parts { hi: d.high().to_i64(), lo: d.number() },
+    _ => small(d.below(20)),
+  }
+}
+
+fn asked_of(contract: stellar.xdr.ScAddress, name: str, args: Vec<stellar.xdr.ScVal>) -> stellar.xdr.SorobanAuthorizedFunction {
+  .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: contract, function_name: std.bytes.of_str(name), args: args.clone() })
+}
+
+/// Thinks of something to do with an asset. `caller` is the contract that does it, if it is one.
+fn Dice.use_coin(mut d: Dice, mut play: Play, caller: Option<stellar.xdr.ScAddress>) -> u64 {
+  let coin = play.coins[d.below(play.coins.len())].clone()
+  let name = ACTIONS[d.below(ACTIONS.len())].clone()
+  let from = d.who(play)
+  if caller is .Some(own) && d.often(50) { from = own }
+  let to = d.who(play)
+  let spender = d.who(play)
+  if caller is .Some(own) && d.often(50) { spender = own }
+  let amount = i128(d.amount(play.reserve))
+  let target: stellar.xdr.ScVal = .Address(to)
+  if d.often(25) {
+    let id = d.number()
+    target = match to {
+      .Account(.PublicKeyTypeEd25519(ed25519)) => .Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id, ed25519 })),
+      .Contract(contract_id) => .Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id })),
+      _ => .Address(to),
+    }
+  }
+  let (args, asked): (Vec<stellar.xdr.ScVal>, Option<stellar.xdr.ScAddress>) = match name {
+    "transfer" => ([.Address(from), target, amount], .Some(from)),
+    "transfer_from" => ([.Address(spender), .Address(from), .Address(to), amount], .Some(spender)),
+    "approve" => {
+      let until = [1_000u32, 1_001, 1_500, 5_000, 0, 999, 100_000_000][if d.is_calm { d.below(4) } else { d.below(7) }]
+      ([.Address(from), .Address(spender), amount, .U32(until)], .Some(from))
+    },
+    "burn" => ([.Address(from), amount], .Some(from)),
+    "burn_from" => ([.Address(spender), .Address(from), amount], .Some(spender)),
+    "mint" | "clawback" => ([.Address(to), amount], .Some(coin.admin)),
+    "set_authorized" => ([.Address(to), .Bool(d.often(60))], .Some(coin.admin)),
+    "set_admin" => ([.Address(to)], .Some(coin.admin)),
+    "trust" => ([.Address(to)], .Some(to)),
+    "balance" | "authorized" => ([.Address(to)], .None),
+    "allowance" => ([.Address(from), .Address(spender)], .None),
+    _ => ([], .None),
+  }
+  if name == "transfer_from" || name == "approve" || name == "burn_from" || name == "allowance" { play.allowances.push((coin.id, from, spender)) }
+  if d.slips(30) && !args.is_empty() { args[d.below(args.len())] = d.value(1) }
+  if d.slips(60) { args.push(.Void) }
+  if d.slips(60) { let _ = try args.pop() }
+  if d.slips(80) { name = ["init_asset", "nobody", "a_name_that_is_long", "transfe"][d.below(4)].clone() }
+  if name == "init_asset" && d.often(80) { args = [.Bytes(wire_of_asset(coin.asset))] }
+  play.steps.push("asset $name")
+  let contract: stellar.xdr.ScAddress = .Contract(coin.id)
+  let needs: Vec<Need> = []
+  if asked is .Some(address) { needs.push(Need { address, function: asked_of(contract, name, args) }) }
+  play.deeds.push(Deed { contract, place: 0, name, args, needs })
+  play.deeds.len() - 1
+}
+
+/// Writes a contract that will be made later.
+fn Dice.plan(mut d: Dice, mut play: Play, place: u64) fails { stellar.xdr.Error } {
+  let preimage = play.acts[place].made ?? stellar.xdr.ContractIdPreimageFromAddress { address: .Contract([0; 32]), salt: [0; 32] }
+  let start = if d.often(75) { d.write(mut play, place, [], 0, .Some("__constructor")) } else {
+    play.deeds.push(Deed { contract: play.acts[place].address(), place, name: "__constructor", args: [], needs: [] })
+    play.deeds.len() - 1
+  }
+  if d.slips(12) { play.deeds[start].args.push(.Void) }
+  let later = d.write(mut play, place, [], 0, .None)
+  if d.often(60) { d.write_check(mut play, place) }
+  let version = if d.often(80) { 30 } else { 20 + d.below(11) }
+  let code = d.code(play.acts[place], version)?
+  let owner: Option<(stellar.xdr.ScAddress, Vec<u8>)> = .None
+  if d.often(25) { owner = .Some((d.who(play), ['p', place.to_u8()])) }
+  play.plans.push(Plan { place, preimage, start, later, code, owner })
+}
+
+fn Plan.executable(plan: Plan) -> stellar.xdr.ContractExecutable {
+  match plan.owner {
+    .Some((executable_owner, tag)) => .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: tag.clone() }),
+    .None => .Wasm(std.crypto.sha256(plan.code)),
+  }
+}
+
+/// The making of a contract, as something that others have to allow.
+fn Dice.making(mut _d: Dice, mut play: Play, plan: Plan) -> (u64, stellar.xdr.CreateContractArgsV2) {
+  let making = stellar.xdr.CreateContractArgsV2 {
+    contract_id_preimage: .Address(plan.preimage.clone()),
+    executable: plan.executable(),
+    constructor_args: play.deeds[plan.start].args.clone(),
+  }
+  let needs: Vec<Need> = [Need { address: plan.preimage.address, function: .CreateContractV2HostFn(making.clone()) }]
+  play.deeds.push(Deed { contract: play.acts[plan.place].address(), place: plan.place, name: "", args: [], needs, below: [plan.start] })
+  (play.deeds.len() - 1, making)
+}
+
+/// Lets a function make a contract, or do something that has to do with that.
+fn Dice.make(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64) {
+  let (place, takes) = (play.deeds[at].place, play.deeds[at].args.len())
+  let step = d.below(10)
+  if step >= 5 && play.plans.is_empty() || step < 5 && play.coins.is_empty() { return }
+  let name = ""
+  if step < 5 {
+    let coin = play.coins[d.below(play.coins.len())].clone()
+    let wire = wire_of_asset(coin.asset)
+    if d.slips(20) { wire = d.bytes(d.below(40)) }
+    play.act(place, mut body, takes, .Bytes(wire))
+    name = if step < 3 { "4" } else { "b" }
+  } else {
+    let plan = play.plans[d.below(play.plans.len())].clone()
+    let salt = plan.preimage.salt.to_vec()
+    if d.slips(40) { let _ = try salt.pop() }
+    if step == 5 {
+      play.act(place, mut body, takes, .Bytes(d.odd_code(plan.code)))
+      name = "5"
+    } else if step == 6 {
+      play.act(place, mut body, takes, .Address(plan.preimage.address))
+      play.act(place, mut body, takes, .Bytes(salt))
+      name = "a"
+    } else {
+      let (deed, making) = d.making(mut play, plan)
+      play.deeds[at].below.push(deed)
+      if d.often(70) { d.grant(mut play, mut body, at, deed) }
+      play.act(place, mut body, takes, .Address(plan.preimage.address))
+      if making.executable is .ExternalRef(other) {
+        play.act(place, mut body, takes, .Address(other.executable_owner))
+        play.act(place, mut body, takes, .String(other.tag.clone()))
+        play.acts[place].host(mut body, "l", "h")
+        name = "i"
+      } else {
+        let hash = std.crypto.sha256(plan.code).to_vec()
+        if d.slips(40) { hash[0] ^= 1 }
+        play.act(place, mut body, takes, .Bytes(hash))
+        name = if making.constructor_args.is_empty() && d.often(60) { "3" } else { "e" }
+      }
+      play.act(place, mut body, takes, .Bytes(salt))
+      if name != "3" { play.act(place, mut body, takes, list(making.constructor_args)) }
+    }
+  }
+  play.acts[place].host(mut body, "l", name)
+  body.push(0x1A)
+  play.steps.push("l.$name")
+}
+
+/// Code as it is, or with a mistake in it.
+fn Dice.odd_code(mut d: Dice, code: Vec<u8>) -> Vec<u8> {
+  let out = code.clone()
+  if d.is_calm || d.often(50) { return out }
+  for _ in 0..1 + d.below(3) {
+    match d.below(5) {
+      // what it says about its version is at the end
+      4 => { out[out.len() - 1 - d.below(std.num.min(out.len(), 14))] = d.below(3).to_u8() },
+      0 => { out[d.below(std.num.min(out.len(), 100))] = d.next().to_u8() },
+      1 => { out[d.below(out.len())] ^= 1 << d.below(8).to_u8() },
+      2 => { out = out[0..d.below(out.len()) + 1].to_vec() },
+      _ => out.push(d.below(12).to_u8()),
+    }
+  }
+  out
+}
+
+fn key_with(name: str, v: stellar.xdr.ScVal) -> stellar.xdr.ScVal {
+  let items: Vec<stellar.xdr.ScVal> = [sym(name), v.clone()]
+  list(items)
+}
+
+fn key_of(name: str) -> stellar.xdr.ScVal {
+  let items: Vec<stellar.xdr.ScVal> = [sym(name)]
+  list(items)
+}
+
+/// What the contract of an asset has noted about itself.
+fn Dice.coin_storage(mut d: Dice, coin: Coin) -> Vec<stellar.xdr.ScMapEntry> {
+  let about: Vec<(str, stellar.xdr.ScVal)> = [("decimal", .U32(7)), ("name", .String(d.bytes(d.below(60)))), ("symbol", .String(d.bytes(d.below(12))))]
+  let out: Vec<stellar.xdr.ScMapEntry> = [stellar.xdr.ScMapEntry { key: sym("METADATA"), val: table(about) }]
+  let info: stellar.xdr.ScVal = key_of("Native")
+  if coin.issuer.is_some() || d.slips(30) {
+    if !d.slips(60) { out.push(stellar.xdr.ScMapEntry { key: key_of("Admin"), val: .Address(coin.admin) }) }
+    let (kind, code, issuer): (str, Vec<u8>, [u8; 32]) = match coin.asset {
+      .Native => ("Native", [], [0; 32]),
+      .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code, issuer: .PublicKeyTypeEd25519(key) }) => ("AlphaNum4", asset_code.to_vec(), key),
+      .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code, issuer: .PublicKeyTypeEd25519(key) }) => ("AlphaNum12", asset_code.to_vec(), key),
+    }
+    if d.slips(60) { let _ = try code.pop() }
+    if kind != "Native" {
+      let inside: Vec<(str, stellar.xdr.ScVal)> = [("asset_code", .String(code)), ("issuer", .Bytes(issuer.to_vec()))]
+      info = key_with(kind, table(inside))
+    }
+  }
+  if !d.slips(60) { out.push(stellar.xdr.ScMapEntry { key: key_of("AssetInfo"), val: info }) }
+  if d.slips(30) { out[d.below(out.len())].val = d.value(2) }
+  out
+}
+
+/// All that the ledger has about the assets of a play.
+fn Dice.coin_entries(mut d: Dice, play: Play, mut entries: Vec<Entry>) {
+  for coin in play.coins {
+    let contract: stellar.xdr.ScAddress = .Contract(coin.id)
+    let instance: Option<stellar.xdr.ScVal> = .None
+    if coin.is_there { instance = .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable: .StellarAsset, storage: .Some(d.coin_storage(coin)) })) }
+    if !d.slips(60) { entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, move instance, !d.slips(30))) }
+    for a in play.acts {
+      if d.slips(30) { continue }
+      let val: Option<stellar.xdr.ScVal> = .None
+      if d.often(if d.is_calm { 90 } else { 70 }) {
+        let pairs: Vec<(str, stellar.xdr.ScVal)> = [("amount", i128(d.balance())), ("authorized", .Bool(d.is_calm || d.often(85))), ("clawback", .Bool(d.often(60)))]
+        val = .Some(if d.slips(40) { d.value(2) } else { table(pairs) })
+      }
+      entries.push(d.data(contract, key_with("Balance", .Address(a.address())), .Persistent, move val, !d.slips(30)))
+    }
+    if coin.issuer is .Some(_) {
+      for h in play.holders { if !d.slips(30) { entries.push(d.line(h.key, coin.asset)) } }
+      entries.push(d.line(SOURCE, coin.asset))
+    }
+  }
+  for (id, from, spender) in play.allowances {
+    let names: Vec<(str, stellar.xdr.ScVal)> = [("from", .Address(from)), ("spender", .Address(spender))]
+    let val: Option<stellar.xdr.ScVal> = .None
+    if d.often(if d.is_calm { 90 } else { 60 }) {
+      let pairs: Vec<(str, stellar.xdr.ScVal)> = [("amount", i128(d.balance())), ("live_until_ledger", .U32([1_000u32, 1_500, 3_000, 999][if d.is_calm { d.below(3) } else { d.below(4) }]))]
+      val = .Some(if d.slips(40) { d.value(2) } else { table(pairs) })
+    }
+    let key = key_with("Allowance", table(names))
+    if is_twice(entries, .Contract(id), key, .Temporary) || d.slips(40) { continue }
+    entries.push(d.data(.Contract(id), key, .Temporary, move val, !d.slips(40)))
+  }
+}
+
+fn Dice.line(mut d: Dice, key: [u8; 32], asset: stellar.xdr.Asset) -> Entry {
+  let kind: stellar.xdr.TrustLineAsset = match asset {
+    .Native => .Native,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+  }
+  let id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(key)
+  let liabilities = stellar.xdr.Liabilities { buying: d.below(10).to_i64(), selling: d.below(10).to_i64() }
+  let ext: stellar.xdr.TrustLineEntryExt = if d.often(50) { .V0 } else { .V1(stellar.xdr.TrustLineEntryV1 { liabilities, ext: .V0 }) }
+  let (balance, limit): (i64, i64) = if d.is_calm || d.often(80) {
+    (50 + d.below(100).to_i64(), if d.often(50) { std.i64.MAX } else { 1_000 })
+  } else {
+    match d.below(5) {
+      0 => (d.below(20).to_i64(), d.below(20).to_i64()),
+      1 => (std.i64.MAX - d.below(20).to_i64(), std.i64.MAX),
+      2 => (d.number().to_i64(), d.number().to_i64()),
+      _ => (d.below(20).to_i64(), std.i64.MAX),
+    }
+  }
+  let flags = (if d.is_calm { 1 } else { [1u32, 1, 1, 0, 2][d.below(5)] }) | (if d.often(50) { 4 } else { 0 })
+  let entry = stellar.xdr.TrustLineEntry { account_id: id, asset: kind, balance, limit, flags, ext }
+  Entry {
+    key: .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: id, asset: kind }),
+    data: if d.often(if d.is_calm { 90 } else { 75 }) { .Some(.Trustline(entry)) } else { .None },
+    is_writable: !d.slips(30),
+  }
+}
+
+/// How much an account has: enough most of the time, but never far from what it has to keep.
+fn Dice.wealth(mut d: Dice, reserve: u64, entries: u64) -> i64 {
+  if d.is_calm || d.often(70) { return ((entries + 6) * reserve + d.below(100)).to_i64() }
+  match d.below(5) {
+    0 => (std.i64.MAX - d.below(20).to_i64()),
+    1 => d.number().to_i64(),
+    _ => ((entries + d.below(4)) * reserve + d.below(30)).to_i64(),
+  }
+}

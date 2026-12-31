@@ -1,0 +1,52 @@
+namespace stellar.machine
+
+fn free() -> Budget {
+  let none: Vec<Price> = Vec.filled(KINDS, Price { base: 0, slope: 0 })
+  Budget { work_prices: none.clone(), memory_prices: none, most_work: 1_000, most_memory: 1_000 }
+}
+
+fn note(n: u32) -> stellar.xdr.LedgerKey {
+  .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract([1; 32]), key: .U32(n), durability: .Persistent })
+}
+
+fn noted(n: u32, val: u32) -> stellar.xdr.LedgerEntry {
+  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract: .Contract([1; 32]), key: .U32(n), durability: .Persistent, val: .U32(val) }
+  stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .ContractData(data), ext: .V0 }
+}
+
+fn Store.holds(mut s: Store, mut b: Budget, n: u32) -> Option<(u32, u32)> fails { Fault } {
+  let .Some(at) = s.look(mut b, note(n))? else { return .None }
+  let .U32(val) = s.data(at)?.val else { fail HOST_FAILED }
+  .Some((val, s.lifetime(at) ?? 0))
+}
+
+test "what a call has done to the ledger can be taken back in parts" {
+  let (b, s) = (free(), Store.new())
+  for n in 1..3u32 {
+    s.allow(mut b, note(n), .Write)?
+    s.bring(mut b, note(n), stellar.apply.Held { name: stellar.apply.Name { hash: [0; 32] } }, 10)?
+  }
+  s.put(mut b, note(1), noted(1, 5), .Some(20))?
+  let before = s.changes.len()
+  s.put(mut b, note(1), noted(1, 6), .Some(20))?
+  s.prolong(mut b, note(1), 30)?
+  s.put(mut b, note(2), noted(2, 7), .Some(40))?
+  s.drop(mut b, note(1))?
+  assert s.holds(mut b, 1)?.is_none()
+  assert s.holds(mut b, 2)? == .Some((7, 40))
+  s.undo(before)
+  assert s.holds(mut b, 1)? == .Some((5, 20))
+  assert s.holds(mut b, 2)?.is_none()
+  s.undo(0)
+  assert s.holds(mut b, 1)?.is_none()
+}
+
+test "only what a call has asked for can be read or written" {
+  let (b, s) = (free(), Store.new())
+  s.allow(mut b, note(1), .Read)?
+  s.bring(mut b, note(1), stellar.apply.Held { name: stellar.apply.Name { hash: [0; 32] } }, 10)?
+  assert (try s.has(mut b, note(1))) is .Ok(false)
+  assert (try s.has(mut b, note(2))) is .Err(_)
+  assert (try s.put(mut b, note(1), noted(1, 5), .Some(20))) is .Err(_)
+  assert (try s.drop(mut b, note(1))) is .Err(_)
+}

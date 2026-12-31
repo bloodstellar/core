@@ -1,0 +1,30 @@
+namespace stellar.curves
+
+fn sample<P: Prime>(seed: u64) -> Element<P> {
+  let words: [u64; 6] = [0; 6]
+  for i in 0..P.size() { words[i] = std.crypto.sha256([seed.to_u8(), i.to_u8()])[0].to_u64() << 50 | seed << 20 | i }
+  words[P.size() - 1] = words[P.size() - 1] >> 8
+  Element.from_words(words)
+}
+
+fn check_field<P: Prime>() {
+  for seed in 1..9u64 {
+    let a: Element<P> = sample(seed)
+    let b: Element<P> = sample(seed + 100)
+    let c = a.plus(b)
+    assert c.minus(b).is_same(a)
+    assert c.squared().is_same(a.squared().plus(b.squared()).plus(doubled(a.times(b))))
+    assert a.times(a.inverted()).is_same(Element.one())
+    assert a.negated().plus(a).is_zero()
+    let raw: Vec<u8> = []
+    a.write(mut raw)
+    assert Element.from_bytes<P>(raw) is .Some(again) && again.is_same(a)
+  }
+}
+
+test "the four prime fields follow the rules of fields" {
+  check_field<BlsBase>()
+  check_field<BlsScalar>()
+  check_field<BnBase>()
+  check_field<BnScalar>()
+}

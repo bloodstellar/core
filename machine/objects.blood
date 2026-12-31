@@ -131,6 +131,7 @@ fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal
       .Vec(.Some(move items))
     },
     .Table(table) => {
+      vs.b.pay_table(table.len())?
       let table = table.clone()
       .Map(.Some(vs.give_out_pairs(table, use, use)?))
     },
@@ -152,9 +153,13 @@ fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal
 
 fn Values.item(vs: Values, at: u64, i: u64) -> u64 { if vs.things[at] is .List(list) { list[i] } else { VOID } }
 
+/// Pays for the room that `give_out_pairs` needs for `n` pairs.
+fn Budget.pay_table(mut b: Budget, n: u64) fails { Fault } {
+  b.pay_list(LIST, PAIR, n)?
+  b.pay(COPY, HANDLE_PAIR * n)?
+}
+
 fn Values.give_out_pairs(mut vs: Values, table: Vec<Pair>, key: Use, val: Use) -> Vec<stellar.xdr.ScMapEntry> fails { Fault } {
-  vs.b.pay_list(LIST, PAIR, table.len())?
-  vs.b.pay(COPY, HANDLE_PAIR * table.len())?
   let entries: Vec<stellar.xdr.ScMapEntry> = Vec.with_capacity(table.len())
   for pair in table {
     let name = vs.give_out(pair.key, key)?
@@ -180,6 +185,10 @@ fn Values.order(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
 fn Values.order_objects(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   // the network checks both before it looks at them
   vs.b.visit(4)?
+  vs.order_inside(x, y)?
+}
+
+fn Values.order_inside(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   vs.b.enter()?
   let (at, to) = (index_of(x), index_of(y))
   let order = match (vs.things[at], vs.things[to]) {
@@ -195,10 +204,7 @@ fn Values.order_objects(mut vs: Values, x: u64, y: u64) -> Ordering fails { Faul
         continue(i + 1)
       }
     },
-    (.Table(p), .Table(q)) => {
-      let (p, q) = (p.clone(), q.clone())
-      vs.order_tables(p, q)?
-    },
+    (.Table(_), .Table(_)) => vs.order_tables(at, to)?,
     (.One(p), .One(q)) if type_of(x) == type_of(y) => vs.b.order_flat(p, q)?,
     _ => type_of(x).cmp(type_of(y)),
   }
@@ -206,21 +212,33 @@ fn Values.order_objects(mut vs: Values, x: u64, y: u64) -> Ordering fails { Faul
   order
 }
 
-fn Values.order_tables(mut vs: Values, p: Vec<Pair>, q: Vec<Pair>) -> Ordering fails { Fault } {
-  let n = std.num.min(p.len(), q.len())
+/// The order of two tables by their places. Contracts can compare the same ones again and again,
+/// so they are not copied.
+fn Values.order_tables(mut vs: Values, at: u64, to: u64) -> Ordering fails { Fault } {
+  let (p, q) = (vs.pairs_at(at), vs.pairs_at(to))
+  let n = std.num.min(p, q)
   vs.b.pay(COPY, HANDLE_PAIR * n)?
   for i in 0..n {
-    let order = vs.order(p[i].key, q[i].key)?
+    let (x, y) = (vs.pair(at, i), vs.pair(to, i))
+    let order = vs.order(x.key, y.key)?
     if !(order is .Equal) { return order }
-    let order = vs.order(p[i].val, q[i].val)?
+    let order = vs.order(x.val, y.val)?
     if !(order is .Equal) { return order }
   }
-  p.len().cmp(q.len())
+  p.cmp(q)
 }
+
+fn Values.pairs_at(vs: Values, at: u64) -> u64 { if vs.things[at] is .Table(table) { table.len() } else { 0 } }
+
+fn Values.pair(vs: Values, at: u64, i: u64) -> Pair { if vs.things[at] is .Table(table) { table[i] } else { Pair { key: VOID, val: VOID } } }
 
 /// The order of an object and a small value.
 fn Values.order_to_small(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   vs.b.visit(2)?
+  vs.order_inside_small(x, y)?
+}
+
+fn Values.order_inside_small(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   let other = read_small(y)?
   let place = match vs.things[index_of(x)] {
     .List(_) => 16,

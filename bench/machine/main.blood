@@ -1,9 +1,9 @@
 namespace machine_bench
 
-const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm"
+const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm | machine unpaid all"
 
 /// What came out of the comparisons so far.
-struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64> }
+struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64>, steps: Map<str, u64> = Map.new() }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, stellar.apply.Error, stellar.xdr.Error } {
   let args = std.os.args()
@@ -26,6 +26,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         speed(room, net, std.sys.Fs.read(args[1])?)?
         return 0
       },
+      "unpaid" => {
+        unpaid(room, net)?
+        return 0
+      },
       _ => {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -37,32 +41,49 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
 
 fn Tally.report(t: Tally) -> u8 needs { std.sys.Stdio } {
   for (end, n) in t.ends.entries() { std.sys.Stdio.eprintln("$n $end") }
+  if !t.steps.is_empty() {
+    let missed = ""
+    for f in HOST {
+      let n = t.steps.lookup_str("${f.0}.${f.1}") ?? 0
+      if n < FEW { missed.push(" ${f.0}.${f.1} $n") }
+    }
+    for name in ACTIONS {
+      let n = t.steps.lookup_str("asset $name") ?? 0
+      if n < FEW { missed.push(" $name $n") }
+    }
+    if !missed.is_empty() { std.sys.Stdio.eprintln("seldom in a call that went well:$missed") }
+  }
   std.sys.Stdio.eprintln("${t.calls} calls, ${t.good} good, ${t.unable} not possible yet, ${t.wrong} differ")
   if t.wrong == 0 { 0 } else { 1 }
 }
 
+const FEW: u64 = 5
 const TRIES: u64 = 6
 
 fn try_case(mut t: Tally, room: u64, net: Network, seed: u64) needs { stellar.apply.Contracts, std.sys.Stdio } {
   let d = Dice { state: seed }
   // a value that is too deep has no wire form
-  let .Some(c) = (try d.case(net)).ok() else { return }
+  let is_play = seed % 2 == 0
+  let .Some(c) = (if is_play { try d.play(net) } else { try d.case(net) }).ok() else { return }
   let shop = stellar.machine.Shop.new()
   stellar.apply.Contracts.start(room, stellar.machine.VERSION)
   if c.is_ready {
-    stellar.apply.Contracts.learn(room, c.code)
-    shop.learn(c.code)
+    for code in c.codes {
+      stellar.apply.Contracts.learn(room, code)
+      shop.learn(code)
+    }
   }
   let .Some(free) = compare(mut t, room, shop, c, "$seed") else {
     blame(room, shop, c)
     return
   }
+  let memory = c.terms.settings.compute.tx_memory_limit
   for i in 0..TRIES {
     if free.instructions == 0 { return }
     if i % 2 == 0 { c.allow(std.num.min(d.below(free.instructions), std.u32.MAX.to_u64()).to_u32()) } else { c.terms.settings.compute.tx_memory_limit = std.num.min(d.below(free.memory.saturating_add(1)), std.u32.MAX.to_u64()).to_u32() }
     if compare(mut t, room, shop, c, "$seed with less, try $i, memory ${c.terms.settings.compute.tx_memory_limit}").is_none() { return }
-    c.allow(8_000_000)
-    c.terms.settings.compute.tx_memory_limit = net.terms.settings.compute.tx_memory_limit
+    c.allow(c.most)
+    c.terms.settings.compute.tx_memory_limit = memory
   }
 }
 
@@ -84,7 +105,10 @@ fn compare(mut t: Tally, room: u64, shop: stellar.machine.Shop, c: Case, name: s
     .Done(ours) => {
       let what = difference(ours, theirs)
       let end = match theirs.end { .Good(_) => "good", .Failed(why) => why, .Broken(why) => why }
-      if theirs.end is .Good(_) { t.good += 1 }
+      if theirs.end is .Good(_) {
+        t.good += 1
+        for step in c.steps { let _ = t.steps.put(step.clone(), (t.steps.lookup_str(step) ?? 0) + 1) }
+      }
       let _ = t.ends.put(end.clone(), (t.ends.lookup_str(end) ?? 0) + 1)
       if what.is_empty() { return .Some(theirs) }
       t.wrong += 1
@@ -119,7 +143,7 @@ fn end_of(ran: stellar.apply.Ran) -> str {
   }
 }
 
-const KINDS: u64 = 86
+const KINDS: u64 = 95
 
 /// Finds out which kinds of work the machines count differently, by giving all others for free.
 fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {
@@ -135,9 +159,26 @@ fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.C
       }
     }
   }
-  if c.tx.body.operations[0].body is .InvokeHostFunction(op) && op.host_function is .InvokeContract(ask) {
-    std.sys.Stdio.eprintln("  ${std.text.from_utf8_lossy(ask.function_name)}, ready ${c.is_ready}, restored ${c.scene.restored}")
-    for arg in ask.args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
+  if c.tx.body.operations[0].body is .InvokeHostFunction(op) {
+    std.sys.Stdio.eprintln("  ready ${c.is_ready}, restored ${c.scene.restored}")
+    std.sys.Stdio.eprintln("  ${c.steps}")
+    for entry in op.auth {
+      let (address, signature, extra) = match entry.credentials {
+        .SourceAccount => ("source", "", ""),
+        .Address(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "plain"),
+        .AddressV2(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "bound"),
+        .AddressWithDelegates(a) => (stellar.values.show(.Address(a.address_credentials.address)), stellar.values.show(a.address_credentials.signature), "shared by ${[(stellar.values.show(.Address(x.address)), stellar.values.show(x.signature), x.nested_delegates.len()) for x in a.delegates]}"),
+      }
+      std.sys.Stdio.eprintln("    permission of $address, $extra, signature $signature")
+    }
+    let (what, args): (str, Vec<stellar.xdr.ScVal>) = match op.host_function {
+      .InvokeContract(ask) => (std.text.from_utf8_lossy(ask.function_name), ask.args.clone()),
+      .CreateContract(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }}", []),
+      .CreateContractV2(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }} with", making.constructor_args.clone()),
+      .UploadContractWasm(code) => ("upload ${code.len()} bytes", []),
+    }
+    std.sys.Stdio.eprintln("  $what")
+    for arg in args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
   }
 }
 

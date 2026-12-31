@@ -1,0 +1,69 @@
+namespace stellar.curves
+
+// The curve BN254: y^2 = x^3 + 3, and y^2 = x^3 + 3 / (9 + u) for the second points of pairings.
+
+/// The number that all of the curve is made from.
+const BN_X: u64 = 4_965_661_367_192_848_881
+
+/// 6 x + 2, which is as far as the walk of a pairing goes.
+const BN_COUNT: [u64; 2] = [BN_X.wrapping_mul(6).wrapping_add(2), BN_X.mul_hi(6)]
+
+const BN_K: Two<BnBase> = Two { a: Element<BnBase>.from_u64(9), b: Element<BnBase>.one() }
+
+const BN_TURNS: [Two<BnBase>; 6] = turns<BnBase>(BN_K)
+
+impl Tower for BnBase {
+  fn shifted(x: Two<BnBase>) -> Two<BnBase> {
+    let nine = x.again()
+    for _ in 0..3 { nine = doubled(nine) }
+    nine = nine.plus(x)
+    Two { a: nine.a.minus(x.b), b: nine.b.plus(x.a) }
+  }
+
+  fn turn(i: u64) -> Two<BnBase> { BN_TURNS[i].clone() }
+
+  fn with_line(f: Twelve<BnBase>, line: Line<BnBase>) -> Twelve<BnBase> {
+    let first = f.a.scaled(line.y)
+    let last = f.b.times_two(line.slope, line.rest)
+    let both = f.a.plus(f.b).times_two(line.y.plus(line.slope), line.rest)
+    Twelve { a: first.plus(last.shifted()), b: both.minus(first).minus(last) }
+  }
+}
+
+pub fn bn_first_b() -> Element<BnBase> { small(3) }
+
+pub fn bn_second_b() -> Two<BnBase> { BN_K.inverted().scaled(small(3)) }
+
+pub fn bn_scalar_modulus() -> [u64; 6] { BN_SCALAR }
+
+/// If a point of the second curve is one of those that pairings are made for. On the first curve all are.
+pub fn is_in_bn_group(p: Spot<Two<BnBase>>) -> bool { p.times_words(BN_SCALAR).is_infinity() }
+
+/// What a point of the second curve is when its place on the first one is raised to the power of p.
+fn bn_to_prime(at: (Two<BnBase>, Two<BnBase>)) -> (Two<BnBase>, Two<BnBase>) {
+  (at.0.turned().times(BN_TURNS[2]), at.1.turned().times(BN_TURNS[3]))
+}
+
+/// If the product of the pairings of all pairs of points is 1.
+pub fn is_bn_pairing_one(first: [Spot<Element<BnBase>>], second: [Spot<Two<BnBase>>]) -> bool {
+  let all = walks(first, second)
+  let f = walk_all(mut all, BN_COUNT)
+  for k in 0..all.len() {
+    let one = bn_to_prime(all[k].start)
+    let two = bn_to_prime(one)
+    f = all[k].add(one, f)
+    f = all[k].add((two.0.clone(), two.1.negated()), f)
+  }
+  // the usual power times 2 x (6 x^2 + 3 x + 1), as sums of powers of x for each power of p
+  let m = first_part(f)
+  let x2 = power(m, [BN_X]).squared()
+  let x4 = x2.squared()
+  let xx6 = power(x4.times(x2), [BN_X])
+  let xxx12 = power(xx6.squared(), [BN_X])
+  let a = xxx12.times(xx6).times(x4)
+  let none = a.times(xx6).times(x2).times(m)
+  let two = a.times(x2)
+  let three = a.times(m.turned())
+  let out = none.times(a.to_prime()).times(two.to_prime().to_prime()).times(three.to_prime().to_prime().to_prime())
+  out.is_same(Twelve<BnBase>.one())
+}

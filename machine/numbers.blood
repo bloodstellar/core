@@ -1,0 +1,88 @@
+namespace stellar.machine
+
+/// A number as a value, which only needs an object if it is large.
+fn Values.add_number(mut vs: Values, move v: stellar.xdr.ScVal, type: u64) -> u64 fails { Fault } {
+  if write_small(v) is .Some(small) { return small }
+  vs.add(type, .One(move v))?
+}
+
+/// The same where the network goes the way that contracts go, and looks at what it has made.
+fn Values.make_number(mut vs: Values, move v: stellar.xdr.ScVal, type: u64) -> u64 fails { Fault } {
+  let made = vs.add_number(move v, type)?
+  if is_object(made) { vs.b.visit(1)? }
+  made
+}
+
+fn Values.one(vs: Values, v: u64) -> view stellar.xdr.ScVal fails { Fault } {
+  let .One(value) = vs.things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
+  value
+}
+
+/// The parts of a number that is an object, the highest first.
+fn Values.pieces(vs: Values, v: u64) -> [u64; 4] fails { Fault } {
+  match vs.one(v)? {
+    .U64(x) | .Timepoint(x) | .Duration(x) => [x, 0, 0, 0],
+    .I64(x) => [x.to_u64(), 0, 0, 0],
+    .U128(x) => [x.hi, x.lo, 0, 0],
+    .I128(x) => [x.hi.to_u64(), x.lo, 0, 0],
+    .U256(x) => [x.hi_hi, x.hi_lo, x.lo_hi, x.lo_lo],
+    .I256(x) => [x.hi_hi.to_u64(), x.hi_lo, x.lo_hi, x.lo_lo],
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+}
+
+fn unsigned_256(p: [u64; 4]) -> stellar.xdr.ScVal { .U256(stellar.xdr.UInt256Parts { hi_hi: p[0], hi_lo: p[1], lo_hi: p[2], lo_lo: p[3] }) }
+
+fn signed_256(p: [u64; 4]) -> stellar.xdr.ScVal { .I256(stellar.xdr.Int256Parts { hi_hi: p[0].to_i64(), hi_lo: p[1], lo_hi: p[2], lo_lo: p[3] }) }
+
+fn Host.on_number(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  let made: Option<(u64, stellar.xdr.ScVal)> = match import {
+    .ObjFromU64 => .Some((U64_OBJECT, .U64(a[0]))),
+    .ObjFromI64 => .Some((I64_OBJECT, .I64(a[0].to_i64()))),
+    .TimepointObjFromU64 => .Some((TIMEPOINT_OBJECT, .Timepoint(a[0]))),
+    .DurationObjFromU64 => .Some((DURATION_OBJECT, .Duration(a[0]))),
+    .ObjFromU128Pieces => .Some((U128_OBJECT, .U128(stellar.xdr.UInt128Parts { hi: a[0], lo: a[1] }))),
+    .ObjFromI128Pieces => .Some((I128_OBJECT, .I128(stellar.xdr.Int128Parts { hi: a[0].to_i64(), lo: a[1] }))),
+    .ObjFromU256Pieces => .Some((U256_OBJECT, unsigned_256([a[0], a[1], a[2], a[3]]))),
+    .ObjFromI256Pieces => .Some((I256_OBJECT, signed_256([a[0], a[1], a[2], a[3]]))),
+    _ => .None,
+  }
+  if made is .Some(both) { return h.vs.add(both.0, .One(both.1.clone()))? }
+  if import == .U256ValFromBeBytes || import == .I256ValFromBeBytes {
+    h.vs.b.visit(1)?
+    let bytes = h.vs.bytes(a[0])?
+    if bytes.len() != HASH { fail OTHER_SIZE }
+    let p: [u64; 4] = [0; 4]
+    for i in 0..HASH { p[i / 8] = p[i / 8] << 8 | bytes[i].to_u64() }
+    h.vs.b.pay(COPY, HASH)?
+    if import == .U256ValFromBeBytes { return h.vs.make_number(unsigned_256(p), U256_OBJECT)? }
+    // here the network says something else if nothing is left to pay with
+    return h.vs.make_number(signed_256(p), I256_OBJECT) catch { _ => fail BAD_TYPE }
+  }
+  if !is_object(a[0]) {
+    let p: [u64; 4] = match read_small(a[0])? {
+      .I256(x) => [x.hi_hi.to_u64(), x.hi_lo, x.lo_hi, x.lo_lo],
+      _ => [0, 0, 0, body(a[0])],
+    }
+    return h.vs.copy_bytes(big_endian(p))?
+  }
+  h.vs.b.visit(1)?
+  let p = h.vs.pieces(a[0])?
+  match import {
+    .ObjToU64 | .ObjToI64 | .TimepointObjToU64 | .DurationObjToU64 => {
+      h.vs.b.pay(COPY, HANDLE)?
+      p[0]
+    },
+    .ObjToU128Hi64 | .ObjToI128Hi64 | .ObjToU256HiHi | .ObjToI256HiHi => p[0],
+    .ObjToU128Lo64 | .ObjToI128Lo64 | .ObjToU256HiLo | .ObjToI256HiLo => p[1],
+    .ObjToU256LoHi | .ObjToI256LoHi => p[2],
+    .ObjToU256LoLo | .ObjToI256LoLo => p[3],
+    _ => h.vs.copy_bytes(big_endian(p))?,
+  }
+}
+
+fn big_endian(p: [u64; 4]) -> Vec<u8> {
+  let out: Vec<u8> = Vec.with_capacity(HASH)
+  for i in 0..HASH { out.push((p[i / 8] >> 56 - i % 8 * 8).to_u8()) }
+  out
+}

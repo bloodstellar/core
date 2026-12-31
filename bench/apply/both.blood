@@ -14,6 +14,8 @@ layer Counted: Tally {
   fn lines() -> Map<str, u64> { counts.with({ mut all => all.clone() }) }
 }
 
+const DIFFERS: str = "calls that differ"
+
 /// The official host, and beside it the machine in Blood for every call that it can do by now.
 /// A call that ends differently is broken, so that nothing after it looks right.
 layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
@@ -54,7 +56,7 @@ layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
       .Unable(why) => Tally.note("calls not possible yet: $why"),
       .Done(ran) => {
         if !is_same(ran, theirs) {
-          Tally.note("calls that differ")
+          Tally.note(DIFFERS)
           return stellar.apply.Ran { end: .Broken("the machines differ"), ..theirs }
         }
         Tally.note(if theirs.end is .Good(_) { "calls the same, good" } else { "calls the same, failed" })
@@ -82,5 +84,8 @@ fn on_both(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Cont
     } catch { e => .Some(e.text) }
     say_counts(Tally.lines(), [])?
     if problem is .Some(text) { fail Problem { text: text.clone() } }
+    // what cannot be judged by the record of the network may hide this from the rest
+    let n = Tally.lines().get(DIFFERS) ?? 0
+    if n > 0 { fail Problem { text: "the machines differ in $n calls" } }
   }
 }

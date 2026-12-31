@@ -1,0 +1,164 @@
+namespace stellar.machine
+
+// Whole numbers of 256 bits in four parts, the lowest first. Those with a sign have it the way that
+// processors do: the highest bit is set if the number is below zero.
+
+const PART_BITS: u64 = 64
+const WIDE_BITS: u64 = 256
+const NOTHING: [u64; 4] = [0, 0, 0, 0]
+const UNIT: [u64; 4] = [1, 0, 0, 0]
+const LOWEST: [u64; 4] = [0, 0, 0, 0x8000000000000000]
+
+/// A number by its parts as people write them, the highest first. It works the other way round too.
+fn turn(p: [u64; 4]) -> [u64; 4] { [p[3], p[2], p[1], p[0]] }
+
+/// The number that 32 bytes stand for, the highest first.
+fn from_big_endian(bytes: [u8]) -> [u64; 4] requires bytes.len == 32 {
+  [
+    std.bytes.load_u64_be(bytes, 24),
+    std.bytes.load_u64_be(bytes, 16),
+    std.bytes.load_u64_be(bytes, 8),
+    std.bytes.load_u64_be(bytes, 0),
+  ]
+}
+
+/// The number that 32 bytes stand for, the lowest first.
+fn from_little_endian(bytes: [u8]) -> [u64; 4] requires bytes.len == 32 {
+  [
+    std.bytes.load_u64_le(bytes, 0),
+    std.bytes.load_u64_le(bytes, 8),
+    std.bytes.load_u64_le(bytes, 16),
+    std.bytes.load_u64_le(bytes, 24),
+  ]
+}
+
+/// The sum, and if there is one more bit than there is room for.
+fn plus(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+  let (p, c) = std.u64.carrying_add(a[0], b[0], false)
+  let (q, c) = std.u64.carrying_add(a[1], b[1], c)
+  let (r, c) = std.u64.carrying_add(a[2], b[2], c)
+  let (s, c) = std.u64.carrying_add(a[3], b[3], c)
+  ([p, q, r, s], c)
+}
+
+/// The difference, and if it is below zero.
+fn minus(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+  let (p, c) = std.u64.borrowing_sub(a[0], b[0], false)
+  let (q, c) = std.u64.borrowing_sub(a[1], b[1], c)
+  let (r, c) = std.u64.borrowing_sub(a[2], b[2], c)
+  let (s, c) = std.u64.borrowing_sub(a[3], b[3], c)
+  ([p, q, r, s], c)
+}
+
+fn is_below(a: [u64; 4], b: [u64; 4]) -> bool { minus(a, b).1 }
+
+/// `a * b + c + d`, which always fits into two parts: the lower and the upper one.
+@inline(always)
+fn mix_in(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+  let w = std.u64.mul_wide(a, b)
+  let (low, more) = std.u64.carrying_add(w.lo, c, false)
+  let (high, _) = std.u64.carrying_add(w.hi, 0, more)
+  let (low, more) = std.u64.carrying_add(low, d, false)
+  let (high, _) = std.u64.carrying_add(high, 0, more)
+  (low, high)
+}
+
+/// The product, if it fits.
+fn times(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+  let all: [u64; 8] = [0; 8]
+  for i in 0..4 {
+    let carry: u64 = 0
+    for j in 0..4 {
+      let (low, high) = mix_in(a[i], b[j], all[i + j], carry)
+      all[i + j] = low
+      carry = high
+    }
+    all[i + 4] = carry
+  }
+  if all[4] | all[5] | all[6] | all[7] != 0 { return .None }
+  .Some([all[0], all[1], all[2], all[3]])
+}
+
+fn bit(a: [u64; 4], i: u64) -> u64 { a[i / PART_BITS] >> i % PART_BITS & 1 }
+
+fn bits_of(a: [u64; 4]) -> u64 {
+  for i in 0..4 { if a[3 - i] != 0 { return WIDE_BITS - i * PART_BITS - a[3 - i].leading_zeros() } }
+  0
+}
+
+fn shift_up(a: [u64; 4], n: u64) -> [u64; 4] {
+  let out: [u64; 4] = [0; 4]
+  let (parts, bits) = (n / PART_BITS, n % PART_BITS)
+  for i in parts..4 {
+    out[i] = a[i - parts] << bits
+    if bits > 0 && i > parts { out[i] = out[i] | a[i - parts - 1] >> PART_BITS - bits }
+  }
+  out
+}
+
+/// Moves a number down. `sign` is what comes in from above: nothing, or only ones.
+fn shift_down(a: [u64; 4], n: u64, sign: u64) -> [u64; 4] {
+  let out: [u64; 4] = [sign; 4]
+  let (parts, bits) = (n / PART_BITS, n % PART_BITS)
+  for i in parts..4 {
+    out[i - parts] = a[i] >> bits
+    if bits > 0 { out[i - parts] = out[i - parts] | (if i < 3 { a[i + 1] } else { sign }) << PART_BITS - bits }
+  }
+  out
+}
+
+/// How often `b` fits into `a`, and what is left. Nothing if `b` is zero.
+fn split(a: [u64; 4], b: [u64; 4]) -> Option<([u64; 4], [u64; 4])> {
+  if b == NOTHING { return .None }
+  let (long, short) = (bits_of(a), bits_of(b))
+  if long < short { return .Some((NOTHING, a)) }
+  let (rest, often) = (a, NOTHING)
+  let step = shift_up(b, long - short)
+  for i in 0..=long - short {
+    let (less, is_too_much) = minus(rest, step)
+    if !is_too_much {
+      rest = less
+      let at = long - short - i
+      often[at / PART_BITS] = often[at / PART_BITS] | 1 << at % PART_BITS
+    }
+    step = shift_down(step, 1, 0)
+  }
+  .Some((often, rest))
+}
+
+fn is_negative(a: [u64; 4]) -> bool { a[3] >> 63 == 1 }
+
+fn negated(a: [u64; 4]) -> [u64; 4] { minus(NOTHING, a).0 }
+
+/// How far a number is from zero.
+fn size_of(a: [u64; 4]) -> [u64; 4] { if is_negative(a) { negated(a) } else { a } }
+
+/// A number by its distance from zero and its sign, if there is one that far away.
+fn signed(size: [u64; 4], is_below_zero: bool) -> Option<[u64; 4]> {
+  if is_negative(size) && !(is_below_zero && size == LOWEST) { return .None }
+  .Some(if is_below_zero { negated(size) } else { size })
+}
+
+/// The sum of numbers with a sign, if it fits.
+fn plus_signed(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+  let sum = plus(a, b).0
+  if is_negative(a) == is_negative(b) && is_negative(sum) != is_negative(a) { .None } else { .Some(sum) }
+}
+
+fn minus_signed(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+  let rest = minus(a, b).0
+  if is_negative(a) != is_negative(b) && is_negative(rest) != is_negative(a) { .None } else { .Some(rest) }
+}
+
+fn times_signed(a: [u64; 4], b: [u64; 4]) -> Option<[u64; 4]> {
+  let .Some(size) = times(size_of(a), size_of(b)) else { return .None }
+  signed(size, is_negative(a) != is_negative(b))
+}
+
+fn split_signed(a: [u64; 4], b: [u64; 4]) -> Option<([u64; 4], [u64; 4])> {
+  let .Some(both) = split(size_of(a), size_of(b)) else { return .None }
+  let (often, rest) = both
+  let .Some(often) = signed(often, is_negative(a) != is_negative(b)) else { return .None }
+  // what is left is never below zero, whatever the signs are
+  .Some((often, if is_negative(a) && rest != NOTHING { minus(size_of(b), rest).0 } else { rest }))
+}

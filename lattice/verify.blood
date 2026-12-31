@@ -1,0 +1,205 @@
+namespace stellar.lattice
+
+// Signatures with ML-DSA, FIPS 204. Here they are only checked, and all of what is needed for this
+// is public. So nothing here takes care that its time says nothing about its input.
+
+/// One of the three sizes that ML-DSA comes in.
+@derive(Copy)
+pub struct Kind {
+  pub rows: u64
+  pub columns: u64
+  /// How many coefficients of the challenge are not 0.
+  pub ones: u64
+  /// How far the coefficients of a secret are from 0.
+  pub secret: u64
+  /// The bits of a coefficient of the answer.
+  pub bits: u64
+  /// What the higher part of a coefficient is counted in.
+  pub step: u64
+  pub hints: u64
+  pub hash: u64
+}
+
+pub const ML_DSA_44: Kind = Kind { rows: 4, columns: 4, ones: 39, secret: 2, bits: 18, step: (Q - 1) / 44, hints: 80, hash: 32 }
+
+pub const ML_DSA_65: Kind = Kind { rows: 6, columns: 5, ones: 49, secret: 4, bits: 20, step: (Q - 1) / 16, hints: 55, hash: 48 }
+
+pub const ML_DSA_87: Kind = Kind { rows: 8, columns: 7, ones: 60, secret: 2, bits: 20, step: (Q - 1) / 16, hints: 75, hash: 64 }
+
+const SEED: u64 = 32
+
+/// The bits of a coefficient of a key, and those that a key leaves out.
+pub const KEY_BITS: u64 = 10
+
+pub const LEFT_OUT: u64 = 13
+
+pub fn Kind.key_size(k: Kind) -> u64 { SEED + k.rows * KEY_BITS * N / 8 }
+
+pub fn Kind.signature_size(k: Kind) -> u64 { k.hash + k.columns * k.bits * N / 8 + k.hints + k.rows }
+
+/// The bits of the higher part of a coefficient.
+pub fn Kind.high_bits(k: Kind) -> u64 { if (Q - 1) / k.step == 44 { 6 } else { 4 } }
+
+/// What the coefficients of an answer have to stay below.
+pub fn Kind.reach(k: Kind) -> u64 { (1 << k.bits - 1) - k.ones * k.secret }
+
+pub struct Key {
+  kind: Kind
+  matrix: Vec<[u64; 256]>
+  parts: Vec<[u64; 256]>
+  hash: [u8; 64]
+}
+
+pub struct Signature { challenge: Vec<u8>, answer: Vec<[u64; 256]>, hints: Vec<[bool; 256]> }
+
+/// Reads a key of the right size. Every one has a meaning.
+pub fn Key.read(kind: Kind, bytes: [u8]) -> Key {
+  let parts: Vec<[u64; 256]> = Vec.with_capacity(kind.rows)
+  let size = KEY_BITS * N / 8
+  for i in 0..kind.rows {
+    let part = unpack(bytes[SEED + i * size..SEED + (i + 1) * size], KEY_BITS)
+    for j in 0..N { part[j] = part[j] << LEFT_OUT }
+    spread(mut part)
+    parts.push(part)
+  }
+  let hash: [u8; 64] = [0; 64]
+  std.crypto.shake256_into(bytes, mut hash)
+  Key { kind, matrix: matrix_of(kind, bytes[0..SEED]), parts, hash }
+}
+
+/// Algorithm 32: all numbers of the matrix come from one seed. They are spread already.
+pub fn matrix_of(kind: Kind, seed: [u8]) -> Vec<[u64; 256]> {
+  let out: Vec<[u64; 256]> = Vec.with_capacity(kind.rows * kind.columns)
+  for r in 0..kind.rows {
+    for s in 0..kind.columns {
+      let h = std.crypto.Shake128.new()
+      h.update(seed)
+      h.update([s.to_u8(), r.to_u8()])
+      let p: [u64; 256] = [0; 256]
+      let block: [u8; 168] = [0; 168]
+      let n: u64 = 0
+      while n < N {
+        h.squeeze(mut block)
+        for i in 0..block.len() / 3 {
+          let x = block[3 * i].to_u64() | block[3 * i + 1].to_u64() << 8 | (block[3 * i + 2] & 127).to_u64() << 16
+          if x < Q && n < N {
+            p[n] = x
+            n += 1
+          }
+        }
+      }
+      out.push(p)
+    }
+  }
+  out
+}
+
+/// Algorithm 27. There is no signature if the hints are not in order or an answer is too large.
+pub fn Signature.read(kind: Kind, bytes: [u8]) -> Option<Signature> {
+  let size = kind.bits * N / 8
+  let hints_at = kind.hash + kind.columns * size
+  let .Some(hints) = read_hints(kind, bytes[hints_at..bytes.len()]) else { return .None }
+  let answer: Vec<[u64; 256]> = Vec.with_capacity(kind.columns)
+  for i in 0..kind.columns {
+    let p = unpack(bytes[kind.hash + i * size..kind.hash + (i + 1) * size], kind.bits)
+    for j in 0..N {
+      p[j] = minus(1 << kind.bits - 1, p[j])
+      if size_of(p[j]) >= kind.reach() { return .None }
+    }
+    answer.push(p)
+  }
+  .Some(Signature { challenge: bytes[0..kind.hash].to_vec(), answer, hints: hints.clone() })
+}
+
+/// Algorithm 21. The last bytes say where the hints of each row end.
+fn read_hints(kind: Kind, bytes: [u8]) -> Option<Vec<[bool; 256]>> {
+  let out: Vec<[bool; 256]> = Vec.with_capacity(kind.rows)
+  let at: u64 = 0
+  for i in 0..kind.rows {
+    let end = bytes[kind.hints + i].to_u64()
+    if end < at || end > kind.hints { return .None }
+    let row: [bool; 256] = [false; 256]
+    for j in at..end {
+      if j > at && bytes[j - 1] >= bytes[j] { return .None }
+      row[bytes[j].to_u64()] = true
+    }
+    at = end
+    out.push(row)
+  }
+  for j in at..kind.hints { if bytes[j] != 0 { return .None } }
+  .Some(out)
+}
+
+/// Algorithm 29: a polynomial with a few 1 and -1.
+pub fn challenge_of(kind: Kind, hash: [u8]) -> [u64; 256] {
+  let h = std.crypto.Shake256.new()
+  h.update(hash)
+  let signs: [u8; 8] = [0; 8]
+  h.squeeze(mut signs)
+  let out: [u64; 256] = [0; 256]
+  let byte: [u8; 1] = [0]
+  for k in 0..kind.ones {
+    let i = N - kind.ones + k
+    h.squeeze(mut byte)
+    while byte[0].to_u64() > i { h.squeeze(mut byte) }
+    let j = byte[0].to_u64()
+    out[i] = out[j]
+    out[j] = if signs[k / 8] >> (k % 8).to_u8() & 1 == 1 { Q - 1 } else { 1 }
+  }
+  out
+}
+
+/// What is signed in place of a message. The context has up to 255 bytes.
+pub fn digest(key_hash: [u8], message: [u8], context: [u8]) -> [u8; 64] {
+  let h = std.crypto.Shake256.new()
+  h.update(key_hash)
+  h.update([0, context.len().to_u8()])
+  h.update(context)
+  h.update(message)
+  let out: [u8; 64] = [0; 64]
+  h.squeeze(mut out)
+  out
+}
+
+/// The hash that a challenge is made from.
+pub fn hash_of(kind: Kind, digest: [u8], high: [[u64; 256]]) -> Vec<u8> {
+  let bytes: Vec<u8> = []
+  for p in high { pack(p, kind.high_bits(), mut bytes) }
+  let h = std.crypto.Shake256.new()
+  h.update(digest)
+  h.update(bytes)
+  let out: Vec<u8> = Vec.filled(kind.hash, 0)
+  h.squeeze(mut out)
+  out
+}
+
+/// Algorithms 3 and 8.
+pub fn Key.accepts(key: Key, message: [u8], context: [u8], signature: Signature) -> bool {
+  let kind = key.kind
+  let challenge = challenge_of(kind, signature.challenge)
+  spread(mut challenge)
+  let answer: Vec<[u64; 256]> = Vec.with_capacity(kind.columns)
+  for part in signature.answer {
+    let p = part
+    spread(mut p)
+    answer.push(p)
+  }
+  let high: Vec<[u64; 256]> = Vec.with_capacity(kind.rows)
+  for i in 0..kind.rows {
+    let w: [u64; 256] = [0; 256]
+    for j in 0..kind.columns { add_product(mut w, key.matrix[i * kind.columns + j], answer[j]) }
+    for j in 0..N { w[j] = minus(w[j], challenge[j] * key.parts[i][j] % Q) }
+    gather(mut w)
+    for j in 0..N { w[j] = hinted(w[j], signature.hints[i][j], kind.step) }
+    high.push(w)
+  }
+  hash_of(kind, digest(key.hash, message, context), high) == signature.challenge
+}
+
+/// Algorithm 40: the higher part, or the one next to it.
+fn hinted(x: u64, hint: bool, step: u64) -> u64 {
+  let (high, low) = split(x, step)
+  if !hint { return high }
+  let count = (Q - 1) / step
+  if low > 0 && low <= step / 2 { (high + 1) % count } else { (high + count - 1) % count }
+}

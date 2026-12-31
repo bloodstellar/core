@@ -1,7 +1,7 @@
 namespace machine_bench
 
 /// Numbers that look random and are the same for the same start.
-struct Dice { state: u64 }
+struct Dice { state: u64, is_calm: bool = false }
 
 @overflow(wrap)
 fn Dice.next(mut d: Dice) -> u64 {

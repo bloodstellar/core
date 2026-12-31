@@ -1,0 +1,102 @@
+namespace stellar.machine
+
+/// Something that a contract has said. It is only written down when the call is over.
+@derive(Copy)
+struct Event { contract: [u8; 32], topics: u64, data: u64, speaker: Speaker, is_undone: bool = false }
+
+/// Who says something: a contract, or the network about it.
+@derive(Copy, Eq)
+enum Speaker { Contract, System }
+
+const EVENT: u64 = 49
+const HOST_EVENT: u64 = 168
+
+fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    // only someone who looks for a mistake sees what is logged
+    .LogFromLinearMemory => VOID,
+    .ObjCmp => {
+      let order = match (is_object(a[0]), is_object(a[1])) {
+        (true, true) => {
+          h.vs.b.visit(2)?
+          h.vs.order_inside(a[0], a[1])?
+        },
+        (true, false) => {
+          h.vs.b.visit(1)?
+          h.vs.order_inside_small(a[0], a[1])?
+        },
+        (false, true) => {
+          h.vs.b.visit(1)?
+          turned(h.vs.order_inside_small(a[1], a[0])?)
+        },
+        (false, false) => { fail BAD_TYPE },
+      }
+      match order { .Less => std.u64.MAX, .Equal => 0, .Greater => 1 }
+    },
+    .ContractEvent => {
+      h.record(a[0], a[1], .Contract)?
+      VOID
+    },
+    .GetLedgerVersion => number(VERSION.to_u64()),
+    .GetLedgerSequence => number(h.now.sequence.to_u64()),
+    .GetLedgerTimestamp => h.vs.make_number(.U64(h.now.time), U64_OBJECT)?,
+    .FailWithError => {
+      if middle(a[0]) != 0 { fail .Of(.Context(.UnexpectedType)) }
+      fail .Of(.Contract((a[0] >> HALF).to_u32()))
+    },
+    .GetLedgerNetworkId => h.vs.copy_bytes(h.now.network.to_vec())?,
+    .GetCurrentContractAddress => {
+      h.vs.b.pay(COPY, HASH)?
+      h.vs.add(ADDRESS_OBJECT, .One(.Address(.Contract(h.contract()))))?
+    },
+    _ => number(h.now.last_ledger()?.to_u64()),
+  }
+}
+
+fn Host.record(mut h: Host, topics: u64, data: u64, speaker: Speaker) fails { Fault } {
+  h.vs.b.pay(COPY, HASH)?
+  let _ = h.vs.copy_bytes(h.contract().to_vec())?
+  h.vs.b.pay_list(LIST, EVENT, 1)?
+  h.events.push(Event { contract: h.contract(), topics, data, speaker })
+}
+
+fn turned(order: Ordering) -> Ordering { match order { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }
+
+/// What a call can find out about the ledger that it is in.
+@derive(Copy)
+struct Now { network: [u8; 32], sequence: u32, time: u64, most_ttl: u32, reserve: u32 }
+
+/// The last ledger that anything can be paid for by now.
+fn Now.last_ledger(now: Now) -> u32 fails { Fault } {
+  let last = now.sequence.to_u64() + now.most_ttl.saturating_sub(1).to_u64()
+  if last > std.u32.MAX.to_u64() { fail .Of(.Context(.InternalError)) }
+  last.to_u32()
+}
+
+/// Writes down all events. The network does so even if the call has failed, and also with those that
+/// do not count because of that.
+fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
+  h.vs.b.depth = 0
+  let out: Vec<stellar.xdr.ContractEvent> = Vec.with_capacity(h.events.len())
+  for event in h.events {
+    h.vs.b.visit(1)?
+    let topics = h.vs.give_out_list(event.topics)?
+    let data = h.vs.give_out(event.data, .Other)?
+    h.vs.b.visit(1)?
+    h.vs.b.pay(COPY, HASH)?
+    h.vs.b.pay_list(LIST, HOST_EVENT, 1)?
+    if event.is_undone { continue }
+    let type_: stellar.xdr.ContractEventType = if event.speaker == .System { .System } else { .Contract }
+    out.push(stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(event.contract), type_, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) })
+  }
+  out
+}
+
+fn Budget.write_event(mut b: Budget, event: stellar.xdr.ContractEvent) fails { Fault } {
+  b.write_many(2, NUMBER)?
+  if event.contract_id.is_some() { b.write(HASH)? }
+  b.write_many(3, NUMBER)?
+  let .V0(said) = event.body
+  for topic in said.topics { b.write_value(topic, MOST_STEPS - 4)? }
+  b.write_value(said.data, MOST_STEPS - 3)?
+}

@@ -1,0 +1,43 @@
+namespace stellar.machine
+
+// Amounts of assets are signed numbers of 128 bits.
+
+fn amount_of(x: i64) -> stellar.xdr.Int128Parts { stellar.xdr.Int128Parts { hi: x >> 63, lo: x.to_u64() } }
+
+fn is_below_zero(x: stellar.xdr.Int128Parts) -> bool { x.hi < 0 }
+
+fn is_more_than_nothing(x: stellar.xdr.Int128Parts) -> bool { x.hi > 0 || x.hi == 0 && x.lo > 0 }
+
+/// If `x` is less than `y`.
+fn is_less(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> bool { x.hi < y.hi || x.hi == y.hi && x.lo < y.lo }
+
+/// The sum of two amounts, or nothing if it is too large.
+@overflow(wrap)
+fn raised(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
+  let lo = x.lo + y.lo
+  let hi = x.hi + y.hi + (if lo < x.lo { 1 } else { 0 })
+  if is_below_zero(x) == is_below_zero(y) && is_below_zero(x) != (hi < 0) { return .None }
+  .Some(stellar.xdr.Int128Parts { hi, lo })
+}
+
+@overflow(wrap)
+fn lowered(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
+  let lo = x.lo - y.lo
+  let hi = x.hi - y.hi - (if x.lo < y.lo { 1 } else { 0 })
+  if is_below_zero(x) != is_below_zero(y) && is_below_zero(x) != (hi < 0) { return .None }
+  .Some(stellar.xdr.Int128Parts { hi, lo })
+}
+
+/// An amount as accounts and trust lines have it, if it is small enough.
+fn short(x: stellar.xdr.Int128Parts) -> Option<i64> { if x.hi == x.lo.to_i64() >> 63 { .Some(x.lo.to_i64()) } else { .None } }
+
+/// The amount that a value stands for.
+fn Values.amount(mut vs: Values, v: u64) -> stellar.xdr.Int128Parts fails { Fault } {
+  if type_of(v) == I128_SMALL { return amount_of(signed_body(v)) }
+  need_type(v, I128_OBJECT)?
+  vs.b.visit(4)?
+  let .I128(x) = vs.one(v)? else { fail .Of(.Object(.InternalError)) }
+  x
+}
+
+fn Values.make_amount(mut vs: Values, x: stellar.xdr.Int128Parts) -> u64 fails { Fault } { vs.make_number(.I128(x), I128_OBJECT)? }

@@ -1,0 +1,78 @@
+namespace stellar.machine
+
+/// An odd number that others are counted by, like the hours of a clock. To multiply without any division,
+/// numbers are kept as their product with 2^256: `enter` brings them there, `leave` brings them back.
+struct Modulus {
+  m: [u64; 4]
+  // what makes the lowest part of a number nothing, together with `m`
+  low: u64
+  // 2^256 and 2^512
+  one: [u64; 4]
+  square: [u64; 4]
+}
+
+@overflow(wrap)
+fn Modulus.of(m: [u64; 4]) -> Modulus {
+  let inverse: u64 = m[0]
+  // every step makes twice as many of the lowest bits right, and three are right from the start
+  for _ in 0..5 { inverse *= 2 - m[0] * inverse }
+  let n = Modulus { m, low: 0 - inverse, one: NOTHING, square: NOTHING }
+  let x = UNIT
+  for i in 0..2 * WIDE_BITS {
+    if i == WIDE_BITS { n.one = x }
+    x = n.add(x, x)
+  }
+  Modulus { square: x, ..n }
+}
+
+fn Modulus.add(n: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+  let (sum, has_more) = plus(a, b)
+  let (less, is_below_zero) = minus(sum, n.m)
+  if has_more || !is_below_zero { less } else { sum }
+}
+
+fn Modulus.sub(n: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+  let (rest, is_below_zero) = minus(a, b)
+  if is_below_zero { plus(rest, n.m).0 } else { rest }
+}
+
+/// The product of two numbers that have entered. Only one of them has to be below the modulus.
+fn Modulus.mul(n: Modulus, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+  let (p, q, r, s, top) = (0u64, 0u64, 0u64, 0u64, 0u64)
+  for i in 0..4 {
+    let (t0, c) = mix_in(a[0], b[i], p, 0)
+    let (t1, c) = mix_in(a[1], b[i], q, c)
+    let (t2, c) = mix_in(a[2], b[i], r, c)
+    let (t3, c) = mix_in(a[3], b[i], s, c)
+    let (t4, more) = std.u64.carrying_add(top, c, false)
+    let k = t0.wrapping_mul(n.low)
+    let (_, c) = mix_in(k, n.m[0], t0, 0)
+    let (u0, c) = mix_in(k, n.m[1], t1, c)
+    let (u1, c) = mix_in(k, n.m[2], t2, c)
+    let (u2, c) = mix_in(k, n.m[3], t3, c)
+    let (u3, again) = std.u64.carrying_add(t4, c, false)
+    p = u0
+    q = u1
+    r = u2
+    s = u3
+    top = if more || again { 1 } else { 0 }
+  }
+  let (less, is_below_zero) = minus([p, q, r, s], n.m)
+  if top == 1 || !is_below_zero { less } else { [p, q, r, s] }
+}
+
+fn Modulus.enter(n: Modulus, a: [u64; 4]) -> [u64; 4] { n.mul(a, n.square) }
+
+fn Modulus.leave(n: Modulus, a: [u64; 4]) -> [u64; 4] { n.mul(a, UNIT) }
+
+fn Modulus.power(n: Modulus, a: [u64; 4], exponent: [u64; 4]) -> [u64; 4] {
+  let result = n.one
+  for i in 0..bits_of(exponent) {
+    result = n.mul(result, result)
+    if bit(exponent, bits_of(exponent) - 1 - i) == 1 { result = n.mul(result, a) }
+  }
+  result
+}
+
+/// One divided by a number. The modulus has to be a prime.
+fn Modulus.invert(n: Modulus, a: [u64; 4]) -> [u64; 4] { n.power(a, minus(n.m, [2, 0, 0, 0]).0) }

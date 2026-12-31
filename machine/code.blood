@@ -1,0 +1,88 @@
+namespace stellar.machine
+
+fn Host.on_code(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .UpdateCurrentContractWasm => {
+      let hash = h.hash_of(a[0])?
+      h.need_code(hash)?
+      h.update(.Wasm(hash))?
+    },
+    .UpdateCurrentContractExecutableRef => {
+      let code = h.reference(a[0], a[1])?
+      h.need_reference(code)?
+      h.update(.ExternalRef(move code))?
+    },
+    .CreateExecutableTag => {
+      h.vs.b.visit(1)?
+      return h.vs.add(TAG_OBJECT, .One(.ExecutableTag(h.vs.copied_bytes(a[0])?)))?
+    },
+    .GetAddressExecutable => { return h.code_of_address(a[0])? },
+    .GetAddressFromMuxedAddress => {
+      h.vs.b.visit(1)?
+      h.vs.b.pay(COPY, HASH)?
+      let address: stellar.xdr.ScAddress = match h.vs.one(a[0])? {
+        .Address(.MuxedAccount(m)) => .Account(.PublicKeyTypeEd25519(m.ed25519)),
+        .Address(.MuxedContract(m)) => .Contract(m.contract_id),
+        _ => { fail .Of(.Object(.InternalError)) },
+      }
+      return h.vs.add_address(address)?
+    },
+    .GetIdFromMuxedAddress => {
+      h.vs.b.visit(1)?
+      let id = match h.vs.one(a[0])? {
+        .Address(.MuxedAccount(m)) => m.id,
+        .Address(.MuxedContract(m)) => m.id,
+        _ => { fail .Of(.Object(.InternalError)) },
+      }
+      return h.vs.make_number(.U64(id), U64_OBJECT)?
+    },
+    // the others do nothing
+    _ => {},
+  }
+  VOID
+}
+
+/// Gives the contract that runs other code, from its next call on.
+fn Host.update(mut h: Host, move code: stellar.xdr.ContractExecutable) fails { Fault } {
+  h.vs.b.pay(COPY, HASH)?
+  let key = h.vs.b.data_key(h.contract(), .LedgerKeyContractInstance, .Persistent)?
+  let old = h.instance(key)?.executable
+  let name = h.name("executable_update")?
+  let before = h.parts_of_code(old)?
+  let before = h.value_of_code(before)?
+  let after = h.parts_of_code(code)?
+  let after = h.value_of_code(after)?
+  let topics = h.vs.new_list([name, before, after])?
+  let data = h.vs.new_list([])?
+  h.record(topics, data, .System)?
+  h.store_instance(key, .Some(move code), .None)?
+}
+
+/// What runs at an address, if there is anything.
+fn Host.code_of_address(mut h: Host, v: u64) -> u64 fails { Fault } {
+  let list: Vec<u64> = match h.address_of(v)? {
+    .Account(.PublicKeyTypeEd25519(account)) => {
+      let key = h.vs.b.account_key(account)?
+      if !h.store.has(mut h.vs.b, key)? { return VOID }
+      [h.name("Account")?]
+    },
+    .Contract(contract) => {
+      let key = h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)?
+      let .Some(at) = h.store.look(mut h.vs.b, key)? else { return VOID }
+      let hash: Option<[u8; 32]> = match h.vs.b.pay_instance(h.store.data(at)?)?.executable {
+        .Wasm(hash) => .Some(hash),
+        .StellarAsset => .None,
+        .ExternalRef(code) => .Some(h.follow(code)?),
+      }
+      match hash {
+        .Some(hash) => {
+          let bytes = h.vs.copy_bytes(hash.to_vec())?
+          [h.name("Wasm")?, bytes]
+        },
+        .None => [h.name("StellarAsset")?],
+      }
+    },
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+  h.vs.new_list(move list)?
+}

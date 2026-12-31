@@ -240,6 +240,45 @@ fn Desk.can_run(
   can
 }
 
+/// What a call does, and what of its fee for rent and events it used. The ledger
+/// stays as it was. With `other`, the lifetimes there that nothing was recorded
+/// about end with that ledger.
+priv fn stellar.apply.Ledger.attempt(
+  mut l: stellar.apply.Ledger,
+  terms: stellar.apply.Terms,
+  tx: stellar.apply.Tx,
+  index: u64,
+  fee: i64,
+  rest: i64,
+  other: Option<(stellar.xdr.LedgerFootprint, u32)>,
+  mut ours: stellar.apply.Effects,
+) -> (stellar.xdr.TransactionResult, i64) needs { stellar.apply.Contracts } fails { stellar.xdr.Error, stellar.apply.Error } {
+  let version = l.version()
+  let level = l.enter()
+  if other is .Some((footprint, until)) { l.guess(footprint, until)? }
+  let raises: Map<stellar.apply.Name, u32> = Map.new()
+  let (verdict, used) = l.run_contract(terms, tx, l.seed(index), mut raises, mut ours)?
+  let answer = tx.answer(verdict, fee, version)
+  // what is recorded is the result after the refund
+  l.give_back(tx, tx.resource_fee() - terms.fixed_fee(tx, version) - rest, mut answer)?
+  l.undo(level)
+  (answer, used)
+}
+
+priv fn stellar.apply.Ledger.guess(
+  mut l: stellar.apply.Ledger,
+  footprint: stellar.xdr.LedgerFootprint,
+  until: u32,
+) fails { stellar.xdr.Error } {
+  for key in footprint.read_write {
+    let hash = stellar.apply.piece_name(key)?.hash
+    if l.read(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: hash }))? is .Some(entry) && entry.last_modified_ledger_seq == 0 {
+      let data = stellar.xdr.TtlEntry { key_hash: hash, live_until_ledger_seq: until }
+      l.put(stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .Ttl(data), ext: .V0 })?
+    }
+  }
+}
+
 /// Gives other code to what a call runs. What the network has counted in the
 /// code stays, so the work that a call may do is the same.
 fn Desk.exchange(mut d: Desk, mut l: stellar.apply.Ledger, footprint: stellar.xdr.LedgerFootprint) fails { stellar.xdr.Error } {
@@ -285,16 +324,23 @@ fn Desk.call(
     return
   }
   d.exchange(mut l, footprint)?
-  let level = l.enter()
-  let raises: Map<stellar.apply.Name, u32> = Map.new()
-  let ours = stellar.apply.Effects { wanted: true }
-  let (verdict, used) = l.run_contract(terms, tx, l.seed(index), mut raises, mut ours)?
-  let answer = tx.answer(verdict, fee, version)
   let own_fixed = terms.fixed_fee(tx, version)
   let (fixed, rest) = resources_paid(official.meta)
-  // what is recorded is the result after the refund
-  l.give_back(tx, tx.resource_fee() - own_fixed - rest, mut answer)?
-  l.undo(level)
+  let ours = stellar.apply.Effects { wanted: true }
+  let (answer, used) = l.attempt(terms, tx, index, fee, rest, .None, mut ours)?
+  // An entry that grows pays rent for the whole of its lifetime, and a contract
+  // may raise one that ends soon. So one that nothing was recorded about can cost
+  // more than was set aside, although the real one did not.
+  if l.guessed(footprint)? {
+    for part in 0..16 {
+      if result_bytes(answer)? == result_bytes(official.result)? { break }
+      let until = l.header.ledger_seq + terms.settings.archival.max_entry_ttl / 16 * part.to_u32()
+      ours = stellar.apply.Effects { wanted: true }
+      let (again, spent) = l.attempt(terms, tx, index, fee, rest, .Some((footprint.clone(), until)), mut ours)?
+      answer = again
+      used = spent
+    }
+  }
   let theirs = effects(official.meta).operations
   let place = "${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} $what"
   let how = if official.result.result is .TxSuccess(_) || official.result.result is .TxFeeBumpInnerSuccess(_) { "ok" } else { "failed" }

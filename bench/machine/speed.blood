@@ -81,5 +81,5 @@ fn counting(net: Network, code: Vec<u8>, name: str, state: Option<stellar.xdr.Sc
   tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
   tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth: [] }) }]
   let scene = stellar.apply.Scene { network: [7; 32], source: .PublicKeyTypeEd25519([1; 32]), seed: [3; 32], held, restored: [] }
-  Case { terms: net.terms.clone(), header: net.header.clone(), tx, scene, code: code.clone(), is_ready: true }
+  Case { terms: net.terms.clone(), header: net.header.clone(), tx, scene, codes: [code.clone()], is_ready: true, most: 8_000_000 }
 }

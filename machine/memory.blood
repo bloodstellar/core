@@ -1,0 +1,81 @@
+namespace stellar.machine
+
+const TOO_FAR: Fault = .Of(.WasmVm(.IndexBounds))
+const TOO_LARGE: Fault = .Of(.Value(.ArithDomain))
+const NO_INDEX: Fault = .Of(.Object(.IndexBounds))
+const OUT_OF_ORDER: Fault = .Of(.Object(.InvalidInput))
+const OTHER_SIZE: Fault = .Of(.Object(.UnexpectedSize))
+
+/// Contracts can only share a memory that they have named.
+fn Host.need_memory(h: Host) fails { Fault } { if !h.frame.has_memory { fail NO_SUCH } }
+
+/// Where a part of something ends. The network counts such places in 32 bits.
+fn end_of(from: u64, size: u64) -> u64 fails { Fault } {
+  if from + size > std.u32.MAX.to_u64() { fail TOO_LARGE }
+  from + size
+}
+
+fn Host.read_bytes(mut h: Host, memory: [u8], from: u64, size: u64) -> Vec<u8> fails { Fault } {
+  h.vs.b.pay(COPY, size)?
+  h.need_memory()?
+  if from + size > memory.len() { fail TOO_FAR }
+  memory[from..from + size].to_vec()
+}
+
+/// Writes a part of the bytes behind a value into the memory of a contract.
+fn Host.write_bytes(mut h: Host, mut memory: [u8], to: u64, v: u64, from: u64, end: u64) fails { Fault } {
+  let n = end - from
+  h.vs.b.pay(COPY, n)?
+  h.need_memory()?
+  if to + n > memory.len() { fail TOO_FAR }
+  let bytes = h.vs.bytes(v)?
+  for i in 0..n { memory[to + i] = bytes[from + i] }
+}
+
+fn long_at(memory: [u8], at: u64) -> u64 {
+  let x: u64 = 0
+  for i in 0..HANDLE { x = x | memory[at + i].to_u64() << 8 * i }
+  x
+}
+
+/// Reads values that a contract has put next to each other.
+fn Host.read_values(mut h: Host, memory: [u8], from: u64, n: u64) -> Vec<u64> fails { Fault } {
+  h.vs.b.pay_list(LIST, HANDLE, n)?
+  h.vs.b.pay(COPY, 2 * HANDLE * n)?
+  let end = end_of(from, end_of(0, n * HANDLE)?)?
+  h.need_memory()?
+  if end > memory.len() { fail TOO_FAR }
+  h.vs.b.pay(COPY, n * HANDLE)?
+  let list: Vec<u64> = Vec.with_capacity(n)
+  for i in 0..n { list.push(h.known(long_at(memory, from + i * HANDLE))?) }
+  list
+}
+
+fn Host.write_values(mut h: Host, mut memory: [u8], to: u64, list: [u64]) fails { Fault } {
+  let n = list.len()
+  let end = end_of(to, end_of(0, n * HANDLE)?)?
+  h.need_memory()?
+  if end > memory.len() { fail TOO_FAR }
+  h.vs.b.pay(COPY, n * HANDLE)?
+  for i in 0..n {
+    let v = h.lend(list[i])?
+    for k in 0..HANDLE { memory[to + i * HANDLE + k] = (v >> 8 * k).to_u8() }
+  }
+}
+
+/// One of the texts that a contract has a list of, each by its place and its length.
+fn text_at(memory: [u8], from: u64, i: u64) -> [u8] fails { Fault } {
+  let at = from + i * HANDLE
+  if at + HANDLE > memory.len() { fail TOO_FAR }
+  let both = long_at(memory, at)
+  let start = both & std.u32.MAX.to_u64()
+  let end = end_of(start, both >> HALF)?
+  if end > memory.len() { fail TOO_FAR }
+  memory[start..end]
+}
+
+/// A value from the memory of a contract, which nobody has checked yet.
+fn Host.check(mut h: Host, v: u64) fails { Fault } {
+  if !is_good(v) { fail BAD_VALUE }
+  if is_object(v) { h.vs.b.visit(1)? }
+}

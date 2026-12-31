@@ -1,0 +1,128 @@
+namespace stellar.lattice
+
+// Polynomials with 256 coefficients below Q, where x^256 is -1. After `spread` two of them can be
+// multiplied place by place.
+
+pub const Q: u64 = 8_380_417
+
+const N: u64 = 256
+
+const ROOT: u64 = 1_753
+
+/// The powers of ROOT, in the order that the steps of `spread` need them.
+const ROOTS: [u64; 256] = roots()
+
+const INVERSE_OF_N: u64 = power(N, Q - 2)
+
+fn power(x: u64, exponent: u64) -> u64 {
+  let (out, square, left) = (1u64, x, exponent)
+  while left > 0 {
+    if left & 1 == 1 { out = out * square % Q }
+    square = square * square % Q
+    left >>= 1
+  }
+  out
+}
+
+fn roots() -> [u64; 256] {
+  let out: [u64; 256] = [0; 256]
+  let x: u64 = 1
+  for i in 0..N {
+    let turned: u64 = 0
+    for k in 0..8u64 { turned = turned << 1 | i >> k & 1 }
+    out[turned] = x
+    x = x * ROOT % Q
+  }
+  out
+}
+
+/// Algorithm 41 of FIPS 204.
+pub fn spread(mut p: [u64; 256]) {
+  let (m, half) = (0u64, N / 2)
+  while half > 0 {
+    for block in 0..N / 2 / half {
+      m += 1
+      let root = ROOTS[m]
+      let start = 2 * half * block
+      for j in start..start + half {
+        let t = root * p[j + half] % Q
+        p[j + half] = minus(p[j], t)
+        p[j] = plus(p[j], t)
+      }
+    }
+    half /= 2
+  }
+}
+
+/// Algorithm 42, which undoes `spread`.
+pub fn gather(mut p: [u64; 256]) {
+  let (m, half) = (N, 1u64)
+  while half < N {
+    for block in 0..N / 2 / half {
+      m -= 1
+      let root = Q - ROOTS[m]
+      let start = 2 * half * block
+      for j in start..start + half {
+        let t = p[j]
+        p[j] = plus(t, p[j + half])
+        p[j + half] = root * minus(t, p[j + half]) % Q
+      }
+    }
+    half *= 2
+  }
+  for i in 0..N { p[i] = p[i] * INVERSE_OF_N % Q }
+}
+
+@inline
+pub fn plus(a: u64, b: u64) -> u64 {
+  let sum = a + b
+  if sum >= Q { sum - Q } else { sum }
+}
+
+@inline
+pub fn minus(a: u64, b: u64) -> u64 { if a >= b { a - b } else { a + Q - b } }
+
+/// Adds the product of two polynomials that are spread.
+pub fn add_product(mut sum: [u64; 256], a: [u64; 256], b: [u64; 256]) { for i in 0..N { sum[i] = (sum[i] + a[i] * b[i]) % Q } }
+
+/// How far a number is from 0, where numbers above the middle count as negative.
+pub fn size_of(x: u64) -> u64 { std.num.min(x, Q - x) }
+
+/// Splits a number into a multiple of `step` and a rest around 0, algorithm 36.
+pub fn split(x: u64, step: u64) -> (u64, u64) {
+  let low = x % step
+  if low > step / 2 { low = low + Q - step }
+  let high = minus(x, low)
+  // the last multiple is the same as the first one
+  if high == Q - 1 { (0, minus(low, 1)) } else { (high / step, low) }
+}
+
+/// Reads numbers of `bits` bits that follow each other, the lowest bit first.
+pub fn unpack(bytes: [u8], bits: u64) -> [u64; 256] {
+  let out: [u64; 256] = [0; 256]
+  let (held, count, at) = (0u64, 0u64, 0u64)
+  for i in 0..N {
+    while count < bits {
+      held = held | bytes[at].to_u64() << count
+      count += 8
+      at += 1
+    }
+    out[i] = held & (1 << bits) - 1
+    held >>= bits
+    count -= bits
+  }
+  out
+}
+
+pub fn pack(p: [u64; 256], bits: u64, mut out: Vec<u8>) {
+  let (held, count) = (0u64, 0u64)
+  for i in 0..N {
+    held = held | p[i] << count
+    count += bits
+    while count >= 8 {
+      out.push(held.to_u8())
+      held >>= 8
+      count -= 8
+    }
+  }
+}

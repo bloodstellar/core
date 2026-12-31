@@ -19,14 +19,14 @@ fn time_one(name: str, move body: Vec<u8>, n: u64) needs { Official, std.sys.Std
   let file = joined(Parts { types: [1, 0x60, 1, 0x7E, 1, 0x7E], body, elements: [0], table: [0] })
   let m = stellar.engine.load(file) catch { stellar.engine.Refused { reason } => return std.sys.Stdio.eprintln(reason) }
   let host = Host { shared: false }
-  let s = stellar.engine.Instance.new(m, mut host) catch { stellar.engine.Refused { reason } => return std.sys.Stdio.eprintln(reason) }
+  let s = stellar.engine.Instance.new(m, (), mut host) catch { reason => return std.sys.Stdio.eprintln("$reason") }
   let place = Official.open(file)
   let ours: u64 = std.u64.MAX
   let theirs: u64 = std.u64.MAX
   for _ in 0..5 {
     let fuel: u64 = std.u64.MAX >> 1
     let at = std.perf.now_ns()
-    let value = s.call(m, mut host, 0, [n], mut fuel) ?? 0
+    let value = s.call(m, (), mut host, 0, [n], mut fuel) ?? 0
     ours = std.num.min(ours, std.perf.now_ns() - at)
     let fuel: u64 = std.u64.MAX >> 1
     let other: u64 = 0

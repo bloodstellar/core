@@ -1,0 +1,259 @@
+namespace stellar.machine
+
+// How contracts come into the ledger: their code first, and then as many contracts as someone wants with it.
+
+const CONSTRUCTOR: str = "__constructor"
+const FIRST_WITH_CONSTRUCTOR: u32 = 22
+const ASSET: u64 = 45
+
+fn Host.on_create(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .UploadWasm => {
+      h.vs.b.visit(1)?
+      h.upload(shop, h.vs.copied_bytes(a[0])?)?
+    },
+    .GetContractId => {
+      let address = h.address_of(a[0])?
+      let preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address, salt: h.hash_of(a[1])? })
+      h.vs.b.pay(COPY, PREIMAGE)?
+      let id = h.contract_from(preimage)?
+      h.vs.add_address(.Contract(id))?
+    },
+    .GetAssetContractId => {
+      let asset = h.read_asset_wire(a[0])?
+      let id = h.contract_from(.Asset(asset))?
+      h.vs.add_address(.Contract(id))?
+    },
+    .CreateAssetContract => {
+      let asset = h.read_asset_wire(a[0])?
+      h.create(shop, .None, stellar.xdr.CreateContractArgsV2 { contract_id_preimage: .Asset(asset), executable: .StellarAsset, constructor_args: [] }, [])?
+    },
+    .CreateContract => {
+      let code: stellar.xdr.ContractExecutable = .Wasm(h.hash_of(a[1])?)
+      h.create_from(shop, a[0], move code, a[2], .None)?
+    },
+    .CreateContractWithConstructor => {
+      let code: stellar.xdr.ContractExecutable = .Wasm(h.hash_of(a[1])?)
+      h.create_from(shop, a[0], move code, a[2], .Some(a[3]))?
+    },
+    _ => {
+      let code: stellar.xdr.ContractExecutable = .ExternalRef(h.reference(a[1], a[2])?)
+      h.create_from(shop, a[0], move code, a[3], .Some(a[4]))?
+    },
+  }
+}
+
+/// The name that someone has given to some code.
+fn Host.reference(mut h: Host, owner: u64, tag: u64) -> stellar.xdr.ContractExecutableExternalRef fails { Fault } {
+  let executable_owner = h.address_of(owner)?
+  h.vs.b.visit(1)?
+  stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: h.vs.copied_bytes(tag)? }
+}
+
+fn Host.create_from(mut h: Host, shop: Shop, deployer: u64, move executable: stellar.xdr.ContractExecutable, salt: u64, args: Option<u64>) -> u64 fails { Fault } {
+  let address = h.address_of(deployer)?
+  let contract_id_preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address, salt: h.hash_of(salt)? })
+  let constructor_args: Vec<stellar.xdr.ScVal> = []
+  let values: Vec<u64> = []
+  if args is .Some(list) {
+    h.vs.b.visit(1)?
+    constructor_args = h.vs.give_out_list(list)?
+    values = h.vs.copy_list(list)?
+  }
+  h.create(shop, .Some(deployer), stellar.xdr.CreateContractArgsV2 { contract_id_preimage, executable, constructor_args }, move values)?
+}
+
+/// Pays for a copy of all that a new contract is made from.
+fn Budget.pay_making(mut b: Budget, c: stellar.xdr.CreateContractArgsV2) fails { Fault } {
+  b.pay(COPY, CONTRACT_ARGS)?
+  if c.executable is .ExternalRef(other) { b.pay_items(1, other.tag.len())? }
+  b.pay_items(VALUE, c.constructor_args.len())?
+  for arg in c.constructor_args { b.pay_inside(arg)? }
+}
+
+/// Makes a contract. If it gets its address from someone, they have to allow it.
+fn Host.create(mut h: Host, shop: Shop, deployer: Option<u64>, making: stellar.xdr.CreateContractArgsV2, move args: Vec<u64>) -> u64 fails { Fault } {
+  let .Some(address) = deployer else { return h.create_allowed(shop, making, move args)? }
+  h.vs.b.pay_making(making)?
+  h.vs.b.pay_list(LIST, CONTRACT_ARGS, 1)?
+  h.auth.calls.push(.Make(making.clone()))
+  h.enter_trees()?
+  let end = try {
+    h.require(shop, address, [])?
+    h.create_allowed(shop, making, move args)?
+  }
+  h.leave_auth()
+  end?
+}
+
+fn Host.create_allowed(mut h: Host, shop: Shop, making: stellar.xdr.CreateContractArgsV2, move args: Vec<u64>) -> u64 fails { Fault } {
+  let is_asset = making.contract_id_preimage is .Asset(_)
+  if is_asset != (making.executable is .StellarAsset) { fail BAD_VALUE }
+  h.vs.b.pay(COPY, PREIMAGE)?
+  let id = h.contract_from(making.contract_id_preimage)?
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.pay(COPY, EXECUTABLE)?
+  if making.executable is .ExternalRef(other) { h.vs.b.pay_items(1, other.tag.len())? }
+  h.put_contract(id, making.executable)?
+  match making.contract_id_preimage {
+    .Asset(asset) => {
+      h.vs.b.write_plain_asset(asset)?
+      let wire: Vec<u8> = []
+      stellar.xdr.Asset.write(asset, mut wire)
+      let name = h.name("init_asset")?
+      let bytes = h.vs.add_bytes(move wire)?
+      let _ = h.call_contract(shop, id, name, [bytes], .Plain)?
+    },
+    .Address(_) => h.construct(shop, id, move args)?,
+  }
+  h.vs.add_address(.Contract(id))?
+}
+
+/// Puts a new contract into the ledger.
+fn Host.put_contract(mut h: Host, id: [u8; 32], executable: stellar.xdr.ContractExecutable) fails { Fault } {
+  let key = h.instance_key(id)?
+  if h.store.has(mut h.vs.b, key)? {
+    let _ = h.vs.copy_bytes(id.to_vec())?
+    fail .Of(.Storage(.ExistingValue))
+  }
+  match executable {
+    .Wasm(hash) => h.need_code(hash)?,
+    .ExternalRef(code) => h.need_reference(code)?,
+    .StellarAsset => {},
+  }
+  // the network looks again before it writes
+  let _ = h.store.has(mut h.vs.b, key)?
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.pay(ALLOC, ENTRY)?
+  let val: stellar.xdr.ScVal = .ContractInstance(stellar.xdr.ScContractInstance { executable: executable.clone(), storage: .None })
+  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract: .Contract(id), key: .LedgerKeyContractInstance, durability: .Persistent, val }
+  h.store.put(mut h.vs.b, key, new_entry(.ContractData(move data)), .Some(h.persistent_until))?
+}
+
+fn Host.need_reference(mut h: Host, code: stellar.xdr.ContractExecutableExternalRef) fails { Fault } {
+  let key = h.vs.b.tag_key(code)?
+  if !h.store.has(mut h.vs.b, key)? { fail NOT_THERE }
+}
+
+/// An entry as contracts write it. The ledger adds itself when the change was last.
+fn new_entry(move data: stellar.xdr.LedgerEntryData) -> stellar.xdr.LedgerEntry { stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data, ext: .V0 } }
+
+/// Lets a new contract get ready, if it wants to.
+fn Host.construct(mut h: Host, shop: Shop, id: [u8; 32], move args: Vec<u64>) fails { Fault } {
+  if h.version_of(shop, id)? < FIRST_WITH_CONSTRUCTOR {
+    if args.is_empty() { return }
+    fail FORBIDDEN
+  }
+  let name = h.name(CONSTRUCTOR)?
+  let way: Way = if args.is_empty() { .Optional } else { .Helper }
+  let result = h.call_contract(shop, id, name, move args, way) catch { fault => fail if can_go_on(fault) { FORBIDDEN } else { fault } }
+  if result != VOID { fail BAD_TYPE }
+}
+
+/// The version of the protocol that the code of a contract was made for. The network starts the code to find that out.
+fn Host.version_of(mut h: Host, shop: Shop, contract: [u8; 32]) -> u32 fails { Fault } {
+  let key = h.instance_key(contract)?
+  let hash = match h.instance(key)?.executable {
+    .Wasm(hash) => hash,
+    .StellarAsset => { return VERSION },
+    .ExternalRef(code) => h.follow(code)?,
+  }
+  h.vs.b.pay(COPY, HASH)?
+  let key = h.vs.b.code_key(hash)?
+  let frame = Frame {}
+  if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
+    let _ = h.start(shop, ready, Inputs.of(ready.module), mut frame)?
+    return ready.version
+  }
+  let (code, inputs) = h.code(hash)?
+  h.pay_parse(inputs)?
+  let ready = make(code)?
+  h.pay_imports(ready.module)?
+  let _ = h.start(shop, ready, inputs, mut frame)?
+  ready.version
+}
+
+/// The address that a new contract gets.
+fn Host.contract_from(mut h: Host, preimage: stellar.xdr.ContractIdPreimage) -> [u8; 32] fails { Fault } {
+  let _ = h.vs.copy_bytes(h.now.network.to_vec())?
+  h.vs.b.visit(2)?
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.write(NUMBER)?
+  h.vs.b.write(HASH)?
+  h.vs.b.write(NUMBER)?
+  match preimage {
+    .Address(from) => {
+      h.vs.b.write_address(from.address)?
+      h.vs.b.write(HASH)?
+    },
+    .Asset(asset) => h.vs.b.write_plain_asset(asset)?,
+  }
+  let whole: stellar.xdr.HashIdPreimage = .ContractId(stellar.xdr.HashIdPreimageContractId { network_id: h.now.network, contract_id_preimage: preimage.clone() })
+  let wire: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(whole, mut wire) catch { _ => fail OVER }
+  h.vs.b.pay(SHA256, wire.len())?
+  std.crypto.sha256(wire)
+}
+
+/// Reads an asset that a contract has as bytes.
+fn Host.read_asset_wire(mut h: Host, v: u64) -> stellar.xdr.Asset fails { Fault } {
+  h.vs.b.visit(1)?
+  h.vs.b.pay(READ, h.vs.bytes(v)?.len())?
+  let w = Wire { bytes: h.vs.bytes(v)?.to_vec() }
+  let kind = w.peek(0)?
+  if kind > 2 { fail BAD_VALUE }
+  // the kind of the key of the issuer, which is wrong before the key is too short
+  if kind > 0 && w.peek(if kind == 1 { 8 } else { 16 })? != 0 { fail BAD_VALUE }
+  let asset = stellar.xdr.Asset.read(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) }
+  if w.at != w.bytes.len() { fail BAD_VALUE }
+  asset
+}
+
+/// Puts code into the ledger, after all has been tried that could go wrong with it.
+fn Host.upload(mut h: Host, shop: Shop, move code: Vec<u8>) -> u64 fails { Fault } {
+  h.vs.b.pay_list(LIST, 1, HASH)?
+  h.vs.b.pay(SHA256, code.len())?
+  let hash = std.crypto.sha256(code)
+  h.vs.b.pay(COPY, HASH)?
+  let old = Inputs.Bytes(code.len())
+  h.pay_parse(old)?
+  let ready = make(code)?
+  h.pay_imports(ready.module)?
+  let frame = Frame {}
+  let _ = h.start(shop, ready, old, mut frame)?
+  h.pay_parse(old)?
+  if !ready.module.can_be_counted() { fail BAD_CODE }
+  let ext: stellar.xdr.ContractCodeEntryExt = .V1(stellar.xdr.ContractCodeEntryV1 { ext: .V0, cost_inputs: cost_inputs(ready.module.counts()) })
+  let name = h.vs.copy_bytes(hash.to_vec())?
+  let key = h.vs.b.code_key(hash)?
+  if h.store.has(mut h.vs.b, key)? {
+    let at = h.store.get(mut h.vs.b, key)?
+    // what older versions have not counted yet gets counted now
+    if h.store.entry(at)?.data is .ContractCode(there) && wire_of_inputs(there.ext) == wire_of_inputs(ext) { return name }
+  }
+  h.vs.b.pay(ALLOC, ENTRY)?
+  h.store.put(mut h.vs.b, key, new_entry(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code })), .Some(h.persistent_until))?
+  name
+}
+
+fn wire_of_inputs(ext: stellar.xdr.ContractCodeEntryExt) -> Vec<u8> {
+  let out: Vec<u8> = []
+  stellar.xdr.ContractCodeEntryExt.write(ext, mut out)
+  out
+}
+
+fn cost_inputs(c: stellar.engine.Counts) -> stellar.xdr.ContractCodeCostInputs {
+  stellar.xdr.ContractCodeCostInputs {
+    ext: .V0,
+    n_instructions: c.instructions.to_u32(),
+    n_functions: c.functions.to_u32(),
+    n_globals: c.globals.to_u32(),
+    n_table_entries: c.table_entries.to_u32(),
+    n_types: c.types.to_u32(),
+    n_data_segments: c.data_segments.to_u32(),
+    n_elem_segments: c.elem_segments.to_u32(),
+    n_imports: c.imports.to_u32(),
+    n_exports: c.exports.to_u32(),
+    n_data_segment_bytes: c.data_bytes.to_u32(),
+  }
+}

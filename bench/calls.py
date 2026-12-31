@@ -19,6 +19,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 
 ARCHIVE = "https://history.stellar.org/prd/core-live/core_live_001"
 LAKE = "https://aws-public-blockchain.s3.amazonaws.com/v1.1/stellar/ledgers/pubnet"
@@ -51,7 +52,8 @@ def archived(kind, name):
 
 def ask(keys):
   body = {"jsonrpc": "2.0", "id": 1, "method": "getLedgerEntries", "params": {"keys": keys}}
-  command = ["curl", "-fsS", "--retry", "3", "-H", "Content-Type: application/json", "--data-binary", "@-", RPC]
+  time.sleep(0.5)  # the server is there for everyone and turns away those who ask too often
+  command = ["curl", "-fsS", "--retry", "8", "-H", "Content-Type: application/json", "--data-binary", "@-", RPC]
   answer = json.loads(run(command, json.dumps(body).encode()))
   if "error" in answer:
     raise SystemExit(f"the RPC server says {answer['error']}")

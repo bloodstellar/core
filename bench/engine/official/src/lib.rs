@@ -31,7 +31,19 @@ impl ResourceLimiter for Limits {
     Ok(desired <= 64 * PAGE && maximum.map_or(true, |most| desired <= most))
   }
 
-  fn table_growing(&mut self, _: u32, _: u32, _: Option<u32>) -> Result<bool, TableError> {
+  fn table_growing(
+    &mut self,
+    current: u32,
+    desired: u32,
+    maximum: Option<u32>,
+  ) -> Result<bool, TableError> {
+    if desired == 13 {
+      return Err(TableError::GrowOutOfBounds {
+        maximum: maximum.unwrap_or(u32::MAX),
+        current,
+        delta: desired - current,
+      });
+    }
     Ok(true)
   }
 }

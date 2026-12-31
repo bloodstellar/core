@@ -1,0 +1,99 @@
+namespace stellar.machine
+
+const BAD_PROOF: Fault = .Of(.Crypto(.InvalidInput))
+const SIGNATURE: u64 = 64
+const KEY_SIZE: u64 = 65
+// what the first byte of a key says if both of its numbers follow
+const BOTH_NUMBERS: u8 = 4
+
+/// Hashes something, and pays for it.
+fn Budget.sha256(mut b: Budget, bytes: [u8]) -> [u8; 32] fails { Fault } {
+  b.pay(SHA256, bytes.len())?
+  std.crypto.sha256(bytes)
+}
+
+/// Fails if the owner of a key has not signed a message.
+fn Budget.verify_ed25519(mut b: Budget, key: [u8], message: [u8], signature: [u8]) fails { Fault } {
+  let point = b.edwards_key(key)?
+  b.pay(COPY, SIGNATURE)?
+  b.verify_with(key, point, message, signature)?
+}
+
+fn Budget.edwards_key(mut b: Budget, key: [u8]) -> EdwardsPoint fails { Fault } {
+  b.pay(EDWARDS_KEY, 0)?
+  if key.len() != HASH { fail BAD_PROOF }
+  let .Some(point) = EDWARDS.read(key) else { fail BAD_PROOF }
+  point
+}
+
+fn Budget.verify_with(mut b: Budget, key: [u8], point: EdwardsPoint, message: [u8], signature: [u8]) fails { Fault } {
+  b.pay(EDWARDS_CHECK, message.len())?
+  if !EDWARDS.has_signed(key, point, message, signature) { fail BAD_PROOF }
+}
+
+/// The same for values that a contract has, which can have any size.
+fn Values.verify_ed25519(mut vs: Values, key: u64, message: u64, signature: u64) fails { Fault } {
+  vs.b.visit(1)?
+  let point = vs.b.edwards_key(bytes_in(vs.things, key)?)?
+  let answer = vs.exact(signature, SIGNATURE)?
+  vs.b.visit(1)?
+  vs.b.verify_with(bytes_in(vs.things, key)?, point, bytes_in(vs.things, message)?, answer)?
+}
+
+/// A copy of bytes that have to have a certain size.
+fn Values.exact(mut vs: Values, v: u64, size: u64) -> Vec<u8> fails { Fault } {
+  vs.b.visit(1)?
+  if vs.bytes(v)?.len() != size { fail OTHER_SIZE }
+  vs.b.pay(COPY, size)?
+  vs.bytes(v)?.to_vec()
+}
+
+fn Values.signature(mut vs: Values, v: u64, c: Curve) -> Signed fails { Fault } {
+  vs.b.visit(1)?
+  vs.b.pay(CURVE_SIGNATURE, 0)?
+  let .Some(signature) = c.signature(vs.bytes(v)?) else { fail BAD_PROOF }
+  signature
+}
+
+/// Hashes things and checks who has signed them.
+fn Host.on_proof(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .ComputeHashSha256 | .ComputeHashKeccak256 => {
+      h.vs.b.visit(1)?
+      let bytes = bytes_in(h.vs.things, a[0])?
+      h.vs.b.pay_list(LIST, 1, HASH)?
+      let hash = if import == .ComputeHashSha256 { h.vs.b.sha256(bytes)? } else {
+        h.vs.b.pay(KECCAK, bytes.len())?
+        std.crypto.keccak256(bytes)
+      }
+      h.vs.add_bytes(hash.to_vec())?
+    },
+    .VerifySigEd25519 => {
+      h.vs.verify_ed25519(a[0], a[1], a[2])?
+      VOID
+    },
+    .RecoverKeyEcdsaSecp256k1 => {
+      let signature = h.vs.signature(a[1], SECP256K1)?
+      if index(a[2]) > 3 { fail BAD_PROOF }
+      let hash = h.vs.exact(a[0], HASH)?
+      h.vs.b.pay(RECOVER, 0)?
+      let .Some(key) = SECP256K1.signer(hash, signature, index(a[2])) else { fail BAD_PROOF }
+      let bytes: Vec<u8> = [BOTH_NUMBERS]
+      bytes.push_bytes(big_endian(turn(key.0)))
+      bytes.push_bytes(big_endian(turn(key.1)))
+      h.vs.add_bytes(move bytes)?
+    },
+    _ => {
+      h.vs.b.visit(1)?
+      h.vs.b.pay(CURVE_KEY, 0)?
+      let bytes = h.vs.bytes(a[0])?
+      if bytes.len() != KEY_SIZE || bytes[0] != BOTH_NUMBERS { fail BAD_PROOF }
+      let .Some(key) = SECP256R1.point(from_big_endian(bytes[1..33]), from_big_endian(bytes[33..65])) else { fail BAD_PROOF }
+      let signature = h.vs.signature(a[2], SECP256R1)?
+      let hash = h.vs.exact(a[1], HASH)?
+      h.vs.b.pay(CURVE_CHECK, 0)?
+      if !SECP256R1.has_signed(key, hash, signature) { fail BAD_PROOF }
+      VOID
+    },
+  }
+}
