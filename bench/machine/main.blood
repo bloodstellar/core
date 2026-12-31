@@ -3,7 +3,7 @@ namespace machine_bench
 const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm"
 
 /// What came out of the comparisons so far.
-struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64> }
+struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64>, steps: Map<str, u64> = Map.new() }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, stellar.apply.Error, stellar.xdr.Error } {
   let args = std.os.args()
@@ -37,10 +37,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
 
 fn Tally.report(t: Tally) -> u8 needs { std.sys.Stdio } {
   for (end, n) in t.ends.entries() { std.sys.Stdio.eprintln("$n $end") }
+  if !t.steps.is_empty() {
+    let missed = ""
+    for f in HOST {
+      let n = t.steps.lookup_str("${f.0}.${f.1}") ?? 0
+      if n < FEW { missed.push(" ${f.0}.${f.1} $n") }
+    }
+    if !missed.is_empty() { std.sys.Stdio.eprintln("seldom in a call that went well:$missed") }
+  }
   std.sys.Stdio.eprintln("${t.calls} calls, ${t.good} good, ${t.unable} not possible yet, ${t.wrong} differ")
   if t.wrong == 0 { 0 } else { 1 }
 }
 
+const FEW: u64 = 5
 const TRIES: u64 = 6
 
 fn try_case(mut t: Tally, room: u64, net: Network, seed: u64) needs { stellar.apply.Contracts, std.sys.Stdio } {
@@ -84,7 +93,10 @@ fn compare(mut t: Tally, room: u64, shop: stellar.machine.Shop, c: Case, name: s
     .Done(ours) => {
       let what = difference(ours, theirs)
       let end = match theirs.end { .Good(_) => "good", .Failed(why) => why, .Broken(why) => why }
-      if theirs.end is .Good(_) { t.good += 1 }
+      if theirs.end is .Good(_) {
+        t.good += 1
+        for step in c.steps { let _ = t.steps.put(step.clone(), (t.steps.lookup_str(step) ?? 0) + 1) }
+      }
       let _ = t.ends.put(end.clone(), (t.ends.lookup_str(end) ?? 0) + 1)
       if what.is_empty() { return .Some(theirs) }
       t.wrong += 1
@@ -137,6 +149,7 @@ fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.C
   }
   if c.tx.body.operations[0].body is .InvokeHostFunction(op) && op.host_function is .InvokeContract(ask) {
     std.sys.Stdio.eprintln("  ${std.text.from_utf8_lossy(ask.function_name)}, ready ${c.is_ready}, restored ${c.scene.restored}")
+    std.sys.Stdio.eprintln("  ${c.steps}")
     for arg in ask.args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
   }
 }

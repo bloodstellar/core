@@ -22,25 +22,37 @@ fn Budget.write_hash(mut b: Budget) fails { Fault } {
   b.write(HASH)?
 }
 
-fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
+/// Pays for a value. `left` is how many steps the network still goes into it.
+fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal, left: u64) fails { Fault } {
+  if left < 3 { fail OVER }
   b.write(NUMBER)?
   match v {
     .Void | .LedgerKeyContractInstance => {},
     .Bool(_) | .U32(_) | .I32(_) => b.write(NUMBER)?,
-    .SError(_) => b.write_many(2, NUMBER)?,
+    .SError(_) => {
+      if left < 4 { fail OVER }
+      b.write_many(2, NUMBER)?
+    },
     .U64(_) | .I64(_) | .Timepoint(_) | .Duration(_) | .LedgerKeyNonce(_) => b.write(LONG)?,
     .U128(_) | .I128(_) => b.write_many(2, LONG)?,
     .U256(_) | .I256(_) => b.write_many(4, LONG)?,
-    .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => b.write_bytes(bytes.len())?,
+    .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => {
+      if left < 4 { fail OVER }
+      b.write_bytes(bytes.len())?
+    },
     .Vec(items) => {
       b.write(NUMBER)?
       if items is .Some(items) {
+        if left < 5 { fail OVER }
         b.write(NUMBER)?
-        for item in items { b.write_value(item)? }
+        for item in items { b.write_value(item, left - STEPS_OF_LIST)? }
       }
     },
-    .Map(pairs) => b.write_pairs(pairs)?,
-    .Address(address) => b.write_address(address)?,
+    .Map(pairs) => b.write_pairs(pairs, left - 1)?,
+    .Address(address) => {
+      if left < STEPS_OF_ADDRESS + 1 { fail OVER }
+      b.write_address(address)?
+    },
     .ContractInstance(instance) => {
       match instance.executable {
         .Wasm(_) => b.write_hash()?,
@@ -51,18 +63,19 @@ fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
           b.write_bytes(other.tag.len())?
         },
       }
-      b.write_pairs(instance.storage)?
+      b.write_pairs(instance.storage, left - 2)?
     },
   }
 }
 
-fn Budget.write_pairs(mut b: Budget, pairs: Option<Vec<stellar.xdr.ScMapEntry>>) fails { Fault } {
+fn Budget.write_pairs(mut b: Budget, pairs: Option<Vec<stellar.xdr.ScMapEntry>>, left: u64) fails { Fault } {
   b.write(NUMBER)?
   if pairs is .Some(list) {
+    if left < 4 { fail OVER }
     b.write(NUMBER)?
     for pair in list {
-      b.write_value(pair.key)?
-      b.write_value(pair.val)?
+      b.write_value(pair.key, left - (STEPS_OF_MAP - 1))?
+      b.write_value(pair.val, left - (STEPS_OF_MAP - 1))?
     }
   }
 }
@@ -84,7 +97,7 @@ fn Budget.write_key(mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
   match key {
     .ContractData(data) => {
       b.write_address(data.contract)?
-      b.write_value(data.key)?
+      b.write_value(data.key, MOST_STEPS - 2)?
       b.write(NUMBER)?
     },
     .ContractCode(_) => b.write(HASH)?,
@@ -119,9 +132,9 @@ fn Budget.write_entry(mut b: Budget, entry: stellar.xdr.LedgerEntry) fails { Fau
     .ContractData(data) => {
       b.write(NUMBER)?
       b.write_address(data.contract)?
-      b.write_value(data.key)?
+      b.write_value(data.key, MOST_STEPS - 3)?
       b.write(NUMBER)?
-      b.write_value(data.val)?
+      b.write_value(data.val, MOST_STEPS - 3)?
     },
     .ContractCode(code) => {
       b.write_many(if code.ext is .V1(_) { 13 } else { 1 }, NUMBER)?

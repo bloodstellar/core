@@ -27,6 +27,9 @@ fn Names.seek(names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> Result
 /// Puts something into a list at a place that a search has found.
 fn slip_in<T>(mut list: Vec<T>, at: u64, move x: T) { let _ = try list.insert(at, move x) }
 
+/// Takes something out of a list, at a place that is there.
+fn slip_out<T>(mut list: Vec<T>, at: u64) { let _ = try list.remove(at) }
+
 /// Looks for a key and pays for having found it.
 fn Names.find(names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
   let .Ok(at) = names.seek(mut b, key)? else { return .None }
@@ -129,6 +132,7 @@ fn Store.open(mut s: Store, mut b: Budget, at: u64) -> bool fails { Fault } {
   if spot.entry.is_some() { return false }
   b.pay(READ, spot.raw.len())?
   let entry = stellar.xdr.LedgerEntry.decode(spot.raw) catch { _ => fail HOST_FAILED }
+  if spot.raw.len() > SHORT_WIRE && entry.data is .ContractData(data) { need(MOST_STEPS - 3, std.num.max(steps_of(data.key), steps_of(data.val)))? }
   b.pay(ALLOC, ENTRY)?
   let live_until = spot.live_until
   s.spots[at] = .Some(Spot { raw: [], entry: .Some(move entry), live_until })
@@ -180,6 +184,22 @@ fn Store.put(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, move entry
   let (at, is_new) = s.names.put(mut b, key)?
   let spot: Option<Spot> = .Some(Spot { raw: [], entry: .Some(move entry), live_until })
   if is_new { slip_in(mut s.spots, at, move spot) } else { s.spots[at] = move spot }
+}
+
+/// Takes an entry out of the ledger.
+fn Store.drop(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
+  if !s.writable[at] { fail NOT_IN_REACH }
+  let (at, is_new) = s.names.put(mut b, key)?
+  if is_new { slip_in(mut s.spots, at, .None) } else { s.spots[at] = .None }
+}
+
+/// Lets an entry last until another ledger.
+fn Store.prolong(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, until: u32) fails { Fault } {
+  let (at, _) = s.names.put(mut b, key)?
+  let spot: Option<Spot> = .None
+  std.mem.swap(mut spot, mut s.spots[at])
+  if spot is .Some(old) { s.spots[at] = .Some(Spot { raw: old.raw.clone(), entry: old.entry.clone(), live_until: .Some(until) }) }
 }
 
 /// The key of a piece of data of a contract.

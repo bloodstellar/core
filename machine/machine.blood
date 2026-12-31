@@ -4,7 +4,10 @@ namespace stellar.machine
 pub const VERSION: u32 = 30
 
 /// Contracts that are ready to run.
-pub struct Shop { ready: Map<stellar.apply.Name, stellar.engine.Module> }
+pub struct Shop { ready: Map<stellar.apply.Name, Code> }
+
+/// Code that can run, and the version of the protocol that it was made for.
+struct Code { module: stellar.engine.Module, version: u32 }
 
 pub fn Shop.new() -> Shop { Shop { ready: Map.new() } }
 
@@ -12,7 +15,7 @@ pub fn Shop.new() -> Shop { Shop { ready: Map.new() } }
 pub fn Shop.learn(mut shop: Shop, code: [u8]) {
   let name = stellar.apply.Name { hash: std.crypto.sha256(code) }
   if shop.ready.contains(name) { return }
-  if (try make(code)).ok() is .Some(module) { let _ = shop.ready.put(name, module) }
+  if (try make(code)).ok() is .Some(ready) { let _ = shop.ready.put(name, ready) }
 }
 
 pub fn Shop.forget(mut shop: Shop, name: stellar.apply.Name) { let _ = shop.ready.remove(name) }
@@ -28,7 +31,7 @@ const ABOUT: str = "contractenvmetav0"
 const BAD_CODE: Fault = .Of(.WasmVm(.InvalidInput))
 
 /// Reads the code of a contract and checks what the network wants of it.
-fn make(code: [u8]) -> stellar.engine.Module fails { Fault } {
+fn make(code: [u8]) -> Code fails { Fault } {
   let module = stellar.engine.load(code) catch { _ => fail .Of(.WasmVm(.InvalidAction)) }
   for export in module.exports() { if export.kind == .Function && module.takes(export.index) > MOST_ARGS { fail BAD_CODE } }
   let about: Option<Vec<u8>> = .None
@@ -37,7 +40,7 @@ fn make(code: [u8]) -> stellar.engine.Module fails { Fault } {
   let at: u64 = 0
   let .ScEnvMetaKindInterfaceVersion(version) = stellar.xdr.ScEnvMetaEntry.read(about, mut at) catch { _ => fail BAD_CODE }
   if version.protocol > VERSION || version.pre_release != 0 { fail BAD_CODE }
-  module
+  Code { module, version: version.protocol }
 }
 
 /// Runs a call on its own. `shop` has the contracts of the ledger that are ready.
@@ -59,6 +62,7 @@ pub fn call(
     b: move budget,
     archival: terms.settings.archival,
     sequence: header.ledger_seq,
+    time: header.scp_value.close_time,
     prices: Rent {
       keep: terms.keep,
       write: terms.write,
@@ -98,6 +102,7 @@ struct Job {
   b: Budget
   archival: stellar.xdr.StateArchivalSettings
   sequence: u32
+  time: u64
   prices: Rent
 }
 
@@ -120,6 +125,10 @@ fn Job.run(
   scene: stellar.apply.Scene,
 ) -> stellar.apply.Yield fails { Fault } {
   j.b.pay(READ, sizes.resources)?
+  if sizes.resources > SHORT_WIRE {
+    need_short(footprint.read_only)?
+    need_short(footprint.read_write)?
+  }
   let restored = Names.new(RESTORED_SIZE)
   for index in scene.restored {
     if index.to_u64() >= footprint.read_write.len() { fail HOST_FAILED }
@@ -138,6 +147,7 @@ fn Job.run(
   store.pay_copy(mut j.b)?
   j.b.pay_list(OUTCOME_LIST, PERMISSION, 0)?
   j.b.pay(READ, sizes.function)?
+  if sizes.function > SHORT_WIRE { for arg in ask.args { need(MOST_STEPS - 3, steps_of(arg))? } }
   j.b.pay(READ, SOURCE_SIZE)?
   j.b.pay_list(LIST, 1, 0)?
   j.b.pay_for(SHA256, 2, SEED_SIZE)?
@@ -148,18 +158,29 @@ fn Job.run(
     vs: Values { b: std.mem.replace(mut j.b, move empty), things: [] },
     store: move store,
     contract,
+    now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl },
     temporary_until: j.until(j.archival.min_temporary_ttl),
     persistent_until,
   }
   let value = try { h.invoke(shop, ask)? }
+  h.free()
+  let events = try { h.tell()? }
   std.mem.swap(mut j.b, mut h.vs.b)
+  let events = events?
   let value = value?
-  j.b.write_value(value)?
+  j.b.write_value(value, MOST_STEPS)?
   let store = h.store
   let done = j.changes(mut store, footprint, scene, restored, persistent_until)?
-  j.b.pay_list(LIST, LIST, 0)?
+  let told: Vec<Vec<u8>> = Vec.with_capacity(events.len())
+  for event in events {
+    j.b.write_event(event)?
+    let wire: Vec<u8> = []
+    stellar.xdr.ContractEvent.write(event, mut wire) catch { _ => fail OVER }
+    told.push(move wire)
+  }
+  j.b.pay_list(LIST, LIST, told.len())?
   let wire: Vec<u8> = []
   // it was made from the values of the contract, which are not deep
   stellar.xdr.ScVal.write(value, mut wire) catch { _ => fail OVER }
-  stellar.apply.Yield { value: wire, entries: done.entries, events: [], rent: done.rent }
+  stellar.apply.Yield { value: wire, entries: done.entries, events: told, rent: done.rent }
 }

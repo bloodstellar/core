@@ -1,0 +1,156 @@
+namespace stellar.machine
+
+// Reads values that a contract has as bytes. The network does this a bit differently than with
+// everything else: a flag may be any number, and only so many steps into the value are allowed.
+
+/// How many steps into something the network goes when it reads or writes it.
+const MOST_STEPS: u64 = 500
+const STEPS_OF_LIST: u64 = 4
+const STEPS_OF_MAP: u64 = 5
+
+const TOO_LONG: Fault = .Of(.Context(.ExceededLimit))
+
+struct Wire { bytes: Vec<u8>, at: u64 = 0 }
+
+fn fault_of_wire(e: stellar.xdr.Error) -> Fault { if e is .End | .Depth { TOO_LONG } else { BAD_VALUE } }
+
+fn Wire.number(mut w: Wire) -> u32 fails { Fault } { stellar.xdr.read_u32(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) } }
+
+/// A number that is still to be read. What is wrong with it counts before that the bytes end.
+fn Wire.peek(w: Wire, ahead: u64) -> u32 fails { Fault } {
+  let at = w.at + ahead
+  stellar.xdr.read_u32(w.bytes, mut at) catch { e => fail fault_of_wire(e) }
+}
+
+fn Wire.long(mut w: Wire) -> u64 fails { Fault } { stellar.xdr.read_u64(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) } }
+
+fn Wire.text(mut w: Wire, left: u64, most: u64) -> Vec<u8> fails { Fault } {
+  need(left, 4)?
+  stellar.xdr.read_bytes(w.bytes, mut w.at, most) catch { e => fail fault_of_wire(e) }
+}
+
+/// If there is something at a place where there may be nothing.
+fn Wire.is_there(mut w: Wire, left: u64) -> bool fails { Fault } {
+  need(left, 2)?
+  match w.number()? {
+    0 => false,
+    1 => true,
+    _ => { fail BAD_VALUE },
+  }
+}
+
+fn need(left: u64, steps: u64) fails { Fault } { if left < steps { fail TOO_LONG } }
+
+/// Reads a value that has to be all that is there.
+fn Wire.all(mut w: Wire) -> stellar.xdr.ScVal fails { Fault } {
+  let value = w.value(MOST_STEPS)?
+  if w.at != w.bytes.len() { fail BAD_VALUE }
+  value
+}
+
+fn Wire.value(mut w: Wire, left: u64) -> stellar.xdr.ScVal fails { Fault } {
+  need(left, 3)?
+  match w.number()? {
+    0 => .Bool(w.number()? == 1),
+    1 => .Void,
+    2 => {
+      need(left, 4)?
+      if w.peek(0)?.to_u64() >= ERROR_TYPES { fail BAD_VALUE }
+      .SError(stellar.xdr.ScError.read(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) })
+    },
+    3 => .U32(w.number()?),
+    4 => .I32(w.number()?.to_i32()),
+    5 => .U64(w.long()?),
+    6 => .I64(w.long()?.to_i64()),
+    7 => .Timepoint(w.long()?),
+    8 => .Duration(w.long()?),
+    9 => .U128(stellar.xdr.UInt128Parts { hi: w.long()?, lo: w.long()? }),
+    10 => .I128(stellar.xdr.Int128Parts { hi: w.long()?.to_i64(), lo: w.long()? }),
+    11 => .U256(stellar.xdr.UInt256Parts { hi_hi: w.long()?, hi_lo: w.long()?, lo_hi: w.long()?, lo_lo: w.long()? }),
+    12 => .I256(stellar.xdr.Int256Parts { hi_hi: w.long()?.to_i64(), hi_lo: w.long()?, lo_hi: w.long()?, lo_lo: w.long()? }),
+    13 => .Bytes(w.text(left, stellar.xdr.NO_LIMIT)?),
+    14 => .String(w.text(left, stellar.xdr.NO_LIMIT)?),
+    15 => .Symbol(w.text(left, MOST_LETTERS)?),
+    16 => {
+      if !w.is_there(left - 1)? { return .Vec(.None) }
+      need(left, 5)?
+      let items: Vec<stellar.xdr.ScVal> = []
+      for _ in 0..w.number()? { items.push(w.value(left - STEPS_OF_LIST)?) }
+      .Vec(.Some(items))
+    },
+    17 => .Map(w.pairs(left - 1)?),
+    18 => .Address(w.address(left - 1)?),
+    19 => {
+      let executable = w.executable(left - 2)?
+      .ContractInstance(stellar.xdr.ScContractInstance { executable, storage: w.pairs(left - 2)? })
+    },
+    20 => .LedgerKeyContractInstance,
+    21 => .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: w.long()?.to_i64() }),
+    22 => .ExecutableTag(w.text(left, stellar.xdr.NO_LIMIT)?),
+    _ => { fail BAD_VALUE },
+  }
+}
+
+fn Wire.pairs(mut w: Wire, left: u64) -> Option<Vec<stellar.xdr.ScMapEntry>> fails { Fault } {
+  if !w.is_there(left)? { return .None }
+  need(left, 4)?
+  let pairs: Vec<stellar.xdr.ScMapEntry> = []
+  for _ in 0..w.number()? {
+    let key = w.value(left - (STEPS_OF_MAP - 1))?
+    pairs.push(stellar.xdr.ScMapEntry { key, val: w.value(left - (STEPS_OF_MAP - 1))? })
+  }
+  .Some(pairs)
+}
+
+/// The most steps that it takes to get to the end of an address.
+const STEPS_OF_ADDRESS: u64 = 5
+
+fn Wire.address(mut w: Wire, left: u64) -> stellar.xdr.ScAddress fails { Fault } {
+  need(left, STEPS_OF_ADDRESS)?
+  let kind = w.peek(0)?
+  // accounts and balances have a type of their own, and there is only one
+  if kind > 5 || (kind == 0 || kind == 3) && w.peek(4)? != 0 { fail BAD_VALUE }
+  stellar.xdr.ScAddress.read(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) }
+}
+
+fn Wire.executable(mut w: Wire, left: u64) -> stellar.xdr.ContractExecutable fails { Fault } {
+  need(left, 3)?
+  match w.number()? {
+    0 => .Wasm(stellar.xdr.read_array32(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) }),
+    1 => .StellarAsset,
+    2 => {
+      let executable_owner = w.address(left - 2)?
+      .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: w.text(left - 1, stellar.xdr.NO_LIMIT)? })
+    },
+    _ => { fail BAD_VALUE },
+  }
+}
+
+// anything that is too deep has more bytes than this
+const SHORT_WIRE: u64 = 1_000
+
+/// How many steps it takes to get to the end of a value.
+fn steps_of(v: stellar.xdr.ScVal) -> u64 {
+  match v {
+    .Vec(.Some(items)) => {
+      let most: u64 = 1
+      for item in items { most = std.num.max(most, steps_of(item)) }
+      STEPS_OF_LIST + most
+    },
+    .Map(pairs) => 1 + steps_of_pairs(pairs),
+    .ContractInstance(instance) => std.num.max(if instance.executable is .ExternalRef(_) { 9 } else { 5 }, 2 + steps_of_pairs(instance.storage)),
+    .Bytes(_) | .String(_) | .Symbol(_) | .ExecutableTag(_) | .SError(_) => 4,
+    .Address(_) => STEPS_OF_ADDRESS + 1,
+    _ => 3,
+  }
+}
+
+fn steps_of_pairs(pairs: Option<Vec<stellar.xdr.ScMapEntry>>) -> u64 {
+  let .Some(list) = pairs else { return 2 }
+  let most: u64 = 0
+  for pair in list { most = std.num.max(most, std.num.max(steps_of(pair.key), steps_of(pair.val))) }
+  STEPS_OF_MAP - 1 + most
+}
+
+/// Fails if a key of a footprint is too deep.
+fn need_short(keys: Vec<stellar.xdr.LedgerKey>) fails { Fault } { for key in keys { if key is .ContractData(data) { need(MOST_STEPS - 5, steps_of(data.key))? } } }

@@ -1,0 +1,180 @@
+namespace machine_bench
+
+// A function that calls the host in any order, with values that it has got from it before.
+
+// where things are in the memory of the contract
+const NAMES_AT: u64 = 256
+const VALUES_AT: u64 = 512
+const WIRE_AT: u64 = 1_024
+const NAMES: [str; 10] = ["", "_", "a", "ab", "b", "counter", "longer_than_nine", "longer_than_ten", "x", "z"]
+const NAME_COUNT: u64 = 8
+
+/// A value that the contract has kept: the letter of its type, and where it is.
+@derive(Copy)
+struct Kept { letter: u8, at: u64 }
+
+struct Mix {
+  body: Vec<u8> = []
+  kept: Vec<Kept>
+  // a size that fits to other things, so it is used again and again
+  size: u64
+  wire: u64
+}
+
+fn letter_of(v: stellar.xdr.ScVal) -> u8 {
+  match v {
+    .U32(_) => 'U',
+    .U64(x) if x >> 56 != 0 => '0',
+    .I64(x) if x << 8 >> 8 != x => '1',
+    .Timepoint(x) if x >> 56 != 0 => '2',
+    .Duration(x) if x >> 56 != 0 => '3',
+    .Bytes(_) => '8',
+    .String(_) => '9',
+    .Symbol(text) => if text.len() > 9 { ':' } else { 'S' },
+    .Vec(_) => ';',
+    .Map(_) => '<',
+    .Address(.Contract(_)) | .Address(.Account(_)) => '=',
+    .Address(_) => '>',
+    .ExecutableTag(_) => '?',
+    _ => 'V',
+  }
+}
+
+/// If something of one type can stand where another one is wanted.
+fn stands_for(letter: u8, wanted: u8) -> bool {
+  match wanted {
+    'V' => letter != 'R',
+    'S' => letter == 'S' || letter == ':',
+    'W' => letter == 'W' || letter == '0',
+    'c' => letter == 'c' || letter == '6',
+    'd' => letter == 'd' || letter == '7',
+    _ => letter == wanted,
+  }
+}
+
+fn Mix.push(mut m: Mix, x: u64) { put(mut m.body, number(x)) }
+
+fn Mix.number(mut m: Mix, x: u64) { m.push(x << 32 | 4) }
+
+fn Mix.load(mut m: Mix, at: u64) {
+  m.body.push(0x20)
+  leb(mut m.body, at)
+}
+
+const PARAMS: u64 = 3
+
+fn Dice.mix(mut d: Dice, mut p: Probe, args: [stellar.xdr.ScVal], wire: u64) {
+  let m = Mix { kept: [Kept { letter: letter_of(args[i]), at: i } for i in 0..PARAMS], size: d.below(NAME_COUNT), wire }
+  for _ in 0..1 + d.below(14) {
+    if d.often(6) {
+      // what the host has written into the memory
+      put(mut m.body, [0x41, 0, 0x29, 3])
+      leb(mut m.body, VALUES_AT + 8 * d.below(8))
+      d.keep(mut m, 'V')
+      continue
+    }
+    let f = d.below(HOST.len())
+    d.call(mut m, mut p, f, 2)
+    d.keep(mut m, std.bytes.of_str(HOST[f].3)[0])
+  }
+  let last = m.kept[m.kept.len() - 1 - if d.often(60) { 0 } else { d.below(m.kept.len()) }]
+  m.load(last.at)
+  p.add_with("mix", THREE, m.body, m.kept.len() - PARAMS)
+}
+
+/// Puts what is on the stack away for later.
+fn Dice.keep(mut _d: Dice, mut m: Mix, letter: u8) {
+  m.body.push(0x21)
+  leb(mut m.body, m.kept.len())
+  m.kept.push(Kept { letter, at: m.kept.len() })
+}
+
+fn Dice.call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64, depth: u64) {
+  for letter in std.bytes.of_str(HOST[f].2) { d.argument(mut m, mut p, letter, depth) }
+  m.body.push(0x10)
+  leb(mut m.body, p.import(f))
+  p.steps.push("${HOST[f].0}.${HOST[f].1}")
+}
+
+fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) {
+  if d.below(400) == 0 { return m.push(d.odd_value()) }
+  match letter {
+    'n' => { return m.number(if d.often(50) { m.size } else if d.often(90) { d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
+    'k' => { return m.number(if d.often(80) { NAMES_AT } else if d.often(90) { NAMES_AT + 8 * d.below(4) } else { d.number() & 0xFFFF_FFFF }) },
+    'v' => { return m.number(if d.often(98) { VALUES_AT + 8 * d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
+    'm' => { return m.number(if d.often(40) { WIRE_AT } else if d.often(97) { d.below(NAMES_AT) } else { d.number() & 0xFFFF_FFFF }) },
+    'y' => { return m.number(d.below(258)) },
+    't' => { return m.number(if d.often(70) { d.below(5_000) } else { d.number() & 0xFFFF_FFFF }) },
+    'p' => { return m.push(if d.often(99) { d.below(3) } else { 3 }) },
+    'E' => { return m.push(if d.often(80) { d.number() << 32 | 3 } else { d.below(10) << 32 | d.below(10) << 8 | 3 }) },
+    'q' => { if d.often(90) { return m.load(d.below(PARAMS)) } },
+    'R' => { if d.often(60) { return m.push(d.number()) } },
+    _ => {},
+  }
+  let wanted: u8 = if letter == 'q' { 'V' } else { letter }
+  let fitting: Vec<u64> = [k.at for k in m.kept if stands_for(k.letter, wanted)]
+  if !fitting.is_empty() && d.often(80) { return m.load(fitting[d.below(fitting.len())]) }
+  if depth > 0 && d.often(97) {
+    if wanted == '8' && d.often(20) {
+      // the wire form of a value, which another function can read
+      m.number(WIRE_AT)
+      m.number(m.wire)
+      m.body.push(0x10)
+      leb(mut m.body, p.import(find_host("b", "3")))
+      return
+    }
+    let makers: Vec<u64> = [i for i in 0..HOST.len() if stands_for(std.bytes.of_str(HOST[i].3)[0], wanted) && (wanted != 'V' || d.often(10))]
+    if !makers.is_empty() { return d.call(mut m, mut p, makers[d.below(makers.len())], depth - 1) }
+  }
+  match wanted {
+    'S' => m.push(d.below(1 << 18) << 8 | 14),
+    'c' => m.push(d.next() << 8 | 12),
+    'd' => m.push(d.next() << 8 | 13),
+    'W' => m.push(d.next() << 8 | 6),
+    'R' => m.push(d.number()),
+    'V' => m.push(match d.below(4) { 0 => d.below(3), 1 => d.below(4) << 32 | 4, 2 => d.next() << 8 | 6 + d.below(8), _ => d.below(4_096) << 8 | 14 }),
+    // there is nothing that could be right
+    _ => m.load(d.below(PARAMS)),
+  }
+}
+
+fn find_host(module: str, name: str) -> u64 {
+  for i in 0..HOST.len() { if HOST[i].0 == module && HOST[i].1 == name { return i } }
+  0
+}
+
+/// The memory that a contract starts with: names, where they are, values and the wire form of one more.
+fn Dice.memory(mut d: Dice, wire: Vec<u8>) -> Vec<u8> {
+  let out: Vec<u8> = Vec.filled(WIRE_AT + wire.len(), 0)
+  let at: u64 = 0
+  let texts: Vec<(u64, u64)> = []
+  for name in NAMES {
+    let text = std.bytes.of_str(name)
+    for i in 0..text.len() { out[at + i] = text[i] }
+    texts.push((at, text.len()))
+    at += text.len() + d.below(2)
+  }
+  // most of the time they are in order
+  let skipped = d.below(2)
+  for i in 0..NAME_COUNT {
+    let (start, size) = texts[if d.below(80) == 0 { d.below(NAMES.len()) } else { i + skipped }]
+    let slice = size << 32 | start
+    if d.below(1_000) == 0 { slice = d.number() }
+    set_long(mut out, NAMES_AT + 8 * i, slice)
+  }
+  for i in 0..32 {
+    let v = match d.below(8) {
+      0 => 2,
+      1 | 2 => d.below(9) << 32 | 4,
+      3 | 4 => d.next() << 8 | 6 + d.below(8),
+      5 => d.below(3),
+      6 => d.below(1 << 18) << 8 | 14,
+      _ => if d.often(10) { d.odd_value() } else { d.below(100) << 8 | 6 },
+    }
+    set_long(mut out, VALUES_AT + 8 * i, v)
+  }
+  for i in 0..wire.len() { out[WIRE_AT + i] = wire[i] }
+  out
+}
+
+fn set_long(mut out: Vec<u8>, at: u64, x: u64) { for k in 0..8 { out[at + k] = (x >> 8 * k).to_u8() } }

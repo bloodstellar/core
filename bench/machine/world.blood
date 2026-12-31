@@ -7,6 +7,7 @@ struct Case {
   tx: stellar.apply.Tx
   scene: stellar.apply.Scene
   code: Vec<u8>
+  steps: Vec<str> = []
   // if the network has made the code ready before
   is_ready: bool
 }
@@ -47,7 +48,7 @@ fn Dice.data(mut d: Dice, contract: stellar.xdr.ScAddress, key: stellar.xdr.ScVa
   Entry { key: .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: key.clone(), durability }), data, is_writable }
 }
 
-const FUNCTIONS: [(str, u64); 24] = [
+const WANTED: [(str, u64); 24] = [
   ("put", 3), ("put", 3), ("has", 2), ("get", 2), ("get", 2), ("cycle", 3), ("cycle", 3), ("swap", 3), ("swap", 3), ("echo", 1), ("odd_put", 0),
   ("odd_get", 1), ("give", 0), ("give_one", 1), ("narrow", 0), ("nothing", 0), ("slim", 1), ("divide", 0), ("deep", 0), ("grow", 3), ("grow", 3),
   ("a_name_longer_than_nine", 1), ("cycle", 3), ("put", 3),
@@ -57,11 +58,11 @@ const RARE: [(str, u64); 9] = [
 ]
 
 fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
-  let code = d.probe()
-  let hash = std.crypto.sha256(code)
   let contract: stellar.xdr.ScAddress = .Contract(d.hash())
   let pool: Vec<stellar.xdr.ScVal> = []
   for _ in 0..3 { pool.push(d.value(d.below(3))) }
+  let (code, steps) = d.probe(pool)
+  let hash = std.crypto.sha256(code)
 
   let entries: Vec<Entry> = []
   let storage: Option<Vec<stellar.xdr.ScMapEntry>> = .None
@@ -114,10 +115,18 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     }
   }
 
-  let (name, wanted) = if d.often(94) { FUNCTIONS[d.below(FUNCTIONS.len())] } else { RARE[d.below(RARE.len())] }
+  let is_mix = d.often(70)
+  let (name, wanted): (str, u64) = if is_mix {
+    ("mix", PARAMS)
+  } else {
+    let (name, wanted) = if d.often(94) { WANTED[d.below(WANTED.len())] } else { RARE[d.below(RARE.len())] }
+    (name.clone(), wanted)
+  }
   let args: Vec<stellar.xdr.ScVal> = []
   for i in 0..wanted {
-    if i > 0 && i + 1 == wanted {
+    if is_mix {
+      args.push(if d.often(99) { pool[i].clone() } else { d.value(2) })
+    } else if i > 0 && i + 1 == wanted {
       args.push(.U32((if d.often(97) { d.below(3) } else { 3 }).to_u32()))
     } else {
       args.push(if d.often(75) { pool[d.below(3)].clone() } else { d.value(2) })
@@ -140,13 +149,16 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
   tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
   tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth: [] }) }]
   let terms = net.terms.clone()
+  let header = net.header.clone()
+  if d.often(20) { header.scp_value.close_time = d.number() }
   if d.often(40) { d.change_terms(mut terms) }
   Case {
     terms,
-    header: net.header.clone(),
+    header,
     tx,
     scene: stellar.apply.Scene { network: [7; 32], source: .PublicKeyTypeEd25519([1; 32]), seed: d.hash(), held, restored },
     code,
+    steps,
     is_ready: d.often(75),
   }
 }

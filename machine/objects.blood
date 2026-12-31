@@ -180,6 +180,10 @@ fn Values.order(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
 fn Values.order_objects(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   // the network checks both before it looks at them
   vs.b.visit(4)?
+  vs.order_inside(x, y)?
+}
+
+fn Values.order_inside(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   vs.b.enter()?
   let (at, to) = (index_of(x), index_of(y))
   let order = match (vs.things[at], vs.things[to]) {
@@ -221,6 +225,10 @@ fn Values.order_tables(mut vs: Values, p: Vec<Pair>, q: Vec<Pair>) -> Ordering f
 /// The order of an object and a small value.
 fn Values.order_to_small(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   vs.b.visit(2)?
+  vs.order_inside_small(x, y)?
+}
+
+fn Values.order_inside_small(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
   let other = read_small(y)?
   let place = match vs.things[index_of(x)] {
     .List(_) => 16,

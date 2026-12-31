@@ -1,0 +1,114 @@
+namespace stellar.machine
+
+fn Values.list(vs: Values, v: u64) -> view Vec<u64> fails { Fault } {
+  let .List(list) = vs.things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
+  list
+}
+
+/// Pays for a new list and makes it a value.
+fn Values.add_list(mut vs: Values, move list: Vec<u64>) -> u64 fails { Fault } {
+  vs.b.pay_list(LIST, HANDLE, list.len())?
+  vs.add(VEC_OBJECT, .List(move list))?
+}
+
+fn number(n: u64) -> u64 { n << HALF | U32 }
+
+fn index(v: u64) -> u64 { v >> HALF }
+
+fn Host.on_list(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64 fails { Fault } {
+  if import == .VecNew { return h.vs.add(VEC_OBJECT, .List([]))? }
+  if import == .VecNewFromLinearMemory {
+    let list = h.read_values(memory, index(a[0]), index(a[1]))?
+    for v in list { h.check(v)? }
+    return h.vs.add(VEC_OBJECT, .List(move list))?
+  }
+  h.vs.b.visit(1)?
+  let n = h.vs.list(a[0])?.len()
+  match import {
+    .VecLen => { return number(n) },
+    .VecGet => {
+      if index(a[1]) >= n { fail NO_INDEX }
+      h.vs.b.pay(COPY, HANDLE)?
+      return h.vs.item(index_of(a[0]), index(a[1]))
+    },
+    .VecFront | .VecBack => {
+      h.vs.b.pay(COPY, HANDLE)?
+      if n == 0 { fail NO_INDEX }
+      return h.vs.item(index_of(a[0]), if import == .VecFront { 0 } else { n - 1 })
+    },
+    _ => {},
+  }
+  let list = h.vs.list(a[0])?.to_owned()
+  match import {
+    .VecFirstIndexOf => {
+      h.vs.b.pay(COPY, HANDLE * n)?
+      for i in 0..n { if h.vs.order(a[1], list[i])? is .Equal { return number(i) } }
+      return VOID
+    },
+    .VecLastIndexOf => {
+      h.vs.b.pay(COPY, HANDLE * n)?
+      for i in 0..n { if h.vs.order(a[1], list[n - 1 - i])? is .Equal { return number(n - 1 - i) } }
+      return VOID
+    },
+    .VecBinarySearch => { return h.vs.search(list, a[1])? },
+    .VecUnpackToLinearMemory => {
+      if index(a[2]) != n { fail OTHER_SIZE }
+      h.vs.b.pay(COPY, HANDLE * n)?
+      h.write_values(mut memory, index(a[1]), list)?
+      return VOID
+    },
+    .VecPut => {
+      let i = index(a[1])
+      if i >= n { fail NO_INDEX }
+      h.vs.b.pay_list(LIST, HANDLE, n)?
+      h.vs.b.pay(COPY, HANDLE)?
+      list[i] = a[2]
+      return h.vs.add(VEC_OBJECT, .List(move list))?
+    },
+    .VecDel => {
+      if index(a[1]) >= n { fail NO_INDEX }
+      slip_out(mut list, index(a[1]))
+    },
+    .VecPushFront => slip_in(mut list, 0, a[1]),
+    .VecPushBack => list.push(a[1]),
+    .VecPopFront | .VecPopBack => {
+      if n == 0 { fail NO_INDEX }
+      slip_out(mut list, if import == .VecPopFront { 0 } else { n - 1 })
+    },
+    .VecInsert => {
+      if index(a[1]) > n { fail NO_INDEX }
+      slip_in(mut list, index(a[1]), a[2])
+    },
+    .VecAppend => {
+      h.vs.b.visit(1)?
+      for v in h.vs.list(a[1])? { list.push(v) }
+    },
+    _ => {
+      let (from, to) = part(a[1], a[2], n)?
+      list = list[from..to].to_vec()
+    },
+  }
+  h.vs.add_list(move list)?
+}
+
+/// The part of something of size `n` between two numbers of a contract.
+fn part(start: u64, end: u64, n: u64) -> (u64, u64) fails { Fault } {
+  if index(start) > n || index(end) > n { fail NO_INDEX }
+  if index(start) > index(end) { fail OUT_OF_ORDER }
+  (index(start), index(end))
+}
+
+/// Where a value is in a list that is in order, or where it would be. The upper half says which.
+fn Values.search(mut vs: Values, list: Vec<u64>, v: u64) -> u64 fails { Fault } {
+  vs.b.pay(COPY, HANDLE * probes(list.len()))?
+  let (left, right) = (0u64, list.len())
+  while left < right {
+    let middle = left + (right - left) / 2
+    match vs.order(list[middle], v)? {
+      .Less => { left = middle + 1 },
+      .Greater => { right = middle },
+      .Equal => { return middle | 1 << HALF },
+    }
+  }
+  left
+}

@@ -1,0 +1,171 @@
+namespace stellar.machine
+
+/// What is behind a value that is made of bytes.
+fn Values.bytes(vs: Values, v: u64) -> [u8] fails { Fault } {
+  let .One(value) = vs.things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
+  match value {
+    .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => bytes.view_of(),
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+}
+
+fn Values.add_bytes(mut vs: Values, move bytes: Vec<u8>) -> u64 fails { Fault } { vs.add(BYTES_OBJECT, .One(.Bytes(move bytes)))? }
+
+/// Pays for a new piece of bytes and makes it a value.
+fn Values.copy_bytes(mut vs: Values, move bytes: Vec<u8>) -> u64 fails { Fault } {
+  vs.b.pay_list(LIST, 1, bytes.len())?
+  vs.add_bytes(move bytes)?
+}
+
+fn Host.byte(mut h: Host, v: u64) -> u8 fails { Fault } {
+  if index(v) > 255 {
+    // the network makes a value out of the name of the argument before it says no
+    h.vs.b.pay_list(LIST, 1, 1)?
+    h.vs.b.pay(ALLOC, OBJECT)?
+    fail TOO_LARGE
+  }
+  index(v).to_u8()
+}
+
+fn Host.on_bytes(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64 fails { Fault } {
+  match import {
+    .BytesNew => { return h.vs.add_bytes([])? },
+    .SerializeToBytes => {
+      let value = h.vs.give_out(a[0], .Other)?
+      h.vs.b.write_value(value, MOST_STEPS)?
+      let wire: Vec<u8> = []
+      stellar.xdr.ScVal.write(value, mut wire) catch { _ => fail OVER }
+      return h.vs.add_bytes(move wire)?
+    },
+    .DeserializeFromBytes => { return h.read_wire(a[0])? },
+    .BytesNewFromLinearMemory | .StringNewFromLinearMemory | .SymbolNewFromLinearMemory => {
+      h.vs.b.pay(ALLOC, index(a[1]))?
+      let bytes = h.read_bytes(memory, index(a[0]), index(a[1]))?
+      return match import {
+        .BytesNewFromLinearMemory => h.vs.add_bytes(move bytes)?,
+        .StringNewFromLinearMemory => h.vs.add(STRING_OBJECT, .One(.String(move bytes)))?,
+        _ => {
+          if bytes.len() > MOST_LETTERS || !is_name(bytes) { fail BAD_VALUE }
+          h.vs.add(SYMBOL_OBJECT, .One(.Symbol(move bytes)))?
+        },
+      }
+    },
+    .SymbolIndexInLinearMemory => { return h.name_among(memory, a)? },
+    _ => {},
+  }
+  let extra = match import {
+    .BytesPut | .BytesInsert => h.byte(a[2])?,
+    .BytesPush => h.byte(a[1])?,
+    _ => 0,
+  }
+  h.vs.b.visit(1)?
+  let n = h.vs.bytes(a[0])?.len()
+  match import {
+    .BytesLen | .StringLen | .SymbolLen => { return number(n) },
+    .BytesGet => {
+      if index(a[1]) >= n { fail NO_INDEX }
+      return number(h.vs.bytes(a[0])?[index(a[1])].to_u64())
+    },
+    .BytesFront | .BytesBack => {
+      if n == 0 { fail NO_INDEX }
+      return number(h.vs.bytes(a[0])?[if import == .BytesFront { 0 } else { n - 1 }].to_u64())
+    },
+    _ => {},
+  }
+  let bytes = h.vs.bytes(a[0])?.to_vec()
+  match import {
+    .BytesPut => {
+      h.vs.b.pay_list(LIST, 1, n)?
+      if index(a[1]) >= n { fail NO_INDEX }
+      bytes[index(a[1])] = extra
+      return h.vs.add_bytes(move bytes)?
+    },
+    .BytesDel => {
+      let i = index(a[1])
+      if i >= n { fail NO_INDEX }
+      h.vs.b.pay_list(LIST, 1, n)?
+      h.vs.b.pay(COPY, n - i)?
+      slip_out(mut bytes, i)
+      return h.vs.add_bytes(move bytes)?
+    },
+    .BytesPop => {
+      h.vs.b.pay_list(LIST, 1, n)?
+      if (try bytes.pop()) is .Err(_) { fail NO_INDEX }
+      return h.vs.add_bytes(move bytes)?
+    },
+    .StringCopyToLinearMemory | .SymbolCopyToLinearMemory | .BytesCopyToLinearMemory => {
+      let end = end_of(index(a[1]), index(a[3]))?
+      if end > n { fail NO_INDEX }
+      h.write_bytes(mut memory, index(a[2]), bytes[index(a[1])..end])?
+      return VOID
+    },
+    .BytesCopyFromLinearMemory => {
+      h.vs.b.pay_list(LIST, 1, n)?
+      let from = index(a[1])
+      let end = end_of(from, index(a[3]))?
+      if end > n { h.vs.b.pay(ALLOC, end - n)? }
+      let part = h.read_bytes(memory, index(a[2]), index(a[3]))?
+      if end > n {
+        bytes.reserve(end - n)
+        for _ in n..end { bytes.push(0) }
+      }
+      for i in 0..part.len() { bytes[from + i] = part[i] }
+      return h.vs.add_bytes(move bytes)?
+    },
+    .BytesToString => {
+      h.vs.b.pay_list(LIST, 1, n)?
+      return h.vs.add(STRING_OBJECT, .One(.String(move bytes)))?
+    },
+    .BytesPush => bytes.push(extra),
+    .BytesInsert => {
+      if index(a[1]) > n { fail NO_INDEX }
+      slip_in(mut bytes, index(a[1]), extra)
+    },
+    .BytesAppend => {
+      h.vs.b.visit(1)?
+      bytes.push_bytes(h.vs.bytes(a[1])?)
+    },
+    .BytesSlice => {
+      let (from, to) = part(a[1], a[2], n)?
+      bytes = bytes[from..to].to_vec()
+    },
+    // a string is copied as it is
+    _ => {},
+  }
+  h.vs.copy_bytes(move bytes)?
+}
+
+/// Which of the texts in the memory of a contract is the same as a name. All of them are looked at.
+fn Host.name_among(mut h: Host, memory: [u8], a: [u64]) -> u64 fails { Fault } {
+  h.need_memory()?
+  h.vs.b.pay(COPY, HANDLE * index(a[2]))?
+  let found: Option<u64> = .None
+  for i in 0..index(a[2]) {
+    let text = text_at(memory, index(a[1]), i)?
+    if h.vs.order_name(a[0], text)? is .Equal && found.is_none() { found = .Some(i) }
+  }
+  let .Some(i) = found else { fail .Of(.Value(.MissingValue)) }
+  number(i)
+}
+
+/// Makes the wire form of a value a value again.
+fn Host.read_wire(mut h: Host, v: u64) -> u64 fails { Fault } {
+  h.vs.b.visit(1)?
+  let bytes = h.vs.bytes(v)?.to_vec()
+  h.vs.b.pay(READ, bytes.len())?
+  let w = Wire { bytes: move bytes }
+  let value = w.all()?
+  if !is_usable(value) { fail BAD_TYPE }
+  h.vs.take_in(value)?
+}
+
+/// If contracts can have a value, with all that is in it.
+fn is_usable(v: stellar.xdr.ScVal) -> bool {
+  match v {
+    .Vec(.None) | .Map(.None) | .ContractInstance(_) | .LedgerKeyContractInstance | .LedgerKeyNonce(_) => { return false },
+    .Vec(.Some(items)) => { for item in items { if !is_usable(item) { return false } } },
+    .Map(.Some(pairs)) => { for pair in pairs { if !is_usable(pair.key) || !is_usable(pair.val) { return false } } },
+    _ => {},
+  }
+  true
+}

@@ -89,8 +89,29 @@ fn Dice.value(mut d: Dice, depth: u64) -> stellar.xdr.ScVal {
 /// A value inside of a value, about as deep as it may be.
 fn Dice.tower(mut d: Dice) -> stellar.xdr.ScVal {
   let v: stellar.xdr.ScVal = .U64(d.number())
-  for _ in 0..90 + d.below(15) { v = .Vec(.Some([v.clone()])) }
+  let maps = if d.often(50) { 0 } else { 1 + d.below(3) }
+  for i in 0..90 + d.below(15) {
+    v = if maps > 0 && i % maps == 0 { .Map(.Some([stellar.xdr.ScMapEntry { key: .Void, val: v.clone() }])) } else { .Vec(.Some([v.clone()])) }
+  }
   v
+}
+
+/// The wire form of a value that is about as deep as the network reads.
+fn Dice.high_tower(mut d: Dice) -> Vec<u8> {
+  let out: Vec<u8> = []
+  let left = 500 - d.below(8)
+  while left > 5 + d.below(3) {
+    if d.often(20) {
+      // a map, whose first key is nothing
+      put(mut out, [0, 0, 0, 17, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1])
+      left -= 5
+    } else {
+      put(mut out, [0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1])
+      left -= 4
+    }
+  }
+  let _ = try stellar.xdr.ScVal.write(d.value(0), mut out)
+  out
 }
 
 /// The pairs of a map, most of the time in order.

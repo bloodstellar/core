@@ -40,6 +40,10 @@ struct Probe {
   functions: Vec<u8> = []
   code: Vec<u8> = []
   exports: Vec<u8> = []
+  // places in the list of all functions of the host
+  imports: Vec<u64>
+  // what is called one after the other, for someone who looks for a mistake
+  steps: Vec<str> = []
   count: u64 = 0
 }
 
@@ -51,19 +55,52 @@ const ONE: u8 = 3
 const NARROW: u8 = 4
 const SILENT: u8 = 5
 const SLIM: u8 = 6
-const TYPES: [u8; 35] = [7, 0x60, 3, 0x7E, 0x7E, 0x7E, 1, 0x7E, 0x60, 2, 0x7E, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7E, 0x60, 1, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7F, 0x60, 0, 0, 0x60, 1, 0x7F, 1, 0x7E]
-const IMPORTS: [u8; 19] = [3, 1, 'l', 1, '_', 0, THREE, 1, 'l', 1, '0', 0, TWO, 1, 'l', 1, '1', 0, TWO]
-const IMPORTED: u64 = 3
+// and those with only numbers of 64 bits, from four on
+const FOUR: u8 = 7
+const MOST_LONGS: u64 = 10
+const TYPES: [u8; 35] = [14, 0x60, 3, 0x7E, 0x7E, 0x7E, 1, 0x7E, 0x60, 2, 0x7E, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7E, 0x60, 1, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7F, 0x60, 0, 0, 0x60, 1, 0x7F, 1, 0x7E]
 
-fn Probe.add(mut p: Probe, name: str, type: u8, body: [u8]) {
+/// The place of a function of the host among the functions of the contract.
+fn Probe.import(mut p: Probe, f: u64) -> u64 {
+  for i in 0..p.imports.len() { if p.imports[i] == f { return i } }
+  p.imports.push(f)
+  p.imports.len() - 1
+}
+
+fn Probe.import_section(p: Probe) -> Vec<u8> {
+  let out: Vec<u8> = []
+  leb(mut out, p.imports.len())
+  for f in p.imports {
+    let (module, name, takes, _) = HOST[f]
+    put_text(mut out, module)
+    put_text(mut out, name)
+    out.push(0)
+    out.push(match takes.len() {
+      0 => NONE,
+      1 => ONE,
+      2 => TWO,
+      3 => THREE,
+      n => FOUR + (n - 4).to_u8(),
+    })
+  }
+  out
+}
+
+fn Probe.add(mut p: Probe, name: str, type: u8, body: [u8]) { p.add_with(name, type, body, 0) }
+
+/// Adds a function that has some variables of its own.
+fn Probe.add_with(mut p: Probe, name: str, type: u8, body: [u8], variables: u64) {
   p.functions.push(type)
-  leb(mut p.code, body.len() + 2)
-  p.code.push(0)
+  let own: Vec<u8> = [1]
+  leb(mut own, variables)
+  own.push(0x7E)
+  leb(mut p.code, own.len() + body.len() + 1)
+  put(mut p.code, own)
   put(mut p.code, body)
   p.code.push(0x0B)
   put_text(mut p.exports, name)
   p.exports.push(0)
-  leb(mut p.exports, IMPORTED + p.count)
+  leb(mut p.exports, p.imports.len() + p.count)
   p.count += 1
 }
 
@@ -103,8 +140,14 @@ fn Dice.odd_value(mut d: Dice) -> u64 {
   }
 }
 
-fn Dice.probe(mut d: Dice) -> Vec<u8> {
-  let p = Probe {}
+fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
+  let p = Probe { imports: [find_host("l", "_"), find_host("l", "0"), find_host("l", "1")] }
+  let wire: Vec<u8> = []
+  let _ = try stellar.xdr.ScVal.write(if d.often(97) { d.value(2) } else { d.tower() }, mut wire)
+  if d.often(10) && wire.len() > 4 { wire[d.below(if d.often(50) { 8 } else { wire.len() }) % wire.len()] = d.below(30).to_u8() }
+  if d.often(3) { wire = d.high_tower() }
+  // it brings in functions, and all others have to be counted after them
+  d.mix(mut p, args, wire.len())
   let hand: Vec<u8> = row([[0x20u8, 0, 0x20, 1].to_vec(), place(2).to_vec(), PUT.to_vec()])
   let drop = DROP.to_vec()
   p.add("put", THREE, hand)
@@ -139,7 +182,7 @@ fn Dice.probe(mut d: Dice) -> Vec<u8> {
   p.add("beyond", NONE, [0x41, 0x7F, 0x29, 3, 0])
   p.add("forever", NONE, [0x03, 0x40, 0x0C, 0, 0x0B, 0x42, 2])
   let deep: Vec<u8> = [0x10]
-  leb(mut deep, IMPORTED + p.count)
+  leb(mut deep, p.imports.len() + p.count)
   p.add("deep", NONE, deep)
   let grow: Vec<u8> = [0x41, d.below(5).to_u8(), 0x40, 0, 0x1A]
   p.add("grow", THREE, row([grow.clone(), hand.clone(), drop.clone(), grow.clone(), hand.clone()]))
@@ -149,19 +192,32 @@ fn Dice.probe(mut d: Dice) -> Vec<u8> {
   p.add("__hidden", ONE, [0x20, 0])
 
   let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
-  section(mut file, 1, TYPES)
-  section(mut file, 2, IMPORTS)
+  let types = TYPES.to_vec()
+  for n in 4..MOST_LONGS + 1 {
+    types.push(0x60)
+    types.push(n.to_u8())
+    for _ in 0..n { types.push(0x7E) }
+    put(mut types, [1, 0x7E])
+  }
+  section(mut file, 1, types)
+  section(mut file, 2, p.import_section())
   section(mut file, 3, row([[p.count.to_u8()].to_vec(), p.functions.clone()]))
   section(mut file, 4, [1, 0x70, 0, 1])
   let most = 1 + d.below(12).to_u8()
   section(mut file, 5, if d.often(50) { [1u8, 1, 1, most].to_vec() } else { [1u8, 0, 1].to_vec() })
+  let memory: Vec<u8> = []
+  put_text(mut memory, if d.often(98) { "memory" } else { "m" })
   section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
-  section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), [1u8, 'm', 2, 0, 1, 'g', 3, 0].to_vec()]))
+  section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
-  section(mut file, 11, [1, 0, 0x41, 0, 0x0B, 3, 7, 8, 9])
+  let data: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
+  let start = d.memory(wire)
+  leb(mut data, start.len())
+  put(mut data, start)
+  section(mut file, 11, data)
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")
-  put(mut about, [0, 0, 0, 0, 0, 0, 0, 20 + d.below(11).to_u8(), 0, 0, 0, 0])
+  put(mut about, [0, 0, 0, 0, 0, 0, 0, (if d.often(97) { 30 } else { 20 + d.below(11) }).to_u8(), 0, 0, 0, 0])
   section(mut file, 0, about)
-  file
+  (file, p.steps.clone())
 }

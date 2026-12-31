@@ -1,15 +1,15 @@
 namespace stellar.machine
 
-/// The functions of the host that are here.
-@derive(Copy, Eq)
-enum Import { Put, Has, Get, Unknown }
-
 /// What a running contract deals with.
 struct Host {
   vs: Values
   store: Store
   contract: [u8; 32]
-  imports: Vec<Import> = []
+  now: Now
+  // what it calls from the host, by the place in the list of all functions
+  imports: Vec<u64> = []
+  has_memory: bool = false
+  events: Vec<Event> = []
   // what the contract calls its objects by
   handles: Vec<u64> = []
   // the data in the entry of the contract itself, as it is in the ledger and as the contract sees it
@@ -27,8 +27,8 @@ struct Host {
 }
 
 impl stellar.engine.Env for Host {
-  fn call(mut host: Host, function: u64, args: [u64], mut _memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
-    host.dispatch(host.imports[function], args, mut fuel) catch {
+  fn call(mut host: Host, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
+    host.dispatch(FUNCTIONS[host.imports[function]], args, mut memory, mut fuel) catch {
       fault => {
         host.fault = .Some(fault)
         fail .Host
@@ -47,27 +47,37 @@ impl stellar.engine.Env for Host {
   }
 }
 
+/// Gives back the memory of a contract that is done, whether it went well or not.
+fn Host.free(mut h: Host) {
+  h.vs.b.give_back(h.memory)
+  h.memory = 0
+}
+
 fn Host.settle(mut h: Host, fuel: u64) fails { Fault } { h.vs.b.pay_for(WASM, h.given - fuel, 0)? }
 
-fn Host.dispatch(mut h: Host, import: Import, args: [u64], mut fuel: u64) -> u64 fails { Fault } {
+fn Host.dispatch(mut h: Host, f: Function, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Fault } {
   h.settle(fuel)?
   // from here on the contract itself uses nothing, even if this fails
   h.given = 0
   fuel = 0
   h.vs.b.pay(DISPATCH, 0)?
-  let key = h.seen(args[0])?
-  let result = match import {
-    .Put => {
-      let val = h.seen(args[1])?
-      h.put(key, val, place_of(args[2])?)?
-      VOID
-    },
-    .Has => if h.has(key, place_of(args[1])?)? { TRUE } else { FALSE },
-    .Get => h.get(key, place_of(args[1])?)?,
-    .Unknown => { fail .Unable(.Import) },
+  let letters = std.bytes.of_str(f.takes)
+  let real: [u64; 10] = [0; 10]
+  for i in 0..args.len() { real[i] = if letters[i] == PLAIN { args[i] } else { h.seen(args[i], letters[i])? } }
+  let a = real[0..args.len()]
+  let result = match f.part {
+    .Context => h.on_context(f.import, a)?,
+    .Numbers => h.on_number(f.import, a)?,
+    .Tables => h.on_table(f.import, a, mut memory)?,
+    .Lists => h.on_list(f.import, a, mut memory)?,
+    .Ledger => h.on_ledger(f.import, a)?,
+    .Bytes => h.on_bytes(f.import, a, mut memory)?,
   }
-  if is_object(result) { h.vs.b.visit(1)? }
-  let answer = h.lend(result)?
+  let answer = result
+  if !f.gives_raw {
+    if is_object(result) { h.vs.b.visit(1)? }
+    answer = h.lend(result)?
+  }
   h.given = h.vs.b.fuel()
   fuel = h.given
   answer
@@ -92,8 +102,8 @@ fn Host.known(h: Host, v: u64) -> u64 fails { Fault } {
 }
 
 /// An argument of a function of the host.
-fn Host.seen(mut h: Host, v: u64) -> u64 fails { Fault } {
-  if !is_good(v) { fail BAD_VALUE }
+fn Host.seen(mut h: Host, v: u64, letter: u8) -> u64 fails { Fault } {
+  if !is_good(v) || !fits_letter(v, letter) { fail BAD_VALUE }
   let real = h.known(v)?
   if is_object(real) { h.vs.b.visit(1)? }
   real
@@ -148,13 +158,7 @@ fn Host.put(mut h: Host, k: u64, v: u64, place: Place) fails { Fault } {
   if place == .Own {
     let table = h.open_own()?
     h.own_changed = true
-    h.vs.b.pay(COPY, HANDLE_PAIR)?
-    match h.vs.seek(table, k)? {
-      .Ok(at) => { table[at] = Pair { key: k, val: v } },
-      .Err(at) => slip_in(mut table, at, Pair { key: k, val: v }),
-    }
-    h.vs.b.pay_list(LIST, HANDLE_PAIR, table.len())?
-    h.vs.check_table(table)?
+    h.vs.put_pair(mut table, Pair { key: k, val: v })?
     h.own = .Some(move table)
     return
   }

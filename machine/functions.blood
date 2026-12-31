@@ -1,0 +1,248 @@
+namespace stellar.machine
+
+/// The functions of the host that are here.
+@derive(Copy, Eq)
+enum Import {
+  LogFromLinearMemory
+  ObjCmp
+  ContractEvent
+  GetLedgerVersion
+  GetLedgerSequence
+  GetLedgerTimestamp
+  FailWithError
+  GetLedgerNetworkId
+  GetCurrentContractAddress
+  GetMaxLiveUntilLedger
+  ObjFromU64
+  ObjToU64
+  ObjFromI64
+  ObjToI64
+  ObjFromU128Pieces
+  ObjToU128Lo64
+  ObjToU128Hi64
+  ObjFromI128Pieces
+  ObjToI128Lo64
+  ObjToI128Hi64
+  ObjFromU256Pieces
+  U256ValFromBeBytes
+  U256ValToBeBytes
+  ObjToU256HiHi
+  ObjToU256HiLo
+  ObjToU256LoHi
+  ObjToU256LoLo
+  ObjFromI256Pieces
+  I256ValFromBeBytes
+  I256ValToBeBytes
+  ObjToI256HiHi
+  ObjToI256HiLo
+  ObjToI256LoHi
+  ObjToI256LoLo
+  TimepointObjFromU64
+  TimepointObjToU64
+  DurationObjFromU64
+  DurationObjToU64
+  MapNew
+  MapPut
+  MapGet
+  MapDel
+  MapLen
+  MapHas
+  MapKeyByPos
+  MapValByPos
+  MapKeys
+  MapValues
+  MapNewFromLinearMemory
+  MapUnpackToLinearMemory
+  SparseMapNewFromLinearMemory
+  SparseMapUnpackToLinearMemory
+  VecNew
+  VecPut
+  VecGet
+  VecDel
+  VecLen
+  VecPushFront
+  VecPopFront
+  VecPushBack
+  VecPopBack
+  VecFront
+  VecBack
+  VecInsert
+  VecAppend
+  VecSlice
+  VecFirstIndexOf
+  VecLastIndexOf
+  VecBinarySearch
+  VecNewFromLinearMemory
+  VecUnpackToLinearMemory
+  PutContractData
+  HasContractData
+  GetContractData
+  DelContractData
+  ExtendContractDataTtl
+  ExtendCurrentContractInstanceAndCodeTtl
+  SerializeToBytes
+  DeserializeFromBytes
+  BytesCopyToLinearMemory
+  BytesCopyFromLinearMemory
+  BytesNewFromLinearMemory
+  BytesNew
+  BytesPut
+  BytesGet
+  BytesDel
+  BytesLen
+  BytesPush
+  BytesPop
+  BytesFront
+  BytesBack
+  BytesInsert
+  BytesAppend
+  BytesSlice
+  StringCopyToLinearMemory
+  SymbolCopyToLinearMemory
+  StringNewFromLinearMemory
+  SymbolNewFromLinearMemory
+  StringLen
+  SymbolLen
+  SymbolIndexInLinearMemory
+  StringToBytes
+  BytesToString
+}
+
+@derive(Copy)
+enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes }
+
+/// A function of the host by the names that contracts know it by. `takes` has a letter for each
+/// argument: R for a plain number, V for any value, and what else there is in `fits_letter`. Contracts
+/// that were made for a version before `since` cannot call it.
+struct Function { module: str, part: Part, name: str, since: u32, takes: str, gives_raw: bool, import: Import }
+
+const FUNCTIONS: [Function; 103] = [
+  Function { module: "x", part: .Context, name: "_", since: 0, takes: "UUUU", gives_raw: false, import: .LogFromLinearMemory },
+  Function { module: "x", part: .Context, name: "0", since: 0, takes: "VV", gives_raw: true, import: .ObjCmp },
+  Function { module: "x", part: .Context, name: "1", since: 0, takes: ";V", gives_raw: false, import: .ContractEvent },
+  Function { module: "x", part: .Context, name: "2", since: 0, takes: "", gives_raw: false, import: .GetLedgerVersion },
+  Function { module: "x", part: .Context, name: "3", since: 0, takes: "", gives_raw: false, import: .GetLedgerSequence },
+  Function { module: "x", part: .Context, name: "4", since: 0, takes: "", gives_raw: false, import: .GetLedgerTimestamp },
+  Function { module: "x", part: .Context, name: "5", since: 0, takes: "E", gives_raw: false, import: .FailWithError },
+  Function { module: "x", part: .Context, name: "6", since: 0, takes: "", gives_raw: false, import: .GetLedgerNetworkId },
+  Function { module: "x", part: .Context, name: "7", since: 0, takes: "", gives_raw: false, import: .GetCurrentContractAddress },
+  Function { module: "x", part: .Context, name: "8", since: 0, takes: "", gives_raw: false, import: .GetMaxLiveUntilLedger },
+  Function { module: "i", part: .Numbers, name: "_", since: 0, takes: "R", gives_raw: false, import: .ObjFromU64 },
+  Function { module: "i", part: .Numbers, name: "0", since: 0, takes: "0", gives_raw: true, import: .ObjToU64 },
+  Function { module: "i", part: .Numbers, name: "1", since: 0, takes: "R", gives_raw: false, import: .ObjFromI64 },
+  Function { module: "i", part: .Numbers, name: "2", since: 0, takes: "1", gives_raw: true, import: .ObjToI64 },
+  Function { module: "i", part: .Numbers, name: "3", since: 0, takes: "RR", gives_raw: false, import: .ObjFromU128Pieces },
+  Function { module: "i", part: .Numbers, name: "4", since: 0, takes: "4", gives_raw: true, import: .ObjToU128Lo64 },
+  Function { module: "i", part: .Numbers, name: "5", since: 0, takes: "4", gives_raw: true, import: .ObjToU128Hi64 },
+  Function { module: "i", part: .Numbers, name: "6", since: 0, takes: "RR", gives_raw: false, import: .ObjFromI128Pieces },
+  Function { module: "i", part: .Numbers, name: "7", since: 0, takes: "5", gives_raw: true, import: .ObjToI128Lo64 },
+  Function { module: "i", part: .Numbers, name: "8", since: 0, takes: "5", gives_raw: true, import: .ObjToI128Hi64 },
+  Function { module: "i", part: .Numbers, name: "9", since: 0, takes: "RRRR", gives_raw: false, import: .ObjFromU256Pieces },
+  Function { module: "i", part: .Numbers, name: "a", since: 0, takes: "8", gives_raw: false, import: .U256ValFromBeBytes },
+  Function { module: "i", part: .Numbers, name: "b", since: 0, takes: "c", gives_raw: false, import: .U256ValToBeBytes },
+  Function { module: "i", part: .Numbers, name: "c", since: 0, takes: "6", gives_raw: true, import: .ObjToU256HiHi },
+  Function { module: "i", part: .Numbers, name: "d", since: 0, takes: "6", gives_raw: true, import: .ObjToU256HiLo },
+  Function { module: "i", part: .Numbers, name: "e", since: 0, takes: "6", gives_raw: true, import: .ObjToU256LoHi },
+  Function { module: "i", part: .Numbers, name: "f", since: 0, takes: "6", gives_raw: true, import: .ObjToU256LoLo },
+  Function { module: "i", part: .Numbers, name: "g", since: 0, takes: "RRRR", gives_raw: false, import: .ObjFromI256Pieces },
+  Function { module: "i", part: .Numbers, name: "h", since: 0, takes: "8", gives_raw: false, import: .I256ValFromBeBytes },
+  Function { module: "i", part: .Numbers, name: "i", since: 0, takes: "d", gives_raw: false, import: .I256ValToBeBytes },
+  Function { module: "i", part: .Numbers, name: "j", since: 0, takes: "7", gives_raw: true, import: .ObjToI256HiHi },
+  Function { module: "i", part: .Numbers, name: "k", since: 0, takes: "7", gives_raw: true, import: .ObjToI256HiLo },
+  Function { module: "i", part: .Numbers, name: "l", since: 0, takes: "7", gives_raw: true, import: .ObjToI256LoHi },
+  Function { module: "i", part: .Numbers, name: "m", since: 0, takes: "7", gives_raw: true, import: .ObjToI256LoLo },
+  Function { module: "i", part: .Numbers, name: "D", since: 0, takes: "R", gives_raw: false, import: .TimepointObjFromU64 },
+  Function { module: "i", part: .Numbers, name: "E", since: 0, takes: "2", gives_raw: true, import: .TimepointObjToU64 },
+  Function { module: "i", part: .Numbers, name: "F", since: 0, takes: "R", gives_raw: false, import: .DurationObjFromU64 },
+  Function { module: "i", part: .Numbers, name: "G", since: 0, takes: "3", gives_raw: true, import: .DurationObjToU64 },
+  Function { module: "m", part: .Tables, name: "_", since: 0, takes: "", gives_raw: false, import: .MapNew },
+  Function { module: "m", part: .Tables, name: "0", since: 0, takes: "<VV", gives_raw: false, import: .MapPut },
+  Function { module: "m", part: .Tables, name: "1", since: 0, takes: "<V", gives_raw: false, import: .MapGet },
+  Function { module: "m", part: .Tables, name: "2", since: 0, takes: "<V", gives_raw: false, import: .MapDel },
+  Function { module: "m", part: .Tables, name: "3", since: 0, takes: "<", gives_raw: false, import: .MapLen },
+  Function { module: "m", part: .Tables, name: "4", since: 0, takes: "<V", gives_raw: false, import: .MapHas },
+  Function { module: "m", part: .Tables, name: "5", since: 0, takes: "<U", gives_raw: false, import: .MapKeyByPos },
+  Function { module: "m", part: .Tables, name: "6", since: 0, takes: "<U", gives_raw: false, import: .MapValByPos },
+  Function { module: "m", part: .Tables, name: "7", since: 0, takes: "<", gives_raw: false, import: .MapKeys },
+  Function { module: "m", part: .Tables, name: "8", since: 0, takes: "<", gives_raw: false, import: .MapValues },
+  Function { module: "m", part: .Tables, name: "9", since: 0, takes: "UUU", gives_raw: false, import: .MapNewFromLinearMemory },
+  Function { module: "m", part: .Tables, name: "a", since: 0, takes: "<UUU", gives_raw: false, import: .MapUnpackToLinearMemory },
+  Function { module: "m", part: .Tables, name: "b", since: 28, takes: "UUU", gives_raw: false, import: .SparseMapNewFromLinearMemory },
+  Function { module: "m", part: .Tables, name: "c", since: 28, takes: "<UUU", gives_raw: false, import: .SparseMapUnpackToLinearMemory },
+  Function { module: "v", part: .Lists, name: "_", since: 0, takes: "", gives_raw: false, import: .VecNew },
+  Function { module: "v", part: .Lists, name: "0", since: 0, takes: ";UV", gives_raw: false, import: .VecPut },
+  Function { module: "v", part: .Lists, name: "1", since: 0, takes: ";U", gives_raw: false, import: .VecGet },
+  Function { module: "v", part: .Lists, name: "2", since: 0, takes: ";U", gives_raw: false, import: .VecDel },
+  Function { module: "v", part: .Lists, name: "3", since: 0, takes: ";", gives_raw: false, import: .VecLen },
+  Function { module: "v", part: .Lists, name: "4", since: 0, takes: ";V", gives_raw: false, import: .VecPushFront },
+  Function { module: "v", part: .Lists, name: "5", since: 0, takes: ";", gives_raw: false, import: .VecPopFront },
+  Function { module: "v", part: .Lists, name: "6", since: 0, takes: ";V", gives_raw: false, import: .VecPushBack },
+  Function { module: "v", part: .Lists, name: "7", since: 0, takes: ";", gives_raw: false, import: .VecPopBack },
+  Function { module: "v", part: .Lists, name: "8", since: 0, takes: ";", gives_raw: false, import: .VecFront },
+  Function { module: "v", part: .Lists, name: "9", since: 0, takes: ";", gives_raw: false, import: .VecBack },
+  Function { module: "v", part: .Lists, name: "a", since: 0, takes: ";UV", gives_raw: false, import: .VecInsert },
+  Function { module: "v", part: .Lists, name: "b", since: 0, takes: ";;", gives_raw: false, import: .VecAppend },
+  Function { module: "v", part: .Lists, name: "c", since: 0, takes: ";UU", gives_raw: false, import: .VecSlice },
+  Function { module: "v", part: .Lists, name: "d", since: 0, takes: ";V", gives_raw: false, import: .VecFirstIndexOf },
+  Function { module: "v", part: .Lists, name: "e", since: 0, takes: ";V", gives_raw: false, import: .VecLastIndexOf },
+  Function { module: "v", part: .Lists, name: "f", since: 0, takes: ";V", gives_raw: true, import: .VecBinarySearch },
+  Function { module: "v", part: .Lists, name: "g", since: 0, takes: "UU", gives_raw: false, import: .VecNewFromLinearMemory },
+  Function { module: "v", part: .Lists, name: "h", since: 0, takes: ";UU", gives_raw: false, import: .VecUnpackToLinearMemory },
+  Function { module: "l", part: .Ledger, name: "_", since: 0, takes: "VVR", gives_raw: false, import: .PutContractData },
+  Function { module: "l", part: .Ledger, name: "0", since: 0, takes: "VR", gives_raw: false, import: .HasContractData },
+  Function { module: "l", part: .Ledger, name: "1", since: 0, takes: "VR", gives_raw: false, import: .GetContractData },
+  Function { module: "l", part: .Ledger, name: "2", since: 0, takes: "VR", gives_raw: false, import: .DelContractData },
+  Function { module: "l", part: .Ledger, name: "7", since: 0, takes: "VRUU", gives_raw: false, import: .ExtendContractDataTtl },
+  Function { module: "l", part: .Ledger, name: "8", since: 0, takes: "UU", gives_raw: false, import: .ExtendCurrentContractInstanceAndCodeTtl },
+  Function { module: "b", part: .Bytes, name: "_", since: 0, takes: "V", gives_raw: false, import: .SerializeToBytes },
+  Function { module: "b", part: .Bytes, name: "0", since: 0, takes: "8", gives_raw: false, import: .DeserializeFromBytes },
+  Function { module: "b", part: .Bytes, name: "1", since: 0, takes: "8UUU", gives_raw: false, import: .BytesCopyToLinearMemory },
+  Function { module: "b", part: .Bytes, name: "2", since: 0, takes: "8UUU", gives_raw: false, import: .BytesCopyFromLinearMemory },
+  Function { module: "b", part: .Bytes, name: "3", since: 0, takes: "UU", gives_raw: false, import: .BytesNewFromLinearMemory },
+  Function { module: "b", part: .Bytes, name: "4", since: 0, takes: "", gives_raw: false, import: .BytesNew },
+  Function { module: "b", part: .Bytes, name: "5", since: 0, takes: "8UU", gives_raw: false, import: .BytesPut },
+  Function { module: "b", part: .Bytes, name: "6", since: 0, takes: "8U", gives_raw: false, import: .BytesGet },
+  Function { module: "b", part: .Bytes, name: "7", since: 0, takes: "8U", gives_raw: false, import: .BytesDel },
+  Function { module: "b", part: .Bytes, name: "8", since: 0, takes: "8", gives_raw: false, import: .BytesLen },
+  Function { module: "b", part: .Bytes, name: "9", since: 0, takes: "8U", gives_raw: false, import: .BytesPush },
+  Function { module: "b", part: .Bytes, name: "a", since: 0, takes: "8", gives_raw: false, import: .BytesPop },
+  Function { module: "b", part: .Bytes, name: "b", since: 0, takes: "8", gives_raw: false, import: .BytesFront },
+  Function { module: "b", part: .Bytes, name: "c", since: 0, takes: "8", gives_raw: false, import: .BytesBack },
+  Function { module: "b", part: .Bytes, name: "d", since: 0, takes: "8UU", gives_raw: false, import: .BytesInsert },
+  Function { module: "b", part: .Bytes, name: "e", since: 0, takes: "88", gives_raw: false, import: .BytesAppend },
+  Function { module: "b", part: .Bytes, name: "f", since: 0, takes: "8UU", gives_raw: false, import: .BytesSlice },
+  Function { module: "b", part: .Bytes, name: "g", since: 0, takes: "9UUU", gives_raw: false, import: .StringCopyToLinearMemory },
+  Function { module: "b", part: .Bytes, name: "h", since: 0, takes: ":UUU", gives_raw: false, import: .SymbolCopyToLinearMemory },
+  Function { module: "b", part: .Bytes, name: "i", since: 0, takes: "UU", gives_raw: false, import: .StringNewFromLinearMemory },
+  Function { module: "b", part: .Bytes, name: "j", since: 0, takes: "UU", gives_raw: false, import: .SymbolNewFromLinearMemory },
+  Function { module: "b", part: .Bytes, name: "k", since: 0, takes: "9", gives_raw: false, import: .StringLen },
+  Function { module: "b", part: .Bytes, name: "l", since: 0, takes: ":", gives_raw: false, import: .SymbolLen },
+  Function { module: "b", part: .Bytes, name: "m", since: 0, takes: "SUU", gives_raw: false, import: .SymbolIndexInLinearMemory },
+  Function { module: "b", part: .Bytes, name: "n", since: 23, takes: "9", gives_raw: false, import: .StringToBytes },
+  Function { module: "b", part: .Bytes, name: "o", since: 23, takes: "8", gives_raw: false, import: .BytesToString },
+]
+
+/// Where a function is in the list.
+fn find_function(module: str, name: str) -> Option<u64> {
+  for i in 0..FUNCTIONS.len() { if FUNCTIONS[i].module == module && FUNCTIONS[i].name == name { return .Some(i) } }
+  .None
+}
+
+const PLAIN: u8 = 'R'
+
+const FIRST_OBJECT: u8 = '0'
+
+/// If a value has the type that a letter stands for. Digits and what follows them are objects.
+fn fits_letter(v: u64, letter: u8) -> bool {
+  let type = type_of(v)
+  match letter {
+    'V' => true,
+    'U' => type == U32,
+    'S' => type == SYMBOL_SMALL || type == SYMBOL_OBJECT,
+    'E' => type == ERROR,
+    'W' => type == U64_SMALL || type == U64_OBJECT,
+    'c' => type == U256_SMALL || type == U256_OBJECT,
+    'd' => type == I256_SMALL || type == I256_OBJECT,
+    _ => type == U64_OBJECT + (letter - FIRST_OBJECT).to_u64(),
+  }
+}

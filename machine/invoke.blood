@@ -67,16 +67,16 @@ fn Host.run_contract(mut h: Host, shop: Shop, name: u64, text: [u8], args: Vec<u
   }
   h.vs.b.pay(COPY, HASH)?
   let key = h.vs.b.code_key(hash)?
-  if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(module) {
-    let state = h.start(module, Inputs.of(module))?
-    return h.run(module, mut state, name, text, args)?
+  if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
+    let state = h.start(ready, Inputs.of(ready.module))?
+    return h.run(ready.module, mut state, name, text, args)?
   }
   let (code, inputs) = h.code(hash)?
   h.pay_parse(inputs)?
-  let module = make(code)?
-  h.pay_imports(module)?
-  let state = h.start(module, inputs)?
-  h.run(module, mut state, name, text, args)?
+  let ready = make(code)?
+  h.pay_imports(ready.module)?
+  let state = h.start(ready, inputs)?
+  h.run(ready.module, mut state, name, text, args)?
 }
 
 /// What it depends on how much work it is to get code ready.
@@ -147,24 +147,16 @@ fn Host.pay_imports(mut h: Host, module: stellar.engine.Module) fails { Fault } 
 }
 
 /// Makes the state that a contract starts with.
-fn Host.start(mut h: Host, module: stellar.engine.Module, inputs: Inputs) -> stellar.engine.Instance fails { Fault } {
+fn Host.start(mut h: Host, code: Code, inputs: Inputs) -> stellar.engine.Instance fails { Fault } {
   h.pay_start(inputs)?
+  let module = code.module
   h.pay_imports(module)?
+  for export in module.exports() { if export.kind == .Memory && export.name == "memory" { h.has_memory = true } }
   for import in module.imports() {
-    let (found, takes): (Import, u64) = if import.module != "l" {
-      (Import.Unknown, 0u64)
-    } else if import.name == "_" {
-      (Import.Put, 3)
-    } else if import.name == "0" {
-      (Import.Has, 2)
-    } else if import.name == "1" {
-      (Import.Get, 2)
-    } else {
-      (Import.Unknown, 0)
-    }
-    if found == .Unknown || import.kind != .Function { fail .Unable(.Import) }
-    let fits = module.takes(import.index) == takes && module.takes_longs(import.index) && module.gives_long(import.index)
-    if !fits { fail .Of(.WasmVm(.InvalidAction)) }
+    if import.kind != .Function { fail .Unable(.Import) }
+    let .Some(found) = find_function(import.module, import.name) else { fail .Unable(.Import) }
+    let fits = module.takes(import.index) == FUNCTIONS[found].takes.len() && module.takes_longs(import.index) && module.gives_long(import.index)
+    if !fits || code.version < FUNCTIONS[found].since { fail .Of(.WasmVm(.InvalidAction)) }
     h.imports.push(found)
   }
   stellar.engine.Instance.new(module, mut h) catch { _ => fail OVER }
@@ -204,7 +196,7 @@ fn Host.run(
   if !module.gives_long(function) || !is_good(result) { fail BAD_TYPE }
   let result = no_error(h.known(result)?)?
   h.save_own()?
-  h.vs.b.give_back(h.memory)
+  h.free()
   result
 }
 

@@ -1,0 +1,166 @@
+namespace stellar.machine
+
+fn Values.table(vs: Values, v: u64) -> view Vec<Pair> fails { Fault } {
+  let .Table(table) = vs.things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
+  table
+}
+
+/// Pays for a new table, which the network checks from one end to the other.
+fn Values.renew(mut vs: Values, table: Vec<Pair>) fails { Fault } {
+  vs.b.pay_list(LIST, HANDLE_PAIR, table.len())?
+  vs.check_table(table)?
+}
+
+fn Values.put_pair(mut vs: Values, mut table: Vec<Pair>, pair: Pair) fails { Fault } {
+  vs.b.pay(COPY, HANDLE_PAIR)?
+  match vs.seek(table, pair.key)? {
+    .Ok(at) => { table[at] = pair },
+    .Err(at) => slip_in(mut table, at, pair),
+  }
+  vs.renew(table)?
+}
+
+/// Takes a pair out of a table. Tells whether it was there.
+fn Values.drop_pair(mut vs: Values, mut table: Vec<Pair>, key: u64) -> bool fails { Fault } {
+  let .Ok(at) = vs.seek(table, key)? else { return false }
+  slip_out(mut table, at)
+  vs.renew(table)?
+  vs.b.pay(COPY, HANDLE)?
+  true
+}
+
+/// The same as `seek` for a table that is a value.
+fn Values.seek_in(mut vs: Values, v: u64, key: u64) -> Result<u64, u64> fails { Fault } {
+  let (left, right) = (0u64, vs.table(v)?.len())
+  vs.b.pay(COPY, HANDLE_PAIR * probes(right))?
+  while left < right {
+    let middle = left + (right - left) / 2
+    let found = vs.table(v)?[middle].key
+    match vs.order(found, key)? {
+      .Less => { left = middle + 1 },
+      .Greater => { right = middle },
+      .Equal => { return .Ok(middle) },
+    }
+  }
+  .Err(left)
+}
+
+const NO_KEY: Fault = .Of(.Object(.MissingValue))
+
+fn Host.on_table(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64 fails { Fault } {
+  match import {
+    .MapNew => { return h.vs.add(MAP_OBJECT, .Table([]))? },
+    .MapNewFromLinearMemory => { return h.table_from(memory, a, .Dense)? },
+    .SparseMapNewFromLinearMemory => { return h.table_from(memory, a, .Sparse)? },
+    .MapUnpackToLinearMemory => {
+      h.unpack(mut memory, a, .Dense)?
+      return VOID
+    },
+    .SparseMapUnpackToLinearMemory => {
+      h.unpack(mut memory, a, .Sparse)?
+      return VOID
+    },
+    _ => {},
+  }
+  h.vs.b.visit(1)?
+  let n = h.vs.table(a[0])?.len()
+  match import {
+    .MapLen => { return number(n) },
+    .MapHas => { return if h.vs.seek_in(a[0], a[1])? is .Ok(_) { TRUE } else { FALSE } },
+    .MapGet => {
+      let .Ok(at) = h.vs.seek_in(a[0], a[1])? else { fail NO_KEY }
+      h.vs.b.pay(COPY, HANDLE_PAIR)?
+      return h.vs.table(a[0])?[at].val
+    },
+    _ => {},
+  }
+  let table = h.vs.table(a[0])?.to_owned()
+  match import {
+    .MapPut => {
+      h.vs.put_pair(mut table, Pair { key: a[1], val: a[2] })?
+      h.vs.add(MAP_OBJECT, .Table(move table))?
+    },
+    .MapDel => {
+      if !h.vs.drop_pair(mut table, a[1])? { fail NO_KEY }
+      h.vs.add(MAP_OBJECT, .Table(move table))?
+    },
+    .MapKeyByPos | .MapValByPos => {
+      h.vs.b.pay(COPY, HANDLE_PAIR)?
+      if index(a[1]) >= n { fail NO_INDEX }
+      let pair = table[index(a[1])]
+      if import == .MapKeyByPos { pair.key } else { pair.val }
+    },
+    _ => {
+      h.vs.b.pay(COPY, HANDLE_PAIR * n)?
+      h.vs.add_list([if import == .MapKeys { pair.key } else { pair.val } for pair in table])?
+    },
+  }
+}
+
+/// If a table may lack some of the names that a contract knows.
+@derive(Copy, Eq)
+enum Shape { Dense, Sparse }
+
+/// Makes a table of names and values that a contract has in its memory.
+fn Host.table_from(mut h: Host, memory: [u8], a: [u64], shape: Shape) -> u64 fails { Fault } {
+  let n = index(a[2])
+  h.vs.b.pay_list(LIST, HANDLE, n)?
+  h.need_memory()?
+  h.vs.b.pay(COPY, HANDLE * n)?
+  let names: Vec<u64> = []
+  for i in 0..n { names.push(h.take_in_name(text_at(memory, index(a[0]), i)?)?) }
+  let values = h.read_values(memory, index(a[1]), n)?
+  h.vs.b.pay_list(LIST, HANDLE_PAIR, n)?
+  let table: Vec<Pair> = Vec.with_capacity(n)
+  for i in 0..n {
+    if i > 0 && shape == .Sparse && !(h.vs.order(names[i - 1], names[i])? is .Less) { fail OUT_OF_ORDER }
+    h.check(values[i])?
+    if shape == .Dense || values[i] != VOID { table.push(Pair { key: names[i], val: values[i] }) }
+  }
+  h.vs.check_table(table)?
+  h.vs.add(MAP_OBJECT, .Table(move table))?
+}
+
+/// Writes the values of a table into the memory of a contract, in the order of names that it has there.
+fn Host.unpack(mut h: Host, mut memory: [u8], a: [u64], shape: Shape) fails { Fault } {
+  let n = index(a[3])
+  h.vs.b.pay_list(LIST, HANDLE, n)?
+  h.need_memory()?
+  h.vs.b.pay(COPY, HANDLE * n)?
+  h.vs.b.visit(1)?
+  let table = h.vs.table(a[0])?.to_owned()
+  if shape == .Dense && table.len() != n { fail OTHER_SIZE }
+  h.vs.b.pay(COPY, HANDLE * n)?
+  h.vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  let values: Vec<u64> = []
+  let at: u64 = 0
+  for i in 0..n {
+    let name = text_at(memory, index(a[1]), i)?
+    if i > 0 && !(h.vs.b.order_bytes(text_at(memory, index(a[1]), i - 1)?, name)? is .Less) { fail OUT_OF_ORDER }
+    let found = VOID
+    while at < table.len() {
+      let pair = table[at]
+      if !fits_letter(pair.key, 'S') { fail BAD_TYPE }
+      let order = h.vs.order_name(pair.key, name)?
+      if order is .Equal {
+        found = pair.val
+        at += 1
+        break
+      }
+      if shape == .Dense { fail OUT_OF_ORDER }
+      if order is .Greater { break }
+      at += 1
+    }
+    values.push(found)
+  }
+  for pair in table[at..] { if !fits_letter(pair.key, 'S') { fail BAD_TYPE } }
+  h.write_values(mut memory, index(a[2]), values)?
+}
+
+/// The order of a name and a text.
+fn Values.order_name(mut vs: Values, name: u64, text: [u8]) -> Ordering fails { Fault } {
+  if !is_object(name) { return vs.b.order_bytes(symbol_text(name), text)? }
+  vs.b.visit(1)?
+  let own = vs.bytes(name)?.to_vec()
+  vs.b.order_bytes(own, text)?
+}

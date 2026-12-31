@@ -121,6 +121,8 @@ const KEY: u64 = 152
 const ENTRY: u64 = 288
 const HELD_ENTRY: u64 = 32
 const HANDLE: u64 = 8
+// a pointer that more than one can have
+const SHARED: u64 = 16
 const HANDLE_PAIR: u64 = 24
 const OBJECT: u64 = 64
 const CONTEXT: u64 = 552
