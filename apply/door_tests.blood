@@ -150,3 +150,40 @@ test "only version 30 knows contracts with a number behind them" {
     assert result.result is .TxMalformed == (version < 30)
   }
 }
+
+test "nothing in a call may be newer than the version" {
+  let muxed: stellar.xdr.ScAddress = .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: 7, ed25519: [1; 32] })
+  let numbered: stellar.xdr.ScAddress = .MuxedContract(stellar.xdr.MuxedContract { id: 7, contract_id: [1; 32] })
+  let named: stellar.xdr.ContractExecutable = .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: numbered, tag: b"new".to_vec() })
+  let values: [(stellar.xdr.ScVal, u32)] = [
+    (.ContractInstance(stellar.xdr.ScContractInstance { executable: named, storage: .None }), 30),
+    (.Address(muxed), 23),
+    (.Address(.ClaimableBalance(.ClaimableBalanceIdTypeV0([1; 32]))), 23),
+    (.Address(.LiquidityPool([1; 32])), 23),
+    (.ExecutableTag(b"new".to_vec()), 28),
+    (.Address(numbered), 30),
+  ]
+  for (value, since) in values {
+    for version in since - 1..since + 1 {
+      let t = Town.with_two(version)?
+      let plain = stellar.xdr.InvokeContractArgs { contract_address: .Contract([1; 32]), function_name: b"go".to_vec(), args: [] }
+      let full = stellar.xdr.InvokeContractArgs { args: [.Vec(.Some([value.clone()]))], ..plain.clone() }
+      let permission = stellar.xdr.SorobanAuthorizationEntry {
+        credentials: .SourceAccount,
+        root_invocation: stellar.xdr.SorobanAuthorizedInvocation { function: .ContractFn(full.clone()), sub_invocations: [] },
+      }
+      let asks: Vec<stellar.xdr.InvokeHostFunctionOp> = [
+        stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(full), auth: [] },
+        stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(plain), auth: [permission] },
+      ]
+      for op in asks {
+        let tx = t.call(.V0)?
+        tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(op.clone()) }]
+        let is_malformed = t.l.refusal(tx, 0)? is .Some(result) && result.result is .TxMalformed
+        assert is_malformed == (version < since)
+      }
+      let is_malformed = t.l.refusal(t.call_with(.V0, [kept_by(.Contract([1; 32]), value)])?, 0)? is .Some(result) && result.result is .TxMalformed
+      assert is_malformed == (version < since)
+    }
+  }
+}

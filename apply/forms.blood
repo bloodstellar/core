@@ -48,7 +48,7 @@ priv fn creation_since(from: stellar.xdr.ContractIdPreimage, executable: stellar
 }
 
 priv fn executable_since(executable: stellar.xdr.ContractExecutable) -> u32 {
-  if executable is .ExternalRef(_) { 28 } else { 0 }
+  if executable is .ExternalRef(named) { std.num.max(28, address_since(named.executable_owner)) } else { 0 }
 }
 
 priv fn permission_since(permission: stellar.xdr.SorobanAuthorizationEntry) -> u32 {
@@ -88,7 +88,7 @@ priv fn invocation_since(call: stellar.xdr.SorobanAuthorizedInvocation) -> u32 {
   since
 }
 
-priv fn key_since(key: stellar.xdr.LedgerKey) -> u32 {
+pub fn key_since(key: stellar.xdr.LedgerKey) -> u32 {
   match key {
     .ContractData(at) => std.num.max(address_since(at.contract), value_since(at.key)),
     .ConfigSetting(at) => match at.config_setting_id {
@@ -120,7 +120,7 @@ priv fn map_since(entries: Vec<stellar.xdr.ScMapEntry>) -> u32 {
   since
 }
 
-priv fn value_since(value: stellar.xdr.ScVal) -> u32 {
+pub fn value_since(value: stellar.xdr.ScVal) -> u32 {
   match value {
     .Vec(.Some(values)) => list_since(values),
     .Map(.Some(entries)) => map_since(entries),

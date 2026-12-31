@@ -1,0 +1,315 @@
+namespace machine_bench
+
+// What made-up calls seldom do, in each version of the protocol, also with less than it takes.
+
+const OTHER_CONTRACT: stellar.xdr.ScAddress = .Contract([6; 32])
+const STEPS: u64 = 40
+
+/// A contract with a function for these arguments and one that it can call in a second contract with
+/// the same code.
+fn edge_case(net: Network, mut p: Probe, body: [u8], more: [u8], memory: Vec<u8>, move args: Vec<stellar.xdr.ScVal>) -> Case fails { stellar.xdr.Error } {
+  p.add_with("go", type_with(args.len()), body, 1)
+  p.add("more", ONE, more)
+  let d = Dice { state: ROOMY, is_calm: true }
+  let code = d.file(p, memory, net.header.ledger_version.to_u64())
+  let c = counting(net, code, "go", .None)?
+  let instance: stellar.xdr.ScVal = .ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm(std.crypto.sha256(code)), storage: .None })
+  let other = d.data(OTHER_CONTRACT, .LedgerKeyContractInstance, .Persistent, .Some(instance), true)
+  if c.tx.body.ext is .V1(data) {
+    let footprint = data.resources.footprint.clone()
+    footprint.read_write.push(other.key.clone())
+    c.tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { resources: stellar.xdr.SorobanResources { footprint, ..data.resources.clone() }, ..data.clone() })
+  }
+  c.scene.held.push(d.held(other, net.header.ledger_seq)?)
+  let ask = stellar.xdr.InvokeContractArgs { contract_address: LOOP_CONTRACT, function_name: b"go".to_vec(), args }
+  c.tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth: [] }) }]
+  c
+}
+
+fn Bench.same(b: Bench, c: Case) -> (stellar.apply.Ran, str) needs { stellar.apply.Contracts } {
+  let theirs = stellar.apply.Contracts.call(b.room, c.terms, c.header, c.tx, c.scene)
+  let what = if run_on(.Here, b.room, b.shop, c) is .Some(ours) { difference(ours, theirs) } else { "not possible" }
+  (theirs, what)
+}
+
+/// Calls it on both machines with all it takes, and in many steps with less. The last part of that is
+/// the one that counts, before it the contract is only made ready. Tells how it ends.
+fn Bench.end(mut b: Bench, c: Case) -> str needs { stellar.apply.Contracts } {
+  b.start(c)
+  let (free, what) = b.same(c)
+  if what != "" { return "differs: $what" }
+  for i in 1..STEPS {
+    let less = c.clone()
+    less.allow((free.instructions - free.instructions * i / STEPS / 8).to_u32())
+    let (_, what) = b.same(less)
+    if what != "" { return "differs with less instructions, $i: $what" }
+    let less = c.clone()
+    less.terms.settings.compute.tx_memory_limit = (free.memory - free.memory * i / STEPS / 8).to_u32()
+    let (_, what) = b.same(less)
+    if what != "" { return "differs with less memory, $i: $what" }
+  }
+  end_of(free)
+}
+
+fn slices(texts: [(u64, u64)]) -> Vec<u8> {
+  let out: Vec<u8> = Vec.filled(8 * texts.len(), 0)
+  for i in 0..texts.len() { set_long(mut out, 8 * i, texts[i].1 << 32 | texts[i].0) }
+  out
+}
+
+test "a muxed address after a key that went wrong in another contract" {
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    let muxed: stellar.xdr.ScVal = .Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id: 1, ed25519: [2; 32] }))
+    for version in std.num.max(stellar.machine.OLDEST, 23)..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for fails_before in [false, true] {
+        let p = Probe { imports: [] }
+        let try_key = row([[0x20u8, 0].to_vec(), number(small_name("more")), p.ask("v", "_"), [0x20u8, 1].to_vec(), p.ask("v", "6"), p.ask("d", "0"), DROP.to_vec()])
+        let body = row([if fails_before { try_key } else { [] }, [0x20u8, 1].to_vec(), p.ask("b", "_")])
+        let has = row([[0x20u8, 0].to_vec(), number(1), p.ask("l", "0")])
+        let c = edge_case(b.net, mut p, body, has, [], [.Address(OTHER_CONTRACT), muxed.clone()])?
+        let end = b.end(c)
+        assert end == if fails_before && version < 26 { "failed: Error(Storage, InvalidInput)" } else { "good" }
+      }
+    }
+  }
+}
+
+test "names in the memory of a contract that are odd or at its end" {
+  let text = b"a_name_that_has_more_than_32_letters-b"
+  // where the names and the values begin, and what the names are
+  let good: [(u64, u64)] = [(0, 1), (1, 9)]
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for names in [good, [(0, 1), (0, 32)], [(0, 1), (0, 33)], [(35, 2), (0, 1)], [(0, 38), (0, 1)], [(0, 0), (0, 1)], [(0, 1), (0, 1)], [(2, 4), (0, 3)], [(0, 1), (std.u32.MAX.to_u64(), 2)], [(0, std.u32.MAX.to_u64()), (0, 1)], [(65_530, 9), (0, 1)]] {
+        for at in [64u64, 65_524, 65_536, 0xFFFFFFF0, 0xFFFFFFF8, 0xFFFFFFFC, 0xFFFFFFFF] {
+          if at != 64 && names != good { continue }
+          let memory: Vec<u8> = Vec.filled(64, 0)
+          for i in 0..text.len() { memory[i] = text[i] }
+          put(mut memory, slices(names))
+          put(mut memory, slices([(2, 0), (4, 7)]))
+          for way in 0..4u64 {
+            let p = Probe { imports: [] }
+            let make = row([whole(64), whole(80), whole(2), p.ask("m", "9")])
+            let body = match way {
+              0 => row([whole(at), whole(80), whole(2), p.ask("m", "9")]),
+              1 => row([make, whole(at), whole(96), whole(2), p.ask("m", "a")]),
+              2 => row([number(small_name("_name_tha")), whole(at), whole(2), p.ask("b", "m")]),
+              _ => row([whole(at), whole(2), p.ask("v", "g")]),
+            }
+            let end = b.end(edge_case(b.net, mut p, body, number(2), memory.clone(), [])?)
+            assert !end.starts_with("differs")
+          }
+        }
+      }
+    }
+  }
+}
+
+test "values of each type are compared for the same price" {
+  let long = b"longer_than_nine".to_vec()
+  let table: stellar.xdr.ScVal = .Map(.Some([stellar.xdr.ScMapEntry { key: .U32(1), val: .Bytes(Vec.filled(40, 7)) }, stellar.xdr.ScMapEntry { key: .Symbol(long.clone()), val: .U64(std.u64.MAX) }]))
+  let shorter: stellar.xdr.ScVal = .Map(.Some([stellar.xdr.ScMapEntry { key: .U32(1), val: .Bytes(Vec.filled(41, 7)) }]))
+  let values: [stellar.xdr.ScVal] = [
+    .U32(1),
+    .U64(std.u64.MAX),
+    .I64(std.i64.MIN),
+    .U128(stellar.xdr.UInt128Parts { hi: 1, lo: 2 }),
+    .I256(stellar.xdr.Int256Parts { hi_hi: -1, hi_lo: 2, lo_hi: 3, lo_lo: 4 }),
+    .Bytes(Vec.filled(50, 1)),
+    .Bytes(Vec.filled(51, 1)),
+    .String(b"text".to_vec()),
+    .Symbol(b"short".to_vec()),
+    .Symbol(long),
+    .Address(OTHER_CONTRACT),
+    .Address(.Account(.PublicKeyTypeEd25519([6; 32]))),
+    .Vec(.Some([table.clone(), .U32(2)])),
+    .Vec(.Some([table.clone(), shorter.clone(), .U32(2)])),
+    table,
+    shorter,
+  ]
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for x in values {
+        for y in values {
+          let p = Probe { imports: [] }
+          let body = row([[0x20u8, 0, 0x20, 1].to_vec(), p.ask("x", "0")])
+          let end = b.end(edge_case(b.net, mut p, body, number(2), [], [x.clone(), y.clone()])?)
+          assert !end.starts_with("differs")
+        }
+      }
+    }
+  }
+}
+
+/// A value in so many lists and maps as bytes.
+fn inside(value: stellar.xdr.ScVal, lists: u64, maps: u64) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  for _ in 0..lists { put(mut out, [0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1]) }
+  // the key of each is nothing
+  for _ in 0..maps { put(mut out, [0, 0, 0, 17, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]) }
+  stellar.xdr.ScVal.write(value, mut out)?
+  out
+}
+
+/// One value of each kind that the network reads in its own way.
+fn leaves() -> Vec<stellar.xdr.ScVal> {
+  [
+    .Void,
+    .Bool(true),
+    .SError(.Contract(1)),
+    .U256(stellar.xdr.UInt256Parts { hi_hi: 1, hi_lo: 2, lo_hi: 3, lo_lo: 4 }),
+    .Bytes([]),
+    .Symbol(b"short".to_vec()),
+    .Vec(.Some([])),
+    .Map(.Some([])),
+    .Vec(.None),
+    .Address(.Account(.PublicKeyTypeEd25519([6; 32]))),
+    .Address(OTHER_CONTRACT),
+    .Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id: 1, ed25519: [2; 32] })),
+    .Address(.MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: [2; 32] })),
+    .Address(.LiquidityPool([3; 32])),
+    .ContractInstance(stellar.xdr.ScContractInstance { executable: .StellarAsset, storage: .None }),
+    .ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm([4; 32]), storage: .None }),
+    .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: 1 }),
+    .ExecutableTag(b"new".to_vec()),
+  ]
+}
+
+test "bytes hold values that are as deep as the network reads" {
+  let values = leaves()
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for k in 0..values.len() {
+        // together from 490 to 499 steps, and then what the value itself takes
+        for deep in 490..500u64 {
+          let maps = deep % 4
+          let p = Probe { imports: [] }
+          let body = row([[0x20u8, 0].to_vec(), p.ask("b", "0")])
+          let c = edge_case(b.net, mut p, body, number(2), [], [.Bytes(inside(values[k], (deep - 5 * maps) / 4, maps)?)])?
+          b.start(c)
+          let (_, what) = b.same(c)
+          assert ("read $version $k $deep", what) == ("read $version $k $deep", "")
+        }
+        // a contract cannot have a value in more than 100 others, so nearly all have to be maps
+        for lists in 0..12u64 {
+          for way in 0..4u64 {
+            for maps in 97 - lists..101 - lists {
+              let p = Probe { imports: [] }
+              let make = row([[0x20u8, 0].to_vec(), p.ask("b", "0")])
+              let body = match way {
+                0 => row([make, p.ask("b", "_")]),
+                1 => row([p.ask("v", "_"), make, p.ask("v", "6"), number(2), p.ask("x", "1")]),
+                2 => row([p.ask("v", "_"), make, p.ask("x", "1")]),
+                _ => row([number(2), make, number(2), p.ask("l", "_")]),
+              }
+              let c = edge_case(b.net, mut p, body, number(2), [], [.Bytes(inside(values[k], lists, maps)?)])?
+              b.start(c)
+              let (_, what) = b.same(c)
+              assert ("write $version $k $lists $maps $way", what) == ("write $version $k $lists $maps $way", "")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+test "what comes with a call is as deep as the network reads" {
+  let values = leaves()
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for k in 0..values.len() {
+        for deep in 486..500u64 {
+          let v = values[k].clone()
+          for _ in 0..deep % 4 { v = .Map(.Some([stellar.xdr.ScMapEntry { key: .Void, val: v }])) }
+          for _ in 0..(deep - 5 * (deep % 4)) / 4 { v = .Vec(.Some([v])) }
+          let c = edge_case(b.net, mut Probe { imports: [] }, number(2), number(2), [], [v])?
+          b.start(c)
+          let (_, what) = b.same(c)
+          assert ("argument $version $k $deep", what) == ("argument $version $k $deep", "")
+        }
+      }
+      let from: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address: OTHER_CONTRACT, salt: [1; 32] })
+      let owned: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address: .Account(.PublicKeyTypeEd25519([6; 32])), salt: [1; 32] })
+      let asset: stellar.xdr.ContractIdPreimage = .Asset(.CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [65; 4], issuer: .PublicKeyTypeEd25519([6; 32]) }))
+      let native: stellar.xdr.ContractIdPreimage = .Asset(.Native)
+      let made: [stellar.xdr.SorobanAuthorizedFunction] = [
+        .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: OTHER_CONTRACT, function_name: b"go".to_vec(), args: [] }),
+        .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: .Account(.PublicKeyTypeEd25519([6; 32])), function_name: b"go".to_vec(), args: [] }),
+        .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: from, executable: .Wasm([1; 32]) }),
+        .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: owned, executable: .StellarAsset }),
+        .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: asset, executable: .StellarAsset }),
+        .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: native.clone(), executable: .StellarAsset }),
+        .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: native.clone(), executable: .Wasm([1; 32]) }),
+        .CreateContractV2HostFn(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: native.clone(), executable: .Wasm([1; 32]), constructor_args: [.Address(.Account(.PublicKeyTypeEd25519([6; 32])))] }),
+        .CreateContractV2HostFn(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: native, executable: .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: OTHER_CONTRACT, tag: b"new".to_vec() }), constructor_args: [] }),
+      ]
+      for k in 0..made.len() {
+        for deep in 240..251u64 {
+          let root = stellar.xdr.SorobanAuthorizedInvocation { function: made[k].clone(), sub_invocations: [] }
+          for _ in 0..deep { root = stellar.xdr.SorobanAuthorizedInvocation { function: made[0].clone(), sub_invocations: [root] } }
+          let c = edge_case(b.net, mut Probe { imports: [] }, number(2), number(2), [], [])?
+          let ask = stellar.xdr.InvokeContractArgs { contract_address: LOOP_CONTRACT, function_name: b"go".to_vec(), args: [] }
+          let auth: Vec<stellar.xdr.SorobanAuthorizationEntry> = [stellar.xdr.SorobanAuthorizationEntry { credentials: .SourceAccount, root_invocation: root }]
+          c.tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth }) }]
+          b.start(c)
+          let (_, what) = b.same(c)
+          assert ("permission $version $k $deep", what) == ("permission $version $k $deep", "")
+        }
+      }
+    }
+  }
+}
+
+fn sevens(n: u64) -> stellar.xdr.ScVal {
+  list_of([.U256(stellar.xdr.UInt256Parts { hi_hi: 0, hi_lo: 0, lo_hi: 0, lo_lo: 7 }) for _ in 0..n])
+}
+
+test "more rounds of Poseidon than 32 bits can count" {
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in std.num.max(stellar.machine.OLDEST, 25)..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for name in ["p", "q"] {
+        // the sum of these is 2, or 0, or much more than there are constants
+        for (outer, inner, rounds) in [(0xffff_fffeu32, 4u32, 2u64), (0xffff_fffe, 2, 0), (0x8000_0000, 0x8000_0002, 2), (2, 0xffff_ffff, 1), (0xffff_fffe, 9, 2)] {
+          let p = Probe { imports: [] }
+          let body = row([row([[0x20u8, i].to_vec() for i in 0u8..8]), p.ask("c", name)])
+          let mixer = if name == "p" { list_of([sevens(2), sevens(2)]) } else { sevens(2) }
+          let args: Vec<stellar.xdr.ScVal> = [sevens(2), .Symbol(b"BN254".to_vec()), .U32(2), .U32(5), .U32(outer), .U32(inner), mixer, list_of([sevens(2) for _ in 0..rounds])]
+          let c = edge_case(b.net, mut p, body, number(2), [], args)?
+          let end = b.end(c)
+          let wanted = if version >= 26 { "Error(Value, ArithDomain)" } else if inner == 9 { "Error(Crypto, InvalidInput)" } else { "Error(Object, IndexBounds)" }
+          assert "$version $name $outer $inner $end" == "$version $name $outer $inner failed: $wanted"
+        }
+      }
+    }
+  }
+}
+
+test "the first thing that is wrong says how a call ends" {
+  let newer: stellar.xdr.ScVal = .Address(.MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: [2; 32] }))
+  let deep: stellar.xdr.ScVal = .Void
+  for _ in 0..125 { deep = .Vec(.Some([deep])) }
+  let both: stellar.xdr.ScVal = .Vec(.Some([newer.clone(), deep.clone()]))
+  let other: stellar.xdr.ScVal = .Vec(.Some([deep.clone(), newer.clone()]))
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION {
+      let b = Bench.new(network(version)?)
+      for (args, is_newer) in [([newer.clone(), deep.clone()].to_vec(), true), ([deep.clone(), newer.clone()].to_vec(), false), ([both.clone()].to_vec(), true), ([other.clone()].to_vec(), false)] {
+        let c = edge_case(b.net, mut Probe { imports: [] }, number(2), number(2), [], args.clone())?
+        assert b.end(c) == if is_newer { "failed: Error(Value, InvalidInput)" } else { "failed: Error(Context, ExceededLimit)" }
+        let tree = stellar.xdr.SorobanAuthorizedInvocation { function: .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: OTHER_CONTRACT, function_name: b"go".to_vec(), args: args.clone() }), sub_invocations: [] }
+        let c = edge_case(b.net, mut Probe { imports: [] }, number(2), number(2), [], [])?
+        let .InvokeHostFunction(op) = c.tx.body.operations[0].body.clone() else { assert false }
+        op.auth = [stellar.xdr.SorobanAuthorizationEntry { credentials: .SourceAccount, root_invocation: tree }]
+        c.tx.body.operations[0].body = .InvokeHostFunction(op)
+        assert b.end(c) == if is_newer { "failed: Error(Value, InvalidInput)" } else { "failed: Error(Context, ExceededLimit)" }
+      }
+    }
+  }
+}

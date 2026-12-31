@@ -77,17 +77,20 @@ fn Host.balance(mut h: Host, address: u64) -> stellar.xdr.Int128Parts fails { Fa
   }
   let found = match h.line_of(account)? {
     .Native => {
-      let .Some(at) = h.look_account(account)? else { fail NO_ACCOUNT }
+      let .Some(at) = h.look_account(account)? else {
+        h.pay_missing_account()?
+        fail NO_ACCOUNT
+      }
       let .Account(entry) = h.store.entry(at)?.data else { fail HOST_FAILED }
       let room = h.account_room(entry)?
-      if entry.balance < room.least || entry.balance > room.most { fail HOST_FAILED }
+      if entry.balance < room.least || entry.balance > room.most { fail odd_entry(h.vs.b.version) }
       entry.balance
     },
     .Issuer => std.i64.MAX,
     .Line(key) => {
       let (_, line) = h.line(key)?
-      let room = line_room(line)?
-      if line.balance < room.least || line.balance > room.most { fail HOST_FAILED }
+      let room = line_room(line, h.vs.b.version)?
+      if line.balance < room.least || line.balance > room.most { fail odd_entry(h.vs.b.version) }
       line.balance
     },
   }
@@ -114,12 +117,19 @@ fn Host.look_account(mut h: Host, account: [u8; 32]) -> Option<u64> fails { Faul
   h.store.look(mut h.vs.b, key)?
 }
 
+/// Before version 26 the network made the address of a missing account for what it says about it.
+fn Host.pay_missing_account(mut h: Host) fails { Fault } {
+  if h.vs.b.version >= 26 { return }
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.object)?
+}
+
 /// Where a trust line is. An account that has none cannot have the asset.
 fn Host.find_line(mut h: Host, key: stellar.xdr.LedgerKey) -> u64 fails { Fault } {
-  h.vs.b.pay(ALLOC, KEY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.key)?
   let .Some(at) = h.store.look(mut h.vs.b, key)? else {
     h.vs.b.pay(COPY, HASH)?
-    h.vs.b.pay(ALLOC, OBJECT)?
+    h.vs.b.pay(ALLOC, h.vs.b.sizes.object)?
     fail NO_LINE
   }
   at
@@ -145,10 +155,13 @@ struct Room { least: i64, most: i64 }
 
 const ODD_ROOM: Fault = .Of(.Value(.ArithDomain))
 
+/// An entry that cannot be as it is. Before version 26 a contract could go on after that.
+fn odd_entry(version: u32) -> Fault { if version < 26 { ODD } else { HOST_FAILED } }
+
 fn sum(x: i64, y: i64) -> i64 fails { Fault } { std.i64.checked_add(x, y) catch { _ => fail ODD_ROOM } }
 
 fn Host.account_room(h: Host, account: stellar.xdr.AccountEntry) -> Room fails { Fault } {
-  if account.balance < 0 { fail HOST_FAILED }
+  if account.balance < 0 { fail odd_entry(h.vs.b.version) }
   let entries = 2 + account.num_sub_entries.to_i64()
   let (selling, buying): (i64, i64) = match account.ext {
     .V0 => (0, 0),
@@ -157,15 +170,20 @@ fn Host.account_room(h: Host, account: stellar.xdr.AccountEntry) -> Room fails {
       (first.liabilities.selling, first.liabilities.buying)
     },
   }
+  if h.vs.b.version < 26 { return old_room(entries, h.now.reserve.to_i64(), selling, buying) }
   let reserved = std.i64.checked_mul(entries, h.now.reserve.to_i64()) catch { _ => fail ODD_ROOM }
   Room { least: sum(reserved, selling)?, most: std.i64.checked_sub(std.i64.MAX, buying) catch { _ => fail ODD_ROOM } }
 }
 
+/// Before version 26 sums that are too large began again from below.
 @overflow(wrap)
-fn line_room(line: stellar.xdr.TrustLineEntry) -> Room fails { Fault } {
-  if line.balance < 0 { fail HOST_FAILED }
+fn old_room(entries: i64, reserve: i64, selling: i64, buying: i64) -> Room { Room { least: entries * reserve + selling, most: std.i64.MAX - buying } }
+
+@overflow(wrap)
+fn line_room(line: stellar.xdr.TrustLineEntry, version: u32) -> Room fails { Fault } {
+  if line.balance < 0 { fail odd_entry(version) }
   let .V1(first) = line.ext else { return Room { least: 0, most: line.limit } }
-  if line.limit < first.liabilities.buying { fail HOST_FAILED }
+  if line.limit < first.liabilities.buying { fail odd_entry(version) }
   Room { least: first.liabilities.selling, most: line.limit - first.liabilities.buying }
 }
 
@@ -173,7 +191,7 @@ fn line_room(line: stellar.xdr.TrustLineEntry) -> Room fails { Fault } {
 fn Host.renew_entry(mut h: Host, key: stellar.xdr.LedgerKey, at: u64, move data: stellar.xdr.LedgerEntryData) fails { Fault } {
   let ext = h.store.entry(at)?.ext
   h.vs.b.pay(COPY, ENTRY_EXT)?
-  h.vs.b.pay(ALLOC, ENTRY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.entry)?
   h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data, ext }, .None)?
 }
 
@@ -184,7 +202,7 @@ fn Host.move_balance(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
     .Native => h.move_native(account, by)?,
     .Line(key) => {
       let (at, line) = h.line(key)?
-      let room = line_room(line)?
+      let room = line_room(line, h.vs.b.version)?
       let balance = std.i64.checked_add(line.balance, by) catch { _ => fail NO_BALANCE }
       if balance < room.least || balance > room.most { fail NO_BALANCE }
       h.renew_entry(key, at, .Trustline(stellar.xdr.TrustLineEntry { balance, ..line }))?
@@ -193,7 +211,7 @@ fn Host.move_balance(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
 }
 
 fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
-  h.vs.b.pay(COPY, HASH)?
+  if h.vs.b.version >= 26 { h.vs.b.pay(COPY, HASH)? }
   let key = h.vs.b.account_key(account)?
   if h.store.look(mut h.vs.b, key)? is .Some(at) {
     let entry = h.account_at(at)?
@@ -203,7 +221,9 @@ fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
     entry.balance = balance
     return h.renew_entry(key, at, .Account(move entry))?
   }
-  if by <= 0 { fail NO_ACCOUNT }
+  h.pay_missing_account()?
+  // from 26 on an account gets made for what it is sent
+  if h.vs.b.version < 26 || by <= 0 { fail NO_ACCOUNT }
   if by < 2 * h.now.reserve.to_i64() { fail NO_RESERVE }
   if h.now.sequence > std.i32.MAX.to_u32() { fail .Of(.Context(.InternalError)) }
   let entry = stellar.xdr.AccountEntry {
@@ -218,7 +238,7 @@ fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
     signers: [],
     ext: .V0,
   }
-  h.vs.b.pay(ALLOC, ENTRY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.entry)?
   h.store.put(mut h.vs.b, key, new_entry(.Account(move entry)), .None)?
 }
 
@@ -311,7 +331,7 @@ fn Host.trust(mut h: Host, shop: Shop, address: u64) fails { Fault } {
   let .Line(key) = h.line_of(account)? else { fail NOT_SUPPORTED }
   h.vs.b.pay(COPY, HASH)?
   h.vs.b.pay(COPY, ASSET)?
-  h.vs.b.pay(ALLOC, KEY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.key)?
   if h.store.look(mut h.vs.b, key)?.is_some() { return }
   h.ask(shop, address)?
   let .Trustline(name) = key else { fail HOST_FAILED }
@@ -330,11 +350,11 @@ fn Host.trust(mut h: Host, shop: Shop, address: u64) fails { Fault } {
   if entry.balance < sum(h.account_room(entry)?.least, h.now.reserve.to_i64())? { fail NO_RESERVE }
   let flags = (if says & ISSUER_AUTHORIZES == 0 { LINE_AUTHORIZED } else { 0 }) | (if says & ISSUER_CAN_TAKE != 0 { LINE_CAN_BE_TAKEN } else { 0 })
   let line = stellar.xdr.TrustLineEntry { account_id: name.account_id, asset: name.asset, balance: 0, limit: std.i64.MAX, flags, ext: .V0 }
-  h.vs.b.pay(ALLOC, ENTRY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.entry)?
   entry.num_sub_entries += 1
   let ext = h.store.entry(at)?.ext
   h.vs.b.pay(COPY, ENTRY_EXT)?
-  h.vs.b.pay(ALLOC, ENTRY)?
+  h.vs.b.pay(ALLOC, h.vs.b.sizes.entry)?
   h.store.put(mut h.vs.b, key, new_entry(.Trustline(line)), .None)?
   h.store.put(mut h.vs.b, account_key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .Account(move entry), ext }, .None)?
 }
@@ -373,7 +393,8 @@ fn Host.allow(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Pa
   let v = h.new_table(pairs)?
   h.keep(key, v, .Temporary)?
   if has_some && (old ?? 0) < until {
-    let more = until.saturating_sub(h.now.sequence).to_u64()
+    // before 23 an allowance was kept for a ledger longer than it is good for
+    let more = std.num.min(until.saturating_sub(h.now.sequence).to_u64() + (if h.vs.b.version < 23 { 1 } else { 0 }), std.u32.MAX.to_u64())
     let key = h.allowance_key(from, spender)?
     h.keep_longer(key, .Temporary, more, more)?
   }

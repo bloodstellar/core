@@ -84,7 +84,7 @@ pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance
       if at + e.functions.len() > s.table.len() { fail .Elements }
       for i in 0..e.functions.len() { s.table[at + i] = e.functions[i] + 1 }
     }
-    s.elements_gone.push(e.at.is_some())
+    s.elements_gone.push(e.at.is_some() || e.is_declared)
   }
   for d in m.data {
     if d.at is .Some(start) {

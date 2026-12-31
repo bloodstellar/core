@@ -5,7 +5,7 @@ namespace machine_bench
 // those can show it. So here contracts ask for a small part of something large again and again.
 
 @derive(Copy, Eq)
-enum Large { Bytes, String, List, Map, Own, Entry }
+enum Large { Bytes, String, List, Map, Own, Entry, Names }
 
 /// What a contract does in a loop, with something of so many bytes, items or pairs, how often.
 struct Loop { of: Large, name: str, size: u64, rounds: u64 }
@@ -29,8 +29,17 @@ const LOOPS: [Loop; 16] = [
   Loop { of: .Entry, name: "entry-life", size: 60_000, rounds: 5_000 },
 ]
 
+// here every round takes as long as the thing is large, and is paid for that
+const PAID_LOOPS: [Loop; 5] = [
+  Loop { of: .Names, name: "names-new", size: 100, rounds: 2_000 },
+  Loop { of: .Names, name: "names-unpack", size: 100, rounds: 2_000 },
+  Loop { of: .Names, name: "values-new", size: 100, rounds: 10_000 },
+  Loop { of: .Names, name: "names-order", size: 100, rounds: 5_000 },
+  Loop { of: .Names, name: "names-write", size: 100, rounds: 2_000 },
+]
+
 // where the generator makes a memory that can grow and that the host can reach
-const ROOMY: u64 = 3
+const ROOMY: u64 = 1
 const LOOP_CONTRACT: stellar.xdr.ScAddress = .Contract([5; 32])
 
 fn Probe.ask(mut p: Probe, module: str, name: str) -> Vec<u8> {
@@ -50,6 +59,7 @@ fn Loop.body(l: Loop, mut p: Probe, rounds: u64) -> Vec<u8> {
     .String => row([grow, whole(0), whole(l.size), p.ask("b", "i")]),
     .List => row([grow, whole(65_536), whole(l.size), p.ask("v", "g")]),
     .Map => row([number(key), number(2), p.ask("l", "1")]),
+    .Names => names_new(mut p, l.size),
     _ => number(key),
   }
   // every round asks for one ledger more
@@ -68,6 +78,11 @@ fn Loop.body(l: Loop, mut p: Probe, rounds: u64) -> Vec<u8> {
     "map-key" => row([whole(0), p.ask("m", "5")]),
     "map-value" => row([whole(0), p.ask("m", "6")]),
     "map-order" => row([p.ask("m", "_"), p.ask("x", "0")]),
+    "names-new" => row([DROP.to_vec(), names_new(mut p, l.size)]),
+    "names-unpack" => row([whole(SLICES_AT), whole(VALS_AT), whole(l.size), p.ask("m", "a")]),
+    "values-new" => row([DROP.to_vec(), whole(VALS_AT), whole(l.size), p.ask("v", "g")]),
+    "names-order" => row([names_new(mut p, l.size), p.ask("x", "0")]),
+    "names-write" => p.ask("b", "_"),
     "own-has" => row([number(2), p.ask("l", "0")]),
     "own-get" => row([number(2), p.ask("l", "1")]),
     _ => row([number(1), life.clone(), life, p.ask("l", "7")]),
@@ -76,12 +91,30 @@ fn Loop.body(l: Loop, mut p: Probe, rounds: u64) -> Vec<u8> {
   row([make, [0x21, 0, 0x03, 0x40, 0x20, 0], again, next, number(rounds), [0x54, 0x0D, 0, 0x0B, 0x42, 2]])
 }
 
+const SLICES_AT: u64 = 1_024
+const VALS_AT: u64 = 2_048
+
+fn names_new(mut p: Probe, n: u64) -> Vec<u8> { row([whole(SLICES_AT), whole(VALS_AT), whole(n), p.ask("m", "9")]) }
+
+/// A memory with so many names of 10 letters in order, where they are, and a value for each.
+fn names_in(n: u64) -> Vec<u8> {
+  let out: Vec<u8> = Vec.filled(VALS_AT + 8 * n, 0)
+  for i in 0..n {
+    for k in 0..8 { out[10 * i + k] = 'n' }
+    out[10 * i + 8] = 'a' + (i / 26).to_u8()
+    out[10 * i + 9] = 'a' + (i % 26).to_u8()
+    set_long(mut out, SLICES_AT + 8 * i, 10 << 32 | 10 * i)
+    set_long(mut out, VALS_AT + 8 * i, i << 32 | 4)
+  }
+  out
+}
+
 fn Loop.case(l: Loop, net: Network, rounds: u64) -> Case fails { stellar.xdr.Error } {
   let p = Probe { imports: [] }
   let body = l.body(mut p, rounds)
   p.add_with("go", NONE, body, 2)
   let d = Dice { state: ROOMY, is_calm: true }
-  let code = d.file(p, Vec.filled(8, 0), 30)
+  let code = d.file(p, if l.of == .Names { names_in(l.size) } else { Vec.filled(8, 0) }, net.header.ledger_version.to_u64())
   let many: Vec<stellar.xdr.ScMapEntry> = [stellar.xdr.ScMapEntry { key: .U32(i.to_u32()), val: .U32(1) } for i in 0..if l.of == .Map || l.of == .Own { l.size } else { 0 }]
   let c = counting(net, code, "go", .Some(.Map(.Some(many.clone()))))?
   let sequence = net.header.ledger_seq
@@ -109,8 +142,8 @@ fn Loop.case(l: Loop, net: Network, rounds: u64) -> Case fails { stellar.xdr.Err
 /// machine has asked for.
 fn Loop.run(l: Loop, room: u64, net: Network, rounds: u64) -> (stellar.apply.Ran, str, u64, u64, u64) needs { stellar.apply.Contracts } fails { stellar.xdr.Error } {
   let c = l.case(net, rounds)?
-  let shop = stellar.machine.Shop.new()
-  stellar.apply.Contracts.start(room, stellar.machine.VERSION)
+  let shop = stellar.machine.Shop.new(net.header.ledger_version)
+  stellar.apply.Contracts.start(room, net.header.ledger_version)
   for code in c.codes {
     stellar.apply.Contracts.learn(room, code)
     shop.learn(code)
@@ -127,7 +160,9 @@ fn Loop.run(l: Loop, room: u64, net: Network, rounds: u64) -> (stellar.apply.Ran
 
 /// Shows how long both machines take for all loops.
 fn unpaid(room: u64, net: Network) needs { stellar.apply.Contracts, std.sys.Stdio } fails { stellar.xdr.Error } {
-  for l in LOOPS {
+  let all = LOOPS.to_vec()
+  for l in PAID_LOOPS { all.push(l.clone()) }
+  for l in all {
     let (ran, what, there, here, bytes) = l.run(room, net, l.rounds)?
     std.sys.Stdio.eprintln("${l.name} ${l.size}, ${l.rounds} rounds: ${end_of(ran)}, ${ran.instructions} instructions, ${there / 1_000} us there, ${here / 1_000} us here, ${bytes / l.rounds} bytes a round $what")
   }

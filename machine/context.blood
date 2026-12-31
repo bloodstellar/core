@@ -9,7 +9,6 @@ struct Event { contract: [u8; 32], topics: u64, data: u64, speaker: Speaker, is_
 enum Speaker { Contract, System }
 
 const EVENT: u64 = 49
-const HOST_EVENT: u64 = 168
 
 fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
   match import {
@@ -37,7 +36,7 @@ fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault }
       h.record(a[0], a[1], .Contract)?
       VOID
     },
-    .GetLedgerVersion => number(VERSION.to_u64()),
+    .GetLedgerVersion => number(h.vs.b.version.to_u64()),
     .GetLedgerSequence => number(h.now.sequence.to_u64()),
     .GetLedgerTimestamp => h.vs.make_number(.U64(h.now.time), U64_OBJECT)?,
     .FailWithError => {
@@ -84,7 +83,7 @@ fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
     let data = h.vs.give_out(event.data, .Other)?
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, HASH)?
-    h.vs.b.pay_list(LIST, HOST_EVENT, 1)?
+    h.vs.b.pay_list(LIST, h.vs.b.sizes.host_event, 1)?
     if event.is_undone { continue }
     let type_: stellar.xdr.ContractEventType = if event.speaker == .System { .System } else { .Contract }
     out.push(stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(event.contract), type_, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) })

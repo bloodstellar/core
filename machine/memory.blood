@@ -41,7 +41,7 @@ fn long_at(memory: [u8], at: u64) -> u64 {
 /// Reads values that a contract has put next to each other.
 fn Host.read_values(mut h: Host, memory: [u8], from: u64, n: u64) -> Vec<u64> fails { Fault } {
   h.vs.b.pay_list(LIST, HANDLE, n)?
-  h.vs.b.pay(COPY, 2 * HANDLE * n)?
+  h.vs.b.pay(COPY, (if h.vs.b.version < 26 { 1 } else { 2 }) * HANDLE * n)?
   let end = end_of(from, end_of(0, n * HANDLE)?)?
   h.need_memory()?
   if end > memory.len() { fail TOO_FAR }
@@ -64,8 +64,10 @@ fn Host.write_values(mut h: Host, mut memory: [u8], to: u64, list: [u64]) fails 
 }
 
 /// One of the texts that a contract has a list of, each by its place and its length.
-fn text_at(memory: [u8], from: u64, i: u64) -> [u8] fails { Fault } {
+fn text_at(memory: [u8], from: u64, i: u64, version: u32) -> [u8] fails { Fault } {
   let at = from + i * HANDLE
+  // where there is no such place in 32 bits, the oldest versions have another error
+  if version < 28 { let _ = end_of(at, HANDLE)? }
   if at + HANDLE > memory.len() { fail TOO_FAR }
   let both = long_at(memory, at)
   let start = both & std.u32.MAX.to_u64()
@@ -76,6 +78,6 @@ fn text_at(memory: [u8], from: u64, i: u64) -> [u8] fails { Fault } {
 
 /// A value from the memory of a contract, which nobody has checked yet.
 fn Host.check(mut h: Host, v: u64) fails { Fault } {
-  if !is_good(v) { fail BAD_VALUE }
+  if !is_good(v, h.vs.b.version) { fail BAD_VALUE }
   if is_object(v) { h.vs.b.visit(1)? }
 }

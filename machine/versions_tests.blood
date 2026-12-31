@@ -1,0 +1,39 @@
+namespace stellar.machine
+
+fn budget_of(version: u32, price: Price) -> Budget {
+  let prices: Vec<Price> = Vec.filled(KINDS, price)
+  Budget { version, sizes: sizes_of_version(version), work_prices: prices.clone(), memory_prices: prices, most_work: 1_000, most_memory: 1_000 }
+}
+
+test "many pieces of work are rounded one by one before version 22" {
+  for (version, cost) in [(21u32, 30u64), (22u32, 31u64)] {
+    let b = budget_of(version, Price { base: 10, slope: 1 })
+    // 50 of 128 parts for each of three pieces
+    b.pay_for(COPY, 3, 50)?
+    assert b.work == cost && b.peak == cost
+  }
+}
+
+test "memory that is given back counts as free from version 28 on" {
+  for (version, peak) in [(27u32, 600u64), (28u32, 400u64)] {
+    let b = budget_of(version, Price { base: 0, slope: 128 })
+    b.pay(ALLOC, 400)?
+    b.give_back(300)
+    b.pay(ALLOC, 200)?
+    assert b.peak == peak
+  }
+}
+
+test "bytes hold only what their version of the protocol knows" {
+  // the first version for each: an account with a number, a contract with one, and a tag
+  let account: stellar.xdr.ScVal = .Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id: 1, ed25519: [2; 32] }))
+  let contract: stellar.xdr.ScVal = .Address(.MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: [2; 32] }))
+  for (value, since) in [(account, 23u32), (contract, 30u32), (stellar.xdr.ScVal.ExecutableTag(b"new".to_vec()), 28u32)] {
+    let bytes: Vec<u8> = []
+    stellar.xdr.ScVal.write(value, mut bytes)?
+    for version in since - 1..since + 1 {
+      let w = Wire { bytes: bytes.clone(), version }
+      assert (try w.all()).is_ok() == (version == since)
+    }
+  }
+}

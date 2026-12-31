@@ -66,6 +66,7 @@ fn edges(mut t: Tally) needs { Official, std.sys.Stdio } {
   sections(mut t)
   heights(mut t)
   depths(mut t)
+  segments(mut t)
 }
 
 fn edge(mut t: Tally, name: str, p: Parts) needs { Official, std.sys.Stdio } { compare(mut t, name, joined(p), 1, false) }
@@ -118,6 +119,27 @@ fn instructions(mut t: Tally) needs { Official, std.sys.Stdio } {
       }
       for op in 0..32u8 {
         edge(mut t, "long op $op between $i and $k", Parts { body: row([[1, 1, 0x7F], befores[i].clone(), [0xFC, op], afters[k].clone()]) })
+      }
+    }
+  }
+}
+
+/// Takes something from every kind of segment, also after it was dropped.
+fn segments(mut t: Tally) needs { Official, std.sys.Stdio } {
+  let lists: [Vec<u8>] = [[1, 0, 0x41, 0, 0x0B, 2, 0, 0], [1, 1, 0, 2, 0, 0], [1, 2, 0, 0x41, 0, 0x0B, 0, 2, 0, 0], [1, 3, 0, 2, 0, 0], [1, 5, 0x70, 0], [1, 7, 0x70, 0]]
+  let texts: [Vec<u8>] = [[1, 0, 0x41, 0, 0x0B, 2, 7, 8], [1, 1, 2, 7, 8], [1, 2, 0, 0x41, 0, 0x0B, 2, 7, 8]]
+  for from in 0..4u8 {
+    for n in 0..4u8 {
+      let place: Vec<u8> = [0x41, 1, 0x41, from, 0x41, n]
+      for drop in [false, true] {
+        for i in 0..lists.len() {
+          let body = row([[0], if drop { [0xFC, 13, 0] } else { [] }, place.clone(), [0xFC, 12, 0, 0, 0x0B]])
+          edge(mut t, "$n from $from of list $i, dropped $drop", Parts { elements: lists[i].clone(), body })
+        }
+        for i in 0..texts.len() {
+          let body = row([[0], if drop { [0xFC, 9, 0] } else { [] }, place.clone(), [0xFC, 8, 0, 0, 0x0B]])
+          edge(mut t, "$n from $from of text $i, dropped $drop", Parts { data: texts[i].clone(), body })
+        }
       }
     }
   }
@@ -223,7 +245,7 @@ fn depths(mut t: Tally) needs { Official, std.sys.Stdio } {
         let p = Parts {
           body: row([[1], number_of(variables), [0x7F], many_numbers(held), [0x10, 0, 0x02, 0x40], tail, [0x00, 0x0B, 0x00, 0x0B]]),
         }
-        compare_with(mut t, "$variables variables, $held held, $dead dead", joined(p), 1, false, 20_000_000)
+        for is_older in [0u32, 1] { compare_with(mut t, "$variables variables, $held held, $dead dead", joined(p), 1, false, 20_000_000, is_older) }
       }
     }
   }

@@ -18,7 +18,10 @@ fn Town.plea(mut t: Town) -> [u8; 32] fails { Problem } {
   // whenever they are heard it has to be right, so it does not depend on the time
   let tx = stellar.xdr.Transaction { cond: .None, ..t.bare(who, number, t.several(who, 1)) }
   let hash = stellar.tx.hash(t.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] })) catch { why => fail unwritable(why) }
-  let inner = stellar.xdr.TransactionV1Envelope { tx, signatures: t.sign_well(hash, needs_of(tx), []) }
+  let signatures = t.sign_well(hash, needs_of(tx), [])
+  // no envelope has room for more
+  if signatures.len() > 20 { return t.salt() }
+  let inner = stellar.xdr.TransactionV1Envelope { tx, signatures }
   let envelope = if t.chance(30) { t.bumped(inner)? } else { stellar.xdr.TransactionEnvelope.Tx(inner) }
   // what is allowed is the whole of it, with whoever pays
   let name = stellar.tx.hash(t.network, envelope) catch { why => fail unwritable(why) }

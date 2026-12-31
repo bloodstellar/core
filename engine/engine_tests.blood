@@ -69,6 +69,15 @@ test "files that are refused" {
 }
 
 test "what a file is charged for" {
-  let counts = load(one([0, 0x20, 0, 0x0B]))?.counts()
+  let counts = load(one([0, 0x20, 0, 0x0B]))?.counts(30)
   assert counts == Counts { instructions: 2, functions: 1, types: 1, exports: 1 }
+}
+
+test "older versions do not charge for custom sections and targets of jumps" {
+  // a jump with two targets and the one for all other numbers
+  let file = one([0, 0x02, 0x40, 0x41, 0, 0x0E, 2, 0, 0, 0, 0x0B, 0x20, 0, 0x0B])
+  file.append_copy([0, 5, 2, 0x61, 0x62, 7, 7])
+  let m = load(file)?
+  assert m.counts(28) == Counts { instructions: 6, functions: 1, types: 1, exports: 1 }
+  assert m.counts(29) == Counts { instructions: 8, functions: 1, types: 1, exports: 1, data_segments: 1, data_bytes: 4 }
 }

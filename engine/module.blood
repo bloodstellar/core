@@ -20,6 +20,9 @@ pub struct Module {
   ops: Vec<Op>
   custom: Vec<Custom>
   counts: Counts
+  // what older versions of the network do not count
+  custom_bytes: u64
+  jump_targets: u64
 }
 
 @derive(Eq)
@@ -42,7 +45,8 @@ struct Global { type: u8, changes: bool, start: Start }
 @derive(Copy)
 enum Start { Number(u64), Global(u64), Imported }
 
-struct Element { at: Option<Start>, functions: Vec<u32> }
+// one that is only declared says which functions are named, and nothing can be taken from it
+struct Element { at: Option<Start>, is_declared: bool, functions: Vec<u32> }
 
 struct Data { at: Option<Start>, bytes: Vec<u8> }
 
@@ -61,7 +65,7 @@ struct Body {
 }
 
 /// How large a file is, in the numbers that the network charges for.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Counts {
   pub instructions: u64 = 0
   pub functions: u64 = 0
@@ -111,6 +115,8 @@ pub fn load(src: [u8]) -> Module fails { Refused } {
     ops: [],
     custom: [],
     counts: Counts {},
+    custom_bytes: 0,
+    jump_targets: 0,
   }
   let at = MAGIC.len()
   let last: u64 = 0
@@ -163,8 +169,7 @@ fn items(src: [u8], mut at: u64, most: u64) -> u64 fails { Refused } {
 fn custom(mut m: Module, src: [u8]) fails { Refused } {
   let at: u64 = 0
   let name = text(src, mut at)?
-  m.counts.data_segments += 1
-  m.counts.data_bytes += name.len() + src.len() - at
+  m.custom_bytes += name.len() + src.len() - at
   m.custom.push(Custom { name, bytes: src[at..].to_vec() })
 }
 
@@ -374,7 +379,7 @@ fn elements(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
       need(f < m.functions.len(), "a function is unknown")?
       functions.push(f.to_u32())
     }
-    m.elements.push(Element { at: place, functions })
+    m.elements.push(Element { at: place, is_declared: flags & 3 == 3, functions })
   }
   m.counts.elem_segments = n
 }
@@ -394,7 +399,7 @@ fn data(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
     m.counts.data_bytes += bytes.len()
     m.data.push(Data { at: place, bytes: bytes.to_vec() })
   }
-  m.counts.data_segments += n
+  m.counts.data_segments = n
 }
 
 fn bodies(mut m: Module, src: [u8], mut at: u64, segments: Option<u64>) fails { Refused } {
@@ -412,7 +417,17 @@ pub fn Module.exports(m: Module) -> [Export] { m.exports }
 
 pub fn Module.custom(m: Module) -> [Custom] { m.custom }
 
-pub fn Module.counts(m: Module) -> view Counts { m.counts }
+/// What a version of the network charges for. From 29 on it takes custom sections for data, and every
+/// target of a jump for an instruction.
+pub fn Module.counts(m: Module, version: u32) -> Counts {
+  if version < 29 { return m.counts }
+  Counts {
+    instructions: m.counts.instructions + m.jump_targets,
+    data_segments: m.counts.data_segments + m.custom.len(),
+    data_bytes: m.counts.data_bytes + m.custom_bytes,
+    ..m.counts
+  }
+}
 
 pub fn Module.has_start(m: Module) -> bool { m.start.is_some() }
 

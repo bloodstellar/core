@@ -102,8 +102,10 @@ fn Values.point<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(m
     if bytes[0] & TOP_BITS != 0 { fail BAD_PROOF }
     // the network looks no further at a point at infinity
     if is_empty(bytes) { return .Infinity }
-    vs.b.pay(COPY, half)?
-    vs.b.pay(COPY, half)?
+    if vs.b.version >= 26 {
+      vs.b.pay(COPY, half)?
+      vs.b.pay(COPY, half)?
+    }
     vs.b.pay(COPY, half)?
     vs.b.pay_for(g.read, g.parts, 0)?
     let x = coordinate<F>(bytes[0..half])?

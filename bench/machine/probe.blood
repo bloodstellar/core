@@ -84,7 +84,7 @@ fn Probe.import_section(p: Probe) -> Vec<u8> {
   let out: Vec<u8> = []
   leb(mut out, p.imports.len())
   for f in p.imports {
-    let (module, name, takes, _) = HOST[f]
+    let (module, name, takes, _, _) = HOST[f]
     put_text(mut out, module)
     put_text(mut out, name)
     out.push(0)
@@ -150,9 +150,9 @@ fn Dice.odd_value(mut d: Dice) -> u64 {
 fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   let p = Probe { imports: [find_host("l", "_"), find_host("l", "0"), find_host("l", "1")] }
   let wire: Vec<u8> = []
-  let _ = try stellar.xdr.ScVal.write(if d.often(97) { d.value(2) } else { d.tower() }, mut wire)
-  if d.often(10) && wire.len() > 4 { wire[d.below(if d.often(50) { 8 } else { wire.len() }) % wire.len()] = d.below(30).to_u8() }
-  if d.often(3) { wire = d.high_tower() }
+  let _ = try stellar.xdr.ScVal.write(if d.kind == .Compare { args[0].clone() } else if d.is_right(97) { d.value(2) } else { d.tower() }, mut wire)
+  if d.slips(10) && wire.len() > 4 { wire[d.below(if d.often(50) { 8 } else { wire.len() }) % wire.len()] = d.below(30).to_u8() }
+  if d.slips(30) { wire = d.high_tower() }
   // it brings in functions, and all others have to be counted after them
   let more = d.mix(mut p, args, wire.len())
   wire.push_bytes(more)
@@ -199,8 +199,10 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   p.add("a-odd", ONE, [0x20, 0])
   p.add("__hidden", ONE, [0x20, 0])
 
+  if d.often(if d.kind == .Code { 70 } else { 15 }) { d.add_jump(mut p) }
+
   let start = d.memory(wire)
-  (d.file(p, start, if d.often(97) { 30 } else { 20 + d.below(11) }), p.steps.clone())
+  (d.file(p, start, d.code_version(97)), p.steps.clone())
 }
 
 /// Puts a contract together, with what is in its memory at the start. Some of them cannot run.
@@ -213,6 +215,8 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
     for _ in 0..n { types.push(0x7E) }
     put(mut types, [1, 0x7E])
   }
+  let is_odd_code = d.often(if d.kind == .Code { 70 } else { 10 })
+  if is_odd_code { for _ in 0..d.below(3) { d.extra_section(mut file) } }
   section(mut file, 1, types)
   section(mut file, 2, p.import_section())
   section(mut file, 3, row([[p.count.to_u8()].to_vec(), p.functions.clone()]))
@@ -221,7 +225,7 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   let most = 1 + d.below(12).to_u8()
   section(mut file, 5, if odd == 2 { [1u8, 0, 0xB8, 23].to_vec() } else if d.often(50) { [1u8, 1, 1, most].to_vec() } else { [1u8, 0, 1].to_vec() })
   let memory: Vec<u8> = []
-  put_text(mut memory, if d.often(98) { "memory" } else { "m" })
+  put_text(mut memory, if d.is_right(98) { "memory" } else { "m" })
   section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
   section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
   if odd == 3 && std.slice.find_index(p.functions, |x| x == SILENT) is .Some(at) {
@@ -243,6 +247,7 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
     put(mut data, p.pieces)
   }
   section(mut file, 11, data)
+  if is_odd_code { for _ in 0..d.below(3) { d.extra_section(mut file) } }
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")
   let said: [u8] = [0, 0, 0, 0, 0, 0, 0, version.to_u8(), 0, 0, 0, 0]

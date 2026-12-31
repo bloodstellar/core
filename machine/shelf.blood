@@ -1,0 +1,62 @@
+namespace stellar.machine
+
+// Since version 23 the ledger keeps all code ready to start, and nobody pays for that. Versions 21 and 22
+// made ready what a call may use, all of it, once the first contract started. The call paid for that,
+// even for code that never ran, and ended there if some of it was bad.
+
+/// Code that is ready for one call. `names` is how many functions of the host it asks for.
+struct Shelved { hash: [u8; 32], inputs: Inputs, names: u64 }
+
+const SHELVED: u64 = 56
+const COUNTS_SIZE: u64 = 40
+
+/// Where code is, or where it would be.
+fn Budget.seek_code(mut b: Budget, shelf: Vec<Shelved>, hash: [u8; 32]) -> Result<u64, u64> fails { Fault } {
+  b.pay(COPY, SHELVED * probes(shelf.len()))?
+  let (left, right) = (0u64, shelf.len())
+  while left < right {
+    let middle = left + (right - left) / 2
+    b.pay(COMPARE, HASH)?
+    match shelf[middle].hash.cmp(hash) {
+      .Less => { left = middle + 1 },
+      .Greater => { right = middle },
+      .Equal => { return .Ok(middle) },
+    }
+  }
+  .Err(left)
+}
+
+fn Host.fill_shelf(mut h: Host, shop: Shop) fails { Fault } {
+  if h.shelf.is_some() { return }
+  let shelf: Vec<Shelved> = []
+  let wanted: Vec<bool> = Vec.filled(FUNCTIONS.len(), false)
+  let n = h.store.names.list.len()
+  h.vs.b.pay(COPY, SPOT_SIZE * n)?
+  for i in 0..n {
+    if !(h.store.names.list[i] is .ContractCode(_)) || h.store.spots[i].is_none() { continue }
+    let .ContractCode(entry) = h.store.entry(i)?.data else { fail HOST_FAILED }
+    if entry.ext is .V1(_) { h.vs.b.pay(COPY, COUNTS_SIZE)? }
+    let _ = h.vs.b.seek_code(shelf, entry.hash)?
+    let inputs = Inputs.of_entry(entry)
+    h.pay_parse(inputs)?
+    let names = if shop.ready.get_view(stellar.apply.Name { hash: entry.hash }) is .Some(ready) { names_of_imports(ready.module) } else { names_of_imports(make(entry.code, h.vs.b.version)?.module) }
+    h.vs.b.pay(COPY, HASH)?
+    h.vs.b.pay(COPY, SHELVED)?
+    let _ = h.vs.b.seek_code(shelf, entry.hash)?
+    // the entries are in order, so this one comes last
+    shelf.push(Shelved { hash: entry.hash, inputs, names: names.len() })
+    h.vs.b.pay_list(LIST, SHELVED, shelf.len())?
+    h.vs.b.pay(COPY, SHELVED * shelf.len())?
+    for _ in 1..shelf.len() { h.vs.b.pay(COMPARE, HASH)? }
+    for ((module, name), _) in names.entries() { if find_function(module, name) is .Some(found) && h.vs.b.knows(FUNCTIONS[found]) { wanted[found] = true } }
+  }
+  h.vs.b.pay(COPY, SHELVED * shelf.len())?
+  for code in shelf { h.pay_imports(code.names)? }
+  let all: u64 = 0
+  for is_wanted in wanted { if is_wanted { all += 1 } }
+  h.pay_imports(all)?
+  h.shelf = .Some(move shelf)
+}
+
+/// If the network has a function by now, or has it only to refuse it.
+fn Budget.knows(b: Budget, f: Function) -> bool { f.since <= b.version || f.since == NEVER }

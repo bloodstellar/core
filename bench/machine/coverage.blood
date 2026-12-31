@@ -1,0 +1,57 @@
+namespace machine_bench
+
+/// Says for every function of the host how often it was part of a call that went well, and how often it
+/// was the last one before a call failed. For those who want calls that show more.
+fn coverage(mut b: Bench, seed: u64, count: u64, wanted: Option<Kind>) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  let t = Tally {}
+  let stops: Map<str, u64> = Map.new()
+  let whys: Map<str, u64> = Map.new()
+  let version = b.net.header.ledger_version
+  for i in 0..count {
+    let d = Dice { state: seed + i, version }
+    let .Some(c) = (try d.any_case(mut b, wanted)).ok() else { continue }
+    let ran = stellar.apply.Contracts.call(b.room, c.terms, c.header, c.tx, c.scene)
+    t.note(c, ran)
+    let name = d.kind.name()
+    let sum = t.kinds.lookup_str(name) ?? Count {}
+    let _ = t.kinds.put(name.clone(), Count { whole: sum.whole + 1, good: sum.good + if ran.end is .Good(_) { 1 } else { 0 } })
+    if ran.end is .Good(_) { continue }
+    let last = c.last_step(b.room)
+    add_one(mut stops, last)
+    add_one(mut whys, "$name stops after $last with ${end_of(ran)}")
+  }
+  let often = whys.entries()
+  often.sort_by(|x, y| y.1.cmp(x.1))
+  for (why, n) in often.view_of()[..std.num.min(often.len(), MOST_WHYS)] { std.sys.Stdio.eprintln("$n $why") }
+  let never = ""
+  for f in HOST {
+    let name = "${f.0}.${f.1}"
+    if f.4 > version { continue }
+    let good = t.steps.lookup_str(name) ?? 0
+    std.sys.Stdio.eprintln("${padded(name, 6)}good ${padded("$good", 8)}last before a failure ${stops.lookup_str(name) ?? 0}")
+    if good == 0 { never.push(" $name") }
+  }
+  let actions: Set<str> = Set.new()
+  for name in ACTIONS {
+    if name == "trust" && version < TRUST || !actions.insert(name.clone()) { continue }
+    let good = t.steps.lookup_str("asset $name") ?? 0
+    std.sys.Stdio.eprintln("asset ${padded(name, 16)}good $good")
+    if good == 0 { never.push(" $name") }
+  }
+  let _ = t.report()
+  std.sys.Stdio.eprintln("never in a call that went well:${if never.is_empty() { " none" } else { never }}")
+}
+
+const MOST_WHYS: u64 = 40
+
+/// The function of the host that was called last, if the call goes through its steps in order.
+fn Case.last_step(c: Case, room: u64) -> str needs { stellar.apply.Contracts } {
+  if !c.is_line { return "something" }
+  let one = c.clone()
+  one.allow(std.u32.MAX)
+  one.terms.settings.compute.tx_memory_limit = std.u32.MAX
+  one.terms.work = price_list([(if k == DISPATCH { 1 } else { 0 }, 0) for k in 0..kinds_of(c.terms.work)])
+  one.terms.memory = price_list([(0, 0) for _ in 0..kinds_of(c.terms.memory)])
+  let n = stellar.apply.Contracts.call(room, one.terms, one.header, one.tx, one.scene).instructions
+  if n == 0 { "nothing" } else if n <= c.steps.len() { c.steps[n - 1].clone() } else { "something" }
+}

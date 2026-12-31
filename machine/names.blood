@@ -40,13 +40,31 @@ fn Host.address_named(mut h: Host, v: u64, can_be_numbered: bool) -> u64 fails {
   if text.len() != PLAIN_TEXT && !is_numbered { fail BAD_VALUE }
   h.vs.b.pay_list(LIST, 1, text.len())?
   h.vs.b.pay_list(LIST, 1, 2 * (if is_numbered { NUMBERED_ADDRESS } else { PLAIN_ADDRESS }))?
-  let .Some(text) = (try std.text.from_utf8(text.to_vec())).ok() else { fail BAD_VALUE }
+  let written = text.to_vec()
+  if h.vs.b.version < 22 { as_read_before_22(mut written) }
+  let .Some(text) = (try std.text.from_utf8(written)).ok() else { fail BAD_VALUE }
   let .Some(key) = stellar.strkey.read(text) else { fail BAD_VALUE }
   match key {
     .Account(key) => h.vs.add(ADDRESS_OBJECT, .One(.Address(.Account(.PublicKeyTypeEd25519(key)))))?,
     .Contract(id) => h.vs.add(ADDRESS_OBJECT, .One(.Address(.Contract(id))))?,
     .MuxedAccount { key: ed25519, id } => h.vs.add(MUXED_OBJECT, .One(.Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id, ed25519 }))))?,
-    .MuxedContract { contract: contract_id, id } => h.vs.add(MUXED_OBJECT, .One(.Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id }))))?,
+    .MuxedContract { contract: contract_id, id } if h.vs.b.version >= 30 => h.vs.add(MUXED_OBJECT, .One(.Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id }))))?,
     _ => { fail BAD_VALUE },
+  }
+}
+
+const EQUALS: u8 = 61
+const LARGE_A: u8 = 65
+const SMALL_A: u8 = 97
+const SMALL_Z: u8 = 122
+
+/// The decoder of the official host before version 22 took small letters for large ones, and a `=`
+/// before the end for an `A`. Contracts got an address for such a text, so they still have to.
+fn as_read_before_22(mut text: Vec<u8>) {
+  if text[text.len() - 1] == EQUALS { return }
+  for i in 0..text.len() {
+    let c = text[i]
+    if c >= SMALL_A && c <= SMALL_Z { text[i] = c - SMALL_A + LARGE_A }
+    if c == EQUALS { text[i] = LARGE_A }
   }
 }

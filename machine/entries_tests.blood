@@ -1,0 +1,102 @@
+namespace stellar.machine
+
+fn plain_job(version: u32) -> Job {
+  let none: Vec<Price> = Vec.filled(KINDS, Price {})
+  let archival = stellar.xdr.StateArchivalSettings {
+    max_entry_ttl: 1_000,
+    min_temporary_ttl: 16,
+    min_persistent_ttl: 100,
+    persistent_rent_rate_denominator: 1,
+    temp_rent_rate_denominator: 1,
+    max_entries_to_archive: 0,
+    live_soroban_state_size_window_sample_size: 0,
+    live_soroban_state_size_window_sample_period: 0,
+    eviction_scan_size: 0,
+    starting_eviction_scan_level: 0,
+  }
+  Job {
+    b: Budget { version, sizes: sizes_of_version(version), work_prices: none.clone(), memory_prices: none, most_work: 1_000, most_memory: 1_000 },
+    archival,
+    sequence: 10,
+    time: 0,
+    reserve: 0,
+    prices: Rent { version, keep: 1_024, write: 0, entry: 0, persistent: 1, temporary: 1 },
+  }
+}
+
+fn held(n: u32, live_until: u32) -> stellar.apply.Held fails { stellar.xdr.Error } {
+  let entry: Vec<u8> = []
+  stellar.xdr.LedgerEntry.write(noted(n, 1), mut entry)?
+  stellar.apply.Held { entry, name: stellar.apply.Name { hash: [n.to_u8(); 32] }, live_until }
+}
+
+fn stage(move all: Vec<stellar.apply.Held>) -> stellar.apply.Scene {
+  stellar.apply.Scene { network: [0; 32], source: .PublicKeyTypeEd25519([0; 32]), seed: [0; 32], held: all, restored: [] }
+}
+
+test "before version 28 what was done comes in the order of the keys" {
+  let j = plain_job(27)
+  let s = Store.new()
+  for n in [3u32, 1u32, 2u32] { s.allow(mut j.b, note(n), if n == 2 { .Read } else { .Write })? }
+  let scene = stage([held(2, 20)?, held(3, 20)?])
+  s.bring_all(mut j.b, scene.held, 10)?
+  s.put(mut j.b, note(3), noted(3, 5), .Some(20))?
+  s.put(mut j.b, note(3), noted(3, 6), .Some(20))?
+  s.put(mut j.b, note(1), noted(1, 7), .Some(30))?
+  s.prolong(mut j.b, note(2), 40)?
+  let done = j.changes_by_key(mut s, scene, Names.new(RESTORED_SIZE), 109)?
+  let seen: Vec<u32> = []
+  for wire in done.entries {
+    match stellar.xdr.LedgerEntry.decode(wire)?.data {
+      .ContractData(data) => { if data.val is .U32(x) { seen.push(x) } },
+      .Ttl(life) => seen.push(life.live_until_ledger_seq),
+      _ => {},
+    }
+  }
+  assert seen == [7, 30, 40, 6]
+}
+
+test "a longer life of what a call only reads is free before version 22" {
+  let size = held(1, 20)?.entry.len().to_i64()
+  for (version, rent) in [(21u32, 0i64), (22u32, 20 * size)] {
+    let j = plain_job(version)
+    let s = Store.new()
+    s.allow(mut j.b, note(1), .Read)?
+    let scene = stage([held(1, 20)?])
+    s.bring_all(mut j.b, scene.held, 10)?
+    s.prolong(mut j.b, note(1), 40)?
+    let done = j.changes_by_key(mut s, scene, Names.new(RESTORED_SIZE), 109)?
+    assert done.entries.len() == 1 && done.rent == rent
+  }
+}
+
+test "code costs a third from version 23 on, rounded up from version 26 on" {
+  for (version, fee) in [(22u32, 11i64), (23u32, 3i64), (25u32, 3i64), (26u32, 4i64)] {
+    let rent = Rent { version, keep: 1_024, write: 0, entry: 0, persistent: 1, temporary: 1 }
+    let lease = Lease { is_persistent: true, is_code: true, old_size: 0, new_size: 1, old_until: 0, new_until: 20 }
+    assert rent.of([lease], 10) == fee
+  }
+}
+
+test "entries that have expired were let in from version 23 to 27" {
+  for (version, is_good) in [(22u32, false), (23u32, true), (27u32, true)] {
+    let j = plain_job(version)
+    let s = Store.new()
+    s.allow(mut j.b, note(1), .Read)?
+    assert (try s.bring_all(mut j.b, [held(1, 9)?], 10)).is_ok() == is_good
+  }
+}
+
+test "a life that no ledger can end was judged before the kind of an entry up to version 25" {
+  let brief: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract([1; 32]), key: .U32(1), durability: .Temporary })
+  for (version, fault) in [(25u32, "Error(Context, InternalError)"), (26u32, "Error(Storage, InvalidAction)")] {
+    let h = host_of(version, WASM)?
+    h.store.open_place(mut h.vs.b, brief)?
+    h.store.put(mut h.vs.b, brief, noted(1, 1), .Some(20))?
+    let said = try {
+      h.extend(brief, .To { threshold: 0, to: std.u32.MAX })?
+      "nothing"
+    } catch { Fault.Of(error) => words(error) }
+    assert said == fault
+  }
+}

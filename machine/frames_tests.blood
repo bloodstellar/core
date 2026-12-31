@@ -1,0 +1,144 @@
+namespace stellar.machine
+
+const CONTRACT: [u8; 32] = [1; 32]
+const NAME: u64 = 5 << HALF | U32
+
+/// Lets a call write something that is not there yet.
+fn Store.open_place(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  s.allow(mut b, key, .Write)?
+  s.bring(mut b, key, stellar.apply.Held { name: stellar.apply.Name { hash: [0; 32] } }, 10)?
+}
+
+/// A host for one contract, in which nothing has a price but `kind`.
+fn host_of(version: u32, kind: u64) -> Host fails { Fault } {
+  let none: Vec<Price> = Vec.filled(KINDS, Price {})
+  let work = none.clone()
+  work[kind] = Price { base: 1 }
+  let b = Budget { version, sizes: sizes_of_version(version), work_prices: move work, memory_prices: none, most_work: 1_000_000, most_memory: 1_000_000 }
+  let store = Store.new()
+  let key = b.data_key(CONTRACT, .LedgerKeyContractInstance, .Persistent)?
+  let val: stellar.xdr.ScVal = .ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm([9; 32]), storage: .None })
+  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract: .Contract(CONTRACT), key: .LedgerKeyContractInstance, durability: .Persistent, val }
+  store.open_place(mut b, key)?
+  store.put(mut b, key, new_entry(.ContractData(data)), .Some(100))?
+  Host {
+    vs: Values { b: move b, things: [] },
+    store: move store,
+    frame: Frame { contract: .Some(CONTRACT) },
+    auth: Auth {},
+    now: Now { network: [0; 32], sequence: 10, time: 0, most_ttl: 100, reserve: 1 },
+    temporary_until: .Some(20),
+    persistent_until: .Some(20),
+    source: Stream.of_call([0; 32]),
+  }
+}
+
+fn Host.stored(mut h: Host) -> bool fails { Fault } {
+  let key = h.instance_key(CONTRACT)?
+  h.instance(key)?.storage.is_some()
+}
+
+test "a contract that was called again goes on with its old data before version 25" {
+  for version in [20u32, 24, 25, VERSION] {
+    let h = host_of(version, WASM)?
+    h.callers.push(Frame { contract: .Some(CONTRACT) })
+    h.callers.push(Frame { contract: .Some(CONTRACT), own: .Some([]) })
+    h.put(NAME, TRUE, .Own)?
+    let _ = h.keep_work(VOID)?
+    assert h.stored()?
+    for _ in 0..2u64 {
+      let .Ok(frame) = try h.callers.pop() else { assert false }
+      h.frame = frame
+      // the one that had not looked at its data yet still has the entry from its own start
+      assert h.has(NAME, .Own)? == (version >= 25)
+    }
+  }
+}
+
+test "a contract that asks itself finds what it has just stored from version 25 on" {
+  for version in [24u32, 25] {
+    let h = host_of(version, WASM)?
+    h.put(NAME, TRUE, .Own)?
+    // it cannot run, as nobody has its code
+    assert (try h.call_contract(Shop.new(version), CONTRACT, h.name("ask")?, [], .Check)).is_err()
+    assert h.stored()? == (version >= 25)
+  }
+}
+
+/// Code that does nothing. Each `n` makes another one.
+fn small_code(n: u8, says: bool) -> Vec<u8> {
+  let code: Vec<u8> = b"\0asm\x01\0\0\0".to_vec()
+  if says {
+    code.push_bytes([0, 30, 17])
+    code.push_bytes(std.bytes.of_str(ABOUT))
+    code.push_bytes([0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0])
+  }
+  code.push_bytes([0, 2, 1, n])
+  code
+}
+
+fn Host.hold(mut h: Host, code: Vec<u8>) -> [u8; 32] fails { Fault } {
+  let hash = std.crypto.sha256(code)
+  let key = h.vs.b.code_key(hash)?
+  h.store.open_place(mut h.vs.b, key)?
+  h.store.put(mut h.vs.b, key, new_entry(.ContractCode(stellar.xdr.ContractCodeEntry { ext: .V0, hash, code: code.clone() })), .Some(100))?
+  hash
+}
+
+test "versions 21 and 22 pay once for all code that a call may use" {
+  for (version, paid) in [(20u32, 0u64), (21, 3), (22, 3), (23, 0)] {
+    for is_known in [true, false] {
+      let h = host_of(version, PARSE_OLD)?
+      let shop = Shop.new(version)
+      let hashes: Vec<[u8; 32]> = []
+      for n in 1..4u8 {
+        let code = small_code(n, true)
+        hashes.push(h.hold(code)?)
+        if is_known { shop.learn(code) }
+      }
+      for hash in hashes { assert h.kept_ready(shop, hash)?.is_some() == (version == 21 || version == 22 || version == 23 && is_known) }
+      assert h.vs.b.work == paid
+      // what comes later has to be paid for on its own
+      let late = h.hold(small_code(4, true))?
+      assert h.kept_ready(shop, late)?.is_none()
+      let _ = h.get_ready(late, .None)?
+      assert h.vs.b.work == paid + 1
+    }
+  }
+}
+
+test "bad code that nobody runs ends a call in versions 21 and 22" {
+  for (version, ends) in [(20u32, false), (21, true), (22, true), (23, false)] {
+    let h = host_of(version, WASM)?
+    let good = h.hold(small_code(1, true))?
+    let _ = h.hold(small_code(2, false))?
+    assert (try h.kept_ready(Shop.new(version), good)).is_err() == ends
+  }
+}
+
+test "an error of a contract with the number of InternalError breaks versions 20 and 21" {
+  for (version, is_broken) in [(20u32, true), (21, true), (22, false), (VERSION, false)] {
+    assert looks_broken(.Contract(7), version) == is_broken
+    assert !looks_broken(.Contract(6), version)
+    assert looks_broken(.Context(.InternalError), version)
+    assert !is_internal(.Contract(7))
+  }
+}
+
+test "before version 22 the text of an address could have small letters and signs of equality" {
+  let plain = stellar.strkey.contract_address([0; 32])
+  let small = plain.lower()
+  let equal = plain.replace("AAAA", "A==A")
+  let ends = "${plain[0..55]}="
+  for version in [20u32, 21, 22, VERSION] {
+    let h = host_of(version, WASM)?
+    for text in [small.clone(), equal.clone()] {
+      let v = h.vs.add(STRING_OBJECT, .One(.String(std.bytes.of_str(text))))?
+      let read = try h.address_named(v, false)
+      assert read.is_ok() == (version < 22)
+      if read is .Ok(address) { assert h.address_of(address)? is .Contract(id) && id == [0; 32] }
+    }
+    let v = h.vs.add(STRING_OBJECT, .One(.String(std.bytes.of_str(ends))))?
+    assert (try h.address_named(v, false)).is_err()
+  }
+}

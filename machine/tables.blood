@@ -133,21 +133,53 @@ fn Host.table_from(mut h: Host, memory: [u8], a: [u64], shape: Shape) -> u64 fai
   h.need_memory()?
   h.vs.b.pay(COPY, HANDLE * n)?
   let names: Vec<u64> = []
-  for i in 0..n { names.push(h.take_in_name(text_at(memory, index(a[0]), i)?)?) }
+  for i in 0..n { names.push(h.name_from(text_at(memory, index(a[0]), i, h.vs.b.version)?)?) }
   let values = h.read_values(memory, index(a[1]), n)?
+  let is_checked = h.vs.b.version < 28
+  if is_checked { for v in values { h.check(v)? } }
   h.vs.b.pay_list(LIST, HANDLE_PAIR, n)?
   let table: Vec<Pair> = Vec.with_capacity(n)
   for i in 0..n {
     if i > 0 && shape == .Sparse && !(h.vs.order(names[i - 1], names[i])? is .Less) { fail OUT_OF_ORDER }
-    h.check(values[i])?
+    if !is_checked { h.check(values[i])? }
     if shape == .Dense || values[i] != VOID { table.push(Pair { key: names[i], val: values[i] }) }
   }
   h.vs.check_table(table)?
   h.vs.add(MAP_OBJECT, .Table(move table))?
 }
 
+/// A name from the memory of a contract as a value.
+fn Host.name_from(mut h: Host, text: [u8]) -> u64 fails { Fault } {
+  if h.vs.b.version >= 23 { return h.take_in_name(text)? }
+  // these versions make the name a value of the ledger first, and say so if that goes wrong
+  h.vs.b.pay(COPY, text.len())?
+  if text.len() > MOST_LETTERS { fail BAD_VALUE }
+  h.vs.take_in_own(.Symbol(text.to_vec()))?
+}
+
+/// The same as `unpack` before version 28, where a contract has to know all names.
+fn Host.unpack_all(mut h: Host, mut memory: [u8], a: [u64]) fails { Fault } {
+  let n = index(a[3])
+  h.vs.b.visit(1)?
+  if h.vs.table(a[0])?.len() != n { fail OTHER_SIZE }
+  h.need_memory()?
+  h.vs.b.pay(COPY, HANDLE * n)?
+  let values: Vec<u64> = []
+  for i in 0..n {
+    let name = text_at(memory, index(a[1]), i, h.vs.b.version)?
+    h.vs.b.pay(COPY, HANDLE_PAIR)?
+    let pair = h.vs.table(a[0])?[i]
+    if !fits_letter(pair.key, 'S') { fail BAD_TYPE }
+    if !(h.vs.order_name(pair.key, name)? is .Equal) { fail BAD_VALUE }
+    values.push(pair.val)
+  }
+  h.vs.b.pay(COPY, HANDLE * n)?
+  h.write_values(mut memory, index(a[2]), values)?
+}
+
 /// Writes the values of a table into the memory of a contract, in the order of names that it has there.
 fn Host.unpack(mut h: Host, mut memory: [u8], a: [u64], shape: Shape) fails { Fault } {
+  if h.vs.b.version < 28 { return h.unpack_all(mut memory, a)? }
   let n = index(a[3])
   h.vs.b.pay_list(LIST, HANDLE, n)?
   h.need_memory()?
@@ -161,8 +193,8 @@ fn Host.unpack(mut h: Host, mut memory: [u8], a: [u64], shape: Shape) fails { Fa
   let values: Vec<u64> = []
   let at: u64 = 0
   for i in 0..n {
-    let name = text_at(memory, index(a[1]), i)?
-    if i > 0 && !(h.vs.b.order_bytes(text_at(memory, index(a[1]), i - 1)?, name)? is .Less) { fail OUT_OF_ORDER }
+    let name = text_at(memory, index(a[1]), i, h.vs.b.version)?
+    if i > 0 && !(h.vs.b.order_bytes(text_at(memory, index(a[1]), i - 1, h.vs.b.version)?, name)? is .Less) { fail OUT_OF_ORDER }
     let found = VOID
     while at < table.len() {
       let pair = table[at]

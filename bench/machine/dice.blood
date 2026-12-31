@@ -1,7 +1,7 @@
 namespace machine_bench
 
 /// Numbers that look random and are the same for the same start.
-struct Dice { state: u64, is_calm: bool = false }
+struct Dice { state: u64, is_calm: bool = false, version: u32 = stellar.machine.VERSION, kind: Kind = .Mix, is_ahead: bool = false }
 
 @overflow(wrap)
 fn Dice.next(mut d: Dice) -> u64 {
@@ -13,6 +13,16 @@ fn Dice.next(mut d: Dice) -> u64 {
 }
 
 fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+// how many of a hundred calls have nothing in them that is wrong on purpose
+const CALM: u64 = 65
+
+/// If something goes wrong here on purpose, once in `n` times. In calm calls nothing does, so
+/// that long ones also come to a good end.
+fn Dice.slips(mut d: Dice, n: u64) -> bool { d.below(n) == 0 && !d.is_calm }
+
+/// If something is as it should be: always in a calm call.
+fn Dice.is_right(mut d: Dice, percent: u64) -> bool { d.often(percent) || d.is_calm }
 
 fn Dice.often(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
 

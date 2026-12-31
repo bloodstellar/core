@@ -45,6 +45,10 @@ fn words(error: stellar.xdr.ScError) -> str {
   "Error($kind, $what)"
 }
 
+/// If the ledger takes a fault for one of the machine. In versions 20 and 21 only the number of an error
+/// counted, so a contract that ended with the number of InternalError looked like that as well.
+fn looks_broken(error: stellar.xdr.ScError, version: u32) -> bool { is_internal(error) || version < 22 && error is .Contract(7) }
+
 /// If the fault is the machine's own and not that of the contract.
 fn is_internal(error: stellar.xdr.ScError) -> bool {
   match error {

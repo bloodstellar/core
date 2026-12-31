@@ -6,13 +6,12 @@ pub layer Machine: stellar.apply.Contracts {
 
   fn room() -> u64 {
     shops.with({ mut shops =>
-      shops.push(Shop.new())
+      shops.push(Shop.new(VERSION))
       shops.len()
     })
   }
 
-  // only one version is here, so there is nothing to choose
-  fn start(room: u64, _version: u32) { shops.with({ mut shops => shops[room - 1] = Shop.new() }) }
+  fn start(room: u64, version: u32) { shops.with({ mut shops => shops[room - 1] = Shop.new(version) }) }
 
   fn learn(room: u64, code: [u8]) { shops.with({ mut shops => shops[room - 1].learn(code) }) }
 

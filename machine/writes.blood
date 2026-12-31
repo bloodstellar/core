@@ -50,7 +50,13 @@ fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal, left: u64) fails { Fa
     },
     .Map(pairs) => b.write_pairs(pairs, left - 1)?,
     .Address(address) => {
-      if left < STEPS_OF_ADDRESS + 1 { fail OVER }
+      if left < STEPS_OF_KIND + 1 { fail OVER }
+      if left < steps_of_address(kind_of(address), b.version) + 1 {
+        // what comes before the part that is too deep is paid
+        b.write(NUMBER)?
+        if address is .MuxedAccount(_) | .MuxedContract(_) { b.write(LONG)? }
+        fail OVER
+      }
       b.write_address(address)?
     },
     .ContractInstance(instance) => {

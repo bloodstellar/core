@@ -1,0 +1,35 @@
+namespace machine_bench
+
+// What a call can have depends on the version of the network. Something that the network does not know
+// yet has no wire form there, so only code may name it, and that seldom. In a few calls all the rest
+// does so as well, to see where the network refuses it.
+
+const COUNTED_CODE: u32 = 21
+const CONSTRUCTORS: u32 = 22
+const RESTORING: u32 = 23
+const MUXED_ACCOUNTS: u32 = 23
+const TRUST: u32 = 26
+// longer lives for contracts of others, and later with a limit
+const OTHERS_LIVES: u32 = 21
+const CLEAR_LIVES: u32 = 26
+const BOUND_PERMISSIONS: u32 = 27
+const NAMED_CODE: u32 = 28
+const MUXED_CONTRACTS: u32 = 30
+
+fn Dice.has(d: Dice, version: u32) -> bool { d.version >= version }
+
+/// If a call can carry something that came with a version.
+fn Dice.speaks(d: Dice, version: u32) -> bool { d.is_ahead || d.has(version) }
+
+/// The version that code says it was made for: most of the time that of the network.
+fn Dice.code_version(mut d: Dice, percent: u64) -> u64 {
+  let version = d.version.to_u64()
+  if d.is_calm || d.often(percent) { return version }
+  if d.often(10) { version + 1 } else { 20 + d.below(version - 19) }
+}
+
+/// How many kinds of work a list of prices has.
+fn kinds_of(wire: [u8]) -> u64 {
+  let at: u64 = 0
+  (try stellar.xdr.read_u32(wire, mut at)).ok().unwrap_or(0).to_u64()
+}

@@ -2,7 +2,7 @@ namespace stellar.machine
 
 /// What it costs to keep and to write entries.
 @derive(Copy)
-struct Rent { keep: i64, write: i64, entry: i64, persistent: i64, temporary: i64 }
+struct Rent { version: u32, keep: i64, write: i64, entry: i64, persistent: i64, temporary: i64 }
 
 /// How long an entry lasts and how large it is, before and after a call.
 @derive(Copy)
@@ -13,6 +13,11 @@ struct Lease {
   new_size: u32
   old_until: u32
   new_until: u32
+}
+
+fn Lease.of(key: stellar.xdr.LedgerKey) -> Lease {
+  let is_persistent = !(key is .ContractData(data) && data.durability is .Temporary)
+  Lease { is_persistent, is_code: key is .ContractCode(_), old_size: 0, new_size: 0, old_until: 0, new_until: 0 }
 }
 
 const KILOBYTE: i64 = 1_024
@@ -40,7 +45,8 @@ fn Rent.of_one(rent: Rent, lease: Lease, sequence: u32) -> i64 {
     let ledgers = std.num.min(lease.old_until.to_i64() - sequence.to_i64() + 1, std.u32.MAX.to_i64())
     fee = fee.saturating_add(rent.keeping(lease, lease.new_size - lease.old_size, ledgers))
   }
-  if lease.is_code { over(fee, CODE_DISCOUNT) } else { fee }
+  // versions 23 to 25 rounded down here
+  if !lease.is_code || rent.version < 23 { fee } else if rent.version < 26 { fee / CODE_DISCOUNT } else { over(fee, CODE_DISCOUNT) }
 }
 
 fn Rent.keeping(rent: Rent, lease: Lease, size: u32, ledgers: i64) -> i64 {
@@ -75,41 +81,115 @@ fn Job.changes(
     let name = if keeps { j.name_of(key)? } else { stellar.apply.Name { hash: [0; 32] } }
     // the network has kept the entries of the beginning, and looks there as well
     let _ = store.names.find(mut j.b, key)?
-    let lease = Lease {
-      is_persistent: !(key is .ContractData(data) && data.durability is .Temporary),
-      is_code: key is .ContractCode(_),
-      old_size: 0,
-      new_size: 0,
-      old_until: 0,
-      new_until: 0,
-    }
+    let lease = Lease.of(key)
     if keeps && !held.entry.is_empty() {
       lease.old_size = held.size
       lease.old_until = held.live_until
     }
-    if store.spots[at].is_some() {
-      if keeps { lease.new_until = std.num.max(store.lifetime(at) ?? 0, lease.old_until) }
-      if is_writable {
-        let _ = store.open(mut j.b, at)?
-        let entry = store.entry(at)?
-        j.b.write_entry(entry)?
-        let wire: Vec<u8> = []
-        stellar.xdr.LedgerEntry.write(entry, mut wire) catch { _ => fail OVER }
-        lease.new_size = most_u32(wire.len() + j.memory_of_code(entry))
-        entries.push(move wire)
-        if !restored.list.is_empty() && restored.seek(mut j.b, key)? is .Ok(_) {
-          lease.old_size = 0
-          lease.old_until = 0
-          lease.new_until = std.num.max(lease.new_until, persistent_until)
-        }
-      }
-    }
-    if !keeps { continue }
-    if lease.new_until > lease.old_until { entries.push(lifetime(name, lease.new_until)?) }
-    if !(is_writable && store.spots[at].is_some()) { lease.new_size = lease.old_size }
-    leases.push(lease)
+    if is_writable { j.write_new(mut store, at, key, restored, persistent_until, mut lease, mut entries)? }
+    if keeps { j.note_life(store, at, is_writable, name, mut lease, mut leases, mut entries)? }
   }
   Done { entries, rent: j.prices.of(leases, j.sequence) }
+}
+
+/// The same before version 28: in the order of the keys, and every entry of the beginning is written
+/// down once more to see how large it was.
+fn Job.changes_by_key(mut j: Job, mut store: Store, scene: stellar.apply.Scene, restored: Names, persistent_until: u32) -> Done fails { Fault } {
+  let entries: Vec<Vec<u8>> = []
+  let leases: Vec<Lease> = []
+  let first_changes = store.first_changes()
+  j.b.pay(COPY, SPOT_SIZE * store.names.list.len())?
+  for at in 0..store.names.list.len() {
+    let key = store.names.list[at].clone()
+    j.b.write_key(key)?
+    let keeps = lasts(key)
+    let origin = store.origins[at]
+    let name = stellar.apply.Name { hash: [0; 32] }
+    if keeps {
+      name = match (store.lives.find(mut j.b, key)?, origin) {
+        (.Some(_), .Some(i)) => scene.held[i].name,
+        _ => j.name_of(key)?,
+      }
+    }
+    // the network has kept the entries of the beginning, and looks there
+    let _ = store.names.find(mut j.b, key)?
+    let lease = Lease.of(key)
+    if origin is .Some(i) {
+      let old = store.first_entry(at, first_changes[at])?
+      j.b.write_entry(old)?
+      if keeps {
+        lease.old_size = most_u32(scene.held[i].entry.len() + j.memory_of_code(old))
+        lease.old_until = scene.held[i].live_until
+      }
+    }
+    let .Some(place) = store.reach.find(mut j.b, key)? else { fail HOST_FAILED }
+    let is_writable = store.writable[place]
+    if is_writable { j.write_new(mut store, at, key, restored, persistent_until, mut lease, mut entries)? }
+    if keeps { j.note_life(store, at, is_writable, name, mut lease, mut leases, mut entries)? }
+  }
+  Done { entries, rent: j.prices.of(leases, j.sequence) }
+}
+
+/// The first change of the entry in each place, if there is one.
+fn Store.first_changes(s: Store) -> Vec<Option<u64>> {
+  let out: Vec<Option<u64>> = Vec.filled(s.spots.len(), .None)
+  for i in 0..s.changes.len() { if s.changes[i] is .Spot { at, .. } && out[at].is_none() { out[at] = .Some(i) } }
+  out
+}
+
+/// What was in a place when the call began.
+fn Store.first_entry(s: Store, at: u64, change: Option<u64>) -> view stellar.xdr.LedgerEntry fails { Fault } {
+  let .Some(i) = change else { return s.entry(at)? }
+  let .Spot { was: .Some(spot), .. } = s.changes[i] else { fail HOST_FAILED }
+  let .Some(entry) = spot.entry else { fail HOST_FAILED }
+  entry
+}
+
+/// Writes down the entry in a place if there is one.
+fn Job.write_new(
+  mut j: Job,
+  mut store: Store,
+  at: u64,
+  key: stellar.xdr.LedgerKey,
+  restored: Names,
+  persistent_until: u32,
+  mut lease: Lease,
+  mut entries: Vec<Vec<u8>>,
+) fails { Fault } {
+  if store.spots[at].is_none() { return }
+  let _ = store.open(mut j.b, at)?
+  let entry = store.entry(at)?
+  j.b.write_entry(entry)?
+  let wire: Vec<u8> = []
+  stellar.xdr.LedgerEntry.write(entry, mut wire) catch { _ => fail OVER }
+  lease.new_size = most_u32(wire.len() + j.memory_of_code(entry))
+  entries.push(move wire)
+  if !restored.list.is_empty() && restored.seek(mut j.b, key)? is .Ok(_) {
+    lease.new_until = std.num.max(lease.old_until, persistent_until)
+    lease.old_size = 0
+    lease.old_until = 0
+  }
+}
+
+/// Notes how long an entry lasts now, and what is to be paid for that.
+fn Job.note_life(
+  j: Job,
+  store: Store,
+  at: u64,
+  is_writable: bool,
+  name: stellar.apply.Name,
+  mut lease: Lease,
+  mut leases: Vec<Lease>,
+  mut entries: Vec<Vec<u8>>,
+) fails { Fault } {
+  let is_there = store.spots[at].is_some()
+  if is_there { lease.new_until = std.num.max(lease.new_until, std.num.max(store.lifetime(at) ?? 0, lease.old_until)) }
+  if lease.new_until > lease.old_until { entries.push(lifetime(name, lease.new_until)?) }
+  if is_writable && is_there { leases.push(lease) } else if j.b.version >= 22 {
+    // before that a longer life cost nothing for what a call only reads
+    lease.new_size = lease.old_size
+    leases.push(lease)
+  }
 }
 
 fn most_u32(x: u64) -> u32 { std.num.min(x, std.u32.MAX.to_u64()).to_u32() }
@@ -122,8 +202,9 @@ fn Job.name_of(mut j: Job, key: stellar.xdr.LedgerKey) -> stellar.apply.Name fai
   stellar.apply.Name { hash: std.crypto.sha256(wire) }
 }
 
-/// Code also pays rent for the memory that it takes when it is ready.
+/// From version 23 on code also pays rent for the memory that it takes when it is ready.
 fn Job.memory_of_code(j: Job, entry: stellar.xdr.LedgerEntry) -> u64 {
+  if j.b.version < 23 { return 0 }
   let .ContractCode(code) = entry.data else { return 0 }
   match Inputs.of_entry(code) {
     .Bytes(n) => j.b.memory_of(PARSE_OLD, n),

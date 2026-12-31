@@ -6,8 +6,8 @@ const CALLS: u64 = 2_000
 /// How long both machines take for a call of a contract that counts, from its wire form to its changes.
 fn speed(room: u64, net: Network, code: Vec<u8>) needs { stellar.apply.Contracts, std.sys.Stdio } fails { stellar.xdr.Error } {
   let c = counting(net, code, "increment", .Some(.U32(41)))?
-  let shop = stellar.machine.Shop.new()
-  stellar.apply.Contracts.start(room, stellar.machine.VERSION)
+  let shop = stellar.machine.Shop.new(net.header.ledger_version)
+  stellar.apply.Contracts.start(room, net.header.ledger_version)
   stellar.apply.Contracts.learn(room, code)
   shop.learn(code)
   let t = Tally { ends: Map.new() }
@@ -31,8 +31,8 @@ fn speed(room: u64, net: Network, code: Vec<u8>) needs { stellar.apply.Contracts
 /// Compares the calls of the counter, with every state it may find and with limits that are
 /// `step` apart.
 fn count(room: u64, net: Network, code: Vec<u8>, step: u64) -> Tally needs { stellar.apply.Contracts, std.sys.Stdio } fails { stellar.xdr.Error } {
-  let shop = stellar.machine.Shop.new()
-  stellar.apply.Contracts.start(room, stellar.machine.VERSION)
+  let shop = stellar.machine.Shop.new(net.header.ledger_version)
+  stellar.apply.Contracts.start(room, net.header.ledger_version)
   stellar.apply.Contracts.learn(room, code)
   shop.learn(code)
   let t = Tally { ends: Map.new() }

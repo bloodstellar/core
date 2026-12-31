@@ -470,7 +470,7 @@ fn jump_table(mut m: Module, mut w: Work, src: [u8], mut at: u64) fails { Refuse
   for _ in 0..n { targets.push(number(src, mut at)?) }
   // the last one is for every number that is too large
   targets.push(number(src, mut at)?)
-  m.counts.instructions += n
+  m.jump_targets += n
   let h = pop(mut w, I32)?
   let kept = keep(w.open[target(w, targets[n])?])
   for depth in targets {

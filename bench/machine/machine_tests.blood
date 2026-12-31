@@ -4,7 +4,7 @@ const COUNTER: str = "bench/town/contracts/counter.wasm"
 
 test "a contract that counts does the same on both machines" {
   provide { std.sys.SystemFs, std.sys.SystemStdio, stellar.host.Native, stellar.host.Hosts } {
-    let t = count(stellar.apply.Contracts.room(), network()?, std.sys.Fs.read(COUNTER)?, 9_973)?
+    let t = count(stellar.apply.Contracts.room(), network(stellar.machine.VERSION)?, std.sys.Fs.read(COUNTER)?, 9_973)?
     assert t.wrong == 0
     assert t.unable == 0
     assert t.ends.contains_str("good")
@@ -14,18 +14,19 @@ test "a contract that counts does the same on both machines" {
 
 test "made-up contracts do the same on both machines" {
   provide { std.sys.SystemStdio, stellar.host.Native, stellar.host.Hosts } {
-    let net = network()?
-    let room = stellar.apply.Contracts.room()
-    let t = Tally { ends: Map.new() }
-    for seed in 0..250u64 { try_case(mut t, room, net, seed) }
+    let t = Tally {}
+    for version in stellar.machine.OLDEST..stellar.machine.VERSION + 1 {
+      let b = Bench.new(network(version)?)
+      for seed in 0..250u64 { try_case(mut t, mut b, seed, .None) }
+    }
     assert t.wrong == 0
-    assert t.good > 20
+    assert t.good > 250
   }
 }
 
 test "a small part of something large costs no more than it is paid for" {
   provide { stellar.host.Native, stellar.host.Hosts } {
-    let net = network()?
+    let net = network(stellar.machine.VERSION)?
     let room = stellar.apply.Contracts.room()
     for l in LOOPS {
       let (few, few_differ, _, _, before) = l.run(room, net, 10)?
@@ -76,7 +77,7 @@ fn with_version(said: [u8]) -> Vec<u8> {
 /// Calls a contract on both machines. Tells how that ends and what differs.
 fn both_ends(net: Network, room: u64, code: Vec<u8>, is_ready: bool) -> (str, str) needs { stellar.apply.Contracts } fails { stellar.xdr.Error } {
   let c = counting(net, code, "go", .None)?
-  let shop = stellar.machine.Shop.new()
+  let shop = stellar.machine.Shop.new(stellar.machine.VERSION)
   stellar.apply.Contracts.start(room, stellar.machine.VERSION)
   if is_ready {
     stellar.apply.Contracts.learn(room, code)
@@ -89,7 +90,7 @@ fn both_ends(net: Network, room: u64, code: Vec<u8>, is_ready: bool) -> (str, st
 
 test "the network has room for a table of 1,000 functions and for no larger one" {
   provide { stellar.host.Native, stellar.host.Hosts } {
-    let net = network()?
+    let net = network(stellar.machine.VERSION)?
     let room = stellar.apply.Contracts.room()
     for is_ready in [true, false] {
       for n in [999u64, 1_000] { assert both_ends(net, room, with_table(n), is_ready)? == ("good", "") }
@@ -100,7 +101,7 @@ test "the network has room for a table of 1,000 functions and for no larger one"
 
 test "code that says wrongly what it is for fails in the same way on both machines" {
   provide { stellar.host.Native, stellar.host.Hosts } {
-    let net = network()?
+    let net = network(stellar.machine.VERSION)?
     let room = stellar.apply.Contracts.room()
     let said: [u8] = [0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0]
     assert both_ends(net, room, with_version(said), false)? == ("good", "")
@@ -117,7 +118,7 @@ test "code that says wrongly what it is for fails in the same way on both machin
 }
 
 test "the machine takes the place of the official one" {
-  let net = provide { stellar.host.Native, stellar.host.Hosts } { network()? }
+  let net = provide { stellar.host.Native, stellar.host.Hosts } { network(stellar.machine.VERSION)? }
   let code = provide { std.sys.SystemFs } { std.sys.Fs.read(COUNTER)? }
   let c = counting(net, code, "increment", .Some(.U32(41)))?
   provide { stellar.machine.Machine } {
