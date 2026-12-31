@@ -16,6 +16,9 @@ struct Desk {
   runs: bool = false
   gone: Set<stellar.apply.Name> = Set.new()
   doubted: Set<stellar.apply.Name> = Set.new()
+  /// Accounts that were never seen, but that a transaction tried to make. Once
+  /// that is undone, the ledger takes them for absent.
+  strangers: Set<stellar.apply.Name> = Set.new()
   wanted: Set<str> = Set.new()
   /// Other code for contracts, by the hash of what they run.
   codes: Option<Map<str, Vec<u8>>> = .None
@@ -167,6 +170,29 @@ fn Desk.fee(
   fee
 }
 
+/// If a transaction makes an account that may have been there all along.
+fn Desk.makes_stranger(
+  mut d: Desk,
+  l: stellar.apply.Ledger,
+  tx: stellar.apply.Tx,
+  recorded: Vec<Vec<stellar.xdr.LedgerEntryChange>>,
+) -> bool fails { stellar.xdr.Error } {
+  for changes in recorded {
+    for change in changes {
+      if change is .Created(entry) | .State(entry) { let _ = d.strangers.remove(stellar.apply.piece_name(stellar.state.key_of(entry))?) }
+    }
+  }
+  let strange = false
+  for op in tx.body.operations {
+    let .CreateAccount(make) = op.body else { continue }
+    let key = stellar.xdr.LedgerKey.Account(stellar.xdr.LedgerKeyAccount { account_id: make.destination })
+    let name = stellar.apply.piece_name(key)?
+    if !l.knows(key)? { let _ = d.strangers.insert(name) }
+    if d.strangers.contains(name) { strange = true }
+  }
+  strange
+}
+
 fn Desk.transaction(
   mut d: Desk,
   mut l: stellar.apply.Ledger,
@@ -180,6 +206,7 @@ fn Desk.transaction(
   for changes in done.operations { parts.push(changes.clone()) }
   parts.push(done.after.clone())
   d.show(mut l, parts)?
+  let strange = d.makes_stranger(l, tx, parts)?
   let unknown = l.unknown()
   let level = l.enter()
   let effects = stellar.apply.Effects { wanted: true }
@@ -197,7 +224,7 @@ fn Desk.transaction(
   let same_before = sorted(effects.before)? == sorted(done.before)?
   let same = same_result && same_before && same_operations(effects.operations, done.operations)? &&
     sorted(effects.after)? == sorted(done.after)?
-  let blind = l.unknown() > unknown || misses_offers(result) || meets_own_offer(official.result)
+  let blind = strange || l.unknown() > unknown || misses_offers(result) || meets_own_offer(official.result)
   let note = if same { "same" } else if blind { "needs entries that were never seen" } else { "DIFFERS" }
   bump(mut d.counts, "transaction $verdict: $note")
   if !same_before { bump(mut d.counts, "transaction $verdict: DIFFERS BEFORE ITS OPERATIONS") }
