@@ -131,6 +131,9 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
 }
 
 /// Makes a call out of what is asked for and what the ledger has.
+// ledgers where counting lifetimes may go wrong, and one like those of today
+const SEQUENCES: [u32; 9] = [0, 1, 60_000_000, 2_147_483_647, 2_147_483_648, std.u32.MAX - 5_000, std.u32.MAX - 11, std.u32.MAX - 1, std.u32.MAX]
+
 fn Dice.finish(
   mut d: Dice,
   net: Network,
@@ -155,6 +158,8 @@ fn Dice.finish(
     entries.swap(i, other)
   }
 
+  let header = net.header.clone()
+  if d.often(20) { header.ledger_seq = SEQUENCES[d.below(SEQUENCES.len())] }
   let read_only: Vec<stellar.xdr.LedgerKey> = []
   let read_write: Vec<stellar.xdr.LedgerKey> = []
   let held: Vec<stellar.apply.Held> = []
@@ -168,7 +173,7 @@ fn Dice.finish(
       } else {
         read_only.push(entry.key.clone())
       }
-      held.push(d.held(entry, net.header.ledger_seq)?)
+      held.push(d.held(entry, header.ledger_seq)?)
     }
   }
 
@@ -182,7 +187,6 @@ fn Dice.finish(
   tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
   tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: ask.clone(), auth: auth.clone() }) }]
   let terms = net.terms.clone()
-  let header = net.header.clone()
   if d.often(20) { header.scp_value.close_time = d.number() }
   if d.often(40) { d.change_terms(mut terms) }
   Case {
@@ -206,9 +210,11 @@ fn has_points(steps: Vec<str>) -> bool {
 fn Dice.change_terms(mut d: Dice, mut terms: stellar.apply.Terms) {
   let s = terms.settings.archival
   let times: [u32; 6] = [0, 1, 7, 4_096, 5_000_000, std.u32.MAX]
+  let longest: [u32; 6] = [0, 1, 2, 5_000, 500_000, std.u32.MAX]
   terms.settings.archival = stellar.xdr.StateArchivalSettings {
     min_temporary_ttl: times[d.below(6)],
     min_persistent_ttl: times[if d.often(95) { 1 + d.below(4) } else { d.below(6) }],
+    max_entry_ttl: if d.often(20) { longest[d.below(6)] } else { s.max_entry_ttl },
     persistent_rent_rate_denominator: d.fee(),
     temp_rent_rate_denominator: d.fee(),
     ..s
@@ -285,7 +291,7 @@ fn Dice.held(mut d: Dice, entry: Entry, sequence: u32) -> stellar.apply.Held fai
   stellar.xdr.LedgerEntry.write(stellar.xdr.LedgerEntry { last_modified_ledger_seq: d.below(1_000).to_u32(), data: data.clone(), ext }, mut raw)?
   if !lasts(entry.key) { return stellar.apply.Held { entry: raw, name } }
   let size = raw.len() + d.below(100)
-  let live_until = if d.slips(300) { sequence - 1 } else { sequence + [0u32, 1, 10, 4_000, 3_000_000][d.below(5)] }
+  let live_until = if d.slips(300) { sequence.saturating_sub(1) } else { sequence.saturating_add([0u32, 1, 10, 4_000, 3_000_000][d.below(5)]) }
   stellar.apply.Held { entry: raw, name, live_until, size: (if d.often(30) { size / 2 } else { size }).to_u32() }
 }
 
