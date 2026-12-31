@@ -5,10 +5,10 @@ fn network(name: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str(name)) }
 fn someone(name: str) -> Key { Key { secret: std.crypto.sha256(name) } }
 
 // a call of a contract on testnet, in ledger 6,524,493
-const CALL: str = "AAAAAgAAAADhXaYgEwB/aTD+wdcFTCJPNyNU+cY17NK13Qc7W1YWLwAAHeAAY3+vAAAADQAAAAIAAAAAAAAAAQAAAAAAY45XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAYAAAAAAAAAAFtiXU8cjtIf65zb4Hi8BSQXwVBZ4WtmsATDa/5OEMmTQAAAAlpbmNyZW1lbnQAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAdRKjq+SiRpJywXXoyL02HfG6axuRMKNYwbyDOn0wBd+QAAAAEAAAAGAAAAAW2JdTxyO0h/rnNvgeLwFJBfBUFnha2awBMNr/k4QyZNAAAAFAAAAAEAAwCNAAAAAAAAAIQAAAAAAAAdfAAAAAFbVhYvAAAAQEg4dTVlzivdCt7qoLvBx3fhZFwaInfy2eJPpvMpfNPxvkWPIyUlGDNWRl52GFOHVgMQDqoLxgbAjMzKuNSLYQw="
+const CALL: str = "tx/testdata/call.xdr"
 
 test "a transaction is known by the hash that the network gives it" {
-  let envelope = stellar.xdr.TransactionEnvelope.decode(std.enc.base64_decode_vec(CALL, .Standard)?)?
+  let envelope = provide { std.sys.SystemFs } { stellar.xdr.TransactionEnvelope.decode(std.sys.Fs.read(CALL)?)? }
   let id = hash(network("Test SDF Network ; September 2015"), envelope)?
   assert std.enc.hex_str(id) == "028c9852bd05b168c4c80a242e7445928475ae765d73ec198f101df344507ef0"
   let .Tx(e) = envelope else { return }

@@ -1,5 +1,6 @@
 Package {
   name: "town"
+  version: "0.1.0"
   entry: "town.main"
   deps: [
     Dep { name: "stellar.xdr" },
