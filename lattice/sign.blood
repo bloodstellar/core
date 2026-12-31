@@ -1,12 +1,12 @@
 namespace stellar.lattice
 
 // Keys and signatures to test with. How long this takes depends on the secret, so no key that is
-// worth anything may ever come near it.
+// worth anything may ever come near it. That is why nothing here is `pub`: it is not for users.
 
 /// A key with its secret parts, all of them spread.
-pub struct Signer {
+struct Signer {
   kind: Kind
-  pub key: Vec<u8>
+  key: Vec<u8>
   matrix: Vec<[u64; 256]>
   seed: [u8; 32]
   hash: [u8; 64]
@@ -16,7 +16,7 @@ pub struct Signer {
 }
 
 /// Algorithm 6.
-pub fn Signer.new(kind: Kind, seed: [u8; 32]) -> Signer {
+fn Signer.new(kind: Kind, seed: [u8; 32]) -> Signer {
   let h = std.crypto.Shake256.new()
   h.update(seed)
   h.update([kind.rows.to_u8(), kind.columns.to_u8()])
@@ -96,7 +96,7 @@ fn small_ones(kind: Kind, seed: [u8], number: u64) -> [u64; 256] {
 }
 
 /// Algorithm 7, without fresh random numbers.
-pub fn Signer.sign(s: Signer, message: [u8], context: [u8]) -> Vec<u8> {
+fn Signer.sign(s: Signer, message: [u8], context: [u8]) -> Vec<u8> {
   let kind = s.kind
   let said = digest(s.hash, message, context)
   let h = std.crypto.Shake256.new()
