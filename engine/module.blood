@@ -1,0 +1,432 @@
+namespace stellar.engine
+
+/// A WebAssembly file that was checked and made ready to run.
+pub struct Module {
+  types: Vec<FuncType>
+  // for each type the first one that is equal
+  same: Vec<u32>
+  imports: Vec<Import>
+  // the type of each function, those of the host first
+  functions: Vec<u32>
+  hosts: u64
+  tables: Vec<Limits>
+  memories: Vec<Limits>
+  globals: Vec<Global>
+  exports: Vec<Export>
+  start: Option<u64>
+  elements: Vec<Element>
+  data: Vec<Data>
+  bodies: Vec<Body>
+  ops: Vec<Op>
+  custom: Vec<Custom>
+  counts: Counts
+}
+
+@derive(Eq)
+struct FuncType { params: Vec<u8>, result: u8 }
+
+pub struct Import { pub module: str, pub name: str, pub kind: Kind, pub index: u64 }
+
+pub struct Export { pub name: str, pub kind: Kind, pub index: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Function, Table, Memory, Global }
+
+@derive(Copy)
+pub struct Limits { pub least: u64, pub most: Option<u64> }
+
+@derive(Copy)
+struct Global { type: u8, changes: bool, start: Start }
+
+// what a global begins with, or where a segment goes
+@derive(Copy)
+enum Start { Number(u64), Global(u64), Imported }
+
+struct Element { at: Option<Start>, functions: Vec<u32> }
+
+struct Data { at: Option<Start>, bytes: Vec<u8> }
+
+pub struct Custom { pub name: str, pub bytes: Vec<u8> }
+
+@derive(Copy)
+struct Body {
+  // where its instructions start
+  at: u32
+  params: u32
+  // its variables, parameters too
+  locals: u32
+  // the most values it has at once besides its variables, as the network counts them
+  height: u32
+  result: bool
+}
+
+/// How large a file is, in the numbers that the network charges for.
+@derive(Eq, Show)
+pub struct Counts {
+  pub instructions: u64 = 0
+  pub functions: u64 = 0
+  pub globals: u64 = 0
+  pub table_entries: u64 = 0
+  pub types: u64 = 0
+  pub data_segments: u64 = 0
+  pub elem_segments: u64 = 0
+  pub imports: u64 = 0
+  pub exports: u64 = 0
+  pub data_bytes: u64 = 0
+}
+
+const MAGIC: [u8; 8] = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+
+const NONE: u8 = 0
+const I32: u8 = 0x7F
+const I64: u8 = 0x7E
+const FUNCREF: u8 = 0x70
+
+const PAGE: u64 = 65_536
+const TYPE_LIMIT: u64 = 1_000_000
+const EXPORT_LIMIT: u64 = 100_000
+const SEGMENT_LIMIT: u64 = 100_000
+const PARAM_LIMIT: u64 = 1_000
+const TABLE_LIMIT: u64 = 10_000_000
+
+/// Reads and checks a file, and makes its functions ready to run. What a contract may not
+/// have is refused with everything that is wrong: floating point numbers, vectors, threads,
+/// more than one result.
+pub fn load(src: [u8]) -> Module fails { Refused } {
+  need(src.len() >= MAGIC.len() && src[..MAGIC.len()] == MAGIC, "this is no WebAssembly file")?
+  let m = Module {
+    types: [],
+    same: [],
+    imports: [],
+    functions: [],
+    hosts: 0,
+    tables: [],
+    memories: [],
+    globals: [],
+    exports: [],
+    start: .None,
+    elements: [],
+    data: [],
+    bodies: [],
+    ops: [],
+    custom: [],
+    counts: Counts {},
+  }
+  let at = MAGIC.len()
+  let last: u64 = 0
+  let declared: Option<u64> = .None
+  while at < src.len() {
+    let id = byte(src, mut at)?
+    let body = part(src, mut at)?
+    if id == 0 {
+      custom(mut m, body)?
+      continue
+    }
+    let place = place_of(id)
+    need(place != 0, "a section is unknown")?
+    need(place > last, "a section is out of place")?
+    last = place
+    let i: u64 = 0
+    match id {
+      1 => { types(mut m, body, mut i)? },
+      2 => { imports(mut m, body, mut i)? },
+      3 => { functions(mut m, body, mut i)? },
+      4 => { tables(mut m, body, mut i)? },
+      5 => { memories(mut m, body, mut i)? },
+      6 => { globals(mut m, body, mut i)? },
+      7 => { exports(mut m, body, mut i)? },
+      8 => { start(mut m, body, mut i)? },
+      9 => { elements(mut m, body, mut i)? },
+      10 => { bodies(mut m, body, mut i, declared)? },
+      11 => { data(mut m, body, mut i)? },
+      _ => { declared = .Some(count(body, mut i, SEGMENT_LIMIT)?) },
+    }
+    need(i == body.len(), "a section has bytes left")?
+  }
+  need(m.bodies.len() == m.functions.len() - m.hosts, "functions and code differ in number")?
+  if declared is .Some(n) { need(n == m.data.len(), "data segments differ in number")? }
+  m
+}
+
+// the order that sections have in a file, the number of data segments comes before the code
+fn place_of(id: u8) -> u64 {
+  let place = id.to_u64()
+  if place < 10 { place } else if id == 12 { 10 } else if id == 10 { 11 } else if id == 11 { 12 } else { 0 }
+}
+
+fn items(src: [u8], mut at: u64, most: u64) -> u64 fails { Refused } {
+  let n = count(src, mut at, most)?
+  need(n <= src.len(), "unexpected end")?
+  n
+}
+
+fn custom(mut m: Module, src: [u8]) fails { Refused } {
+  let at: u64 = 0
+  let name = text(src, mut at)?
+  m.counts.data_segments += 1
+  m.counts.data_bytes += name.len() + src.len() - at
+  m.custom.push(Custom { name, bytes: src[at..].to_vec() })
+}
+
+fn value_type(src: [u8], mut at: u64) -> u8 fails { Refused } {
+  let t = byte(src, mut at)?
+  need(t == I32 || t == I64, "a type is not supported")?
+  t
+}
+
+fn types(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, TYPE_LIMIT)?
+  let seen: Vec<(Vec<u8>, u32)> = []
+  let size: u64 = 0
+  for i in 0..n {
+    let from = at
+    need(byte(src, mut at)? == 0x60, "a type is no function")?
+    let params: Vec<u8> = []
+    for _ in 0..count(src, mut at, PARAM_LIMIT)? { params.push(value_type(src, mut at)?) }
+    let results = count(src, mut at, PARAM_LIMIT)?
+    need(results <= 1, "a function has more than one result")?
+    let result = if results == 1 { value_type(src, mut at)? } else { NONE }
+    size += 1 + params.len() + results
+    need(size < TYPE_LIMIT, "the types are too large")?
+    seen.push((src[from..at].to_vec(), i.to_u32()))
+    m.same.push(i.to_u32())
+    m.types.push(FuncType { params, result })
+  }
+  seen.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+  for i in 1..seen.len() {
+    if seen[i].0 == seen[i - 1].0 { m.same[seen[i].1.to_u64()] = m.same[seen[i - 1].1.to_u64()] }
+  }
+  m.counts.types = n
+}
+
+fn limits(src: [u8], mut at: u64) -> Limits fails { Refused } {
+  let flags = byte(src, mut at)?
+  need(flags <= 1, "a limit is not supported")?
+  let least = number(src, mut at)?
+  let most: Option<u64> = if flags == 1 { .Some(number(src, mut at)?) } else { .None }
+  if most is .Some(n) { need(least <= n, "a limit is below the start")? }
+  Limits { least, most }
+}
+
+fn table(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  need(byte(src, mut at)? == FUNCREF, "a type is not supported")?
+  let size = limits(src, mut at)?
+  need(size.least <= TABLE_LIMIT, "a table is too large")?
+  need(m.tables.is_empty(), "there is more than one table")?
+  m.tables.push(size)
+}
+
+fn memory(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let size = limits(src, mut at)?
+  need(size.least <= PAGE && (size.most ?? 0) <= PAGE, "a memory is too large")?
+  need(m.memories.is_empty(), "there is more than one memory")?
+  m.memories.push(size)
+}
+
+fn global(src: [u8], mut at: u64) -> Global fails { Refused } {
+  let type = value_type(src, mut at)?
+  let changes = byte(src, mut at)?
+  need(changes <= 1, "a global is neither fixed nor not")?
+  Global { type, changes: changes == 1, start: .Imported }
+}
+
+fn imports(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, TYPE_LIMIT)?
+  for _ in 0..n {
+    let module = text(src, mut at)?
+    let name = text(src, mut at)?
+    let kind = kind(src, mut at)?
+    let index = match kind {
+      .Function => {
+        let type = number(src, mut at)?
+        need(type < m.types.len(), "a type is unknown")?
+        need(m.functions.len() < TYPE_LIMIT, "there are too many functions")?
+        m.functions.push(type.to_u32())
+        m.functions.len()
+      },
+      .Table => { table(mut m, src, mut at)?; m.tables.len() },
+      .Memory => { memory(mut m, src, mut at)?; m.memories.len() },
+      .Global => { m.globals.push(global(src, mut at)?); m.globals.len() },
+    }
+    m.imports.push(Import { module, name, kind, index: index - 1 })
+  }
+  m.hosts = m.functions.len()
+  m.counts.imports = n
+}
+
+fn kind(src: [u8], mut at: u64) -> Kind fails { Refused } {
+  match byte(src, mut at)? {
+    0 => .Function,
+    1 => .Table,
+    2 => .Memory,
+    3 => .Global,
+    _ => fail refused("a kind is not supported"),
+  }
+}
+
+fn functions(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, TYPE_LIMIT)?
+  need(m.functions.len() + n <= TYPE_LIMIT, "there are too many functions")?
+  for _ in 0..n {
+    let type = number(src, mut at)?
+    need(type < m.types.len(), "a type is unknown")?
+    m.functions.push(type.to_u32())
+  }
+  m.counts.functions = n
+}
+
+fn tables(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  for _ in 0..items(src, mut at, 100)? {
+    table(mut m, src, mut at)?
+    m.counts.table_entries += m.tables[0].least
+  }
+}
+
+fn memories(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  for _ in 0..items(src, mut at, 100)? { memory(mut m, src, mut at)? }
+}
+
+fn globals(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, TYPE_LIMIT)?
+  need(m.globals.len() + n <= TYPE_LIMIT, "there are too many globals")?
+  for _ in 0..n {
+    let g = global(src, mut at)?
+    let start = start_value(m, src, mut at, g.type)?
+    m.globals.push(Global { start, ..g })
+  }
+  m.counts.globals = n
+}
+
+fn start_value(m: Module, src: [u8], mut at: u64, type: u8) -> Start fails { Refused } {
+  let start: Start = match byte(src, mut at)? {
+    0x41 => {
+      need(type == I32, "a type does not fit")?
+      .Number(signed(src, mut at, 32)?.to_u32().to_u64())
+    },
+    0x42 => {
+      need(type == I64, "a type does not fit")?
+      .Number(signed(src, mut at, 64)?)
+    },
+    0x23 => {
+      let i = number(src, mut at)?
+      need(i < m.globals.len(), "a global is unknown")?
+      let g = m.globals[i]
+      need(g.start is .Imported && !g.changes, "a global is not known at the start")?
+      need(g.type == type, "a type does not fit")?
+      .Global(i)
+    },
+    _ => fail refused("this is not known at the start"),
+  }
+  need(byte(src, mut at)? == 0x0B, "this is not known at the start")?
+  start
+}
+
+fn exports(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, EXPORT_LIMIT)?
+  let seen: Vec<str> = []
+  for _ in 0..n {
+    let name = text(src, mut at)?
+    let kind = kind(src, mut at)?
+    let index = number(src, mut at)?
+    let known = match kind {
+      .Function => m.functions.len(),
+      .Table => m.tables.len(),
+      .Memory => m.memories.len(),
+      .Global => m.globals.len(),
+    }
+    need(index < known, "an export is unknown")?
+    seen.push(name.clone())
+    m.exports.push(Export { name, kind, index })
+  }
+  seen.sort()
+  for i in 1..seen.len() { need(seen[i] != seen[i - 1], "two exports have one name")? }
+  m.counts.exports = n
+}
+
+fn start(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let i = number(src, mut at)?
+  need(i < m.functions.len(), "a function is unknown")?
+  let type = m.types[m.functions[i].to_u64()]
+  need(type.params.is_empty() && type.result == NONE, "the start needs no arguments")?
+  m.start = .Some(i)
+}
+
+fn elements(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, SEGMENT_LIMIT)?
+  for _ in 0..n {
+    let flags = number(src, mut at)?
+    need(flags <= 7, "a segment is not supported")?
+    let place: Option<Start> = .None
+    if flags & 1 == 0 {
+      let index = if flags & 2 != 0 { number(src, mut at)? } else { 0 }
+      place = .Some(start_value(m, src, mut at, I32)?)
+      need(index < m.tables.len(), "a table is unknown")?
+    }
+    if flags & 3 != 0 {
+      let type = byte(src, mut at)?
+      need(type == (if flags & 4 != 0 { FUNCREF } else { 0 }), "a type is not supported")?
+    }
+    let items = count(src, mut at, TABLE_LIMIT)?
+    need(flags & 4 == 0 || items == 0, "a segment is not supported")?
+    let functions: Vec<u32> = []
+    for _ in 0..items {
+      let f = number(src, mut at)?
+      need(f < m.functions.len(), "a function is unknown")?
+      functions.push(f.to_u32())
+    }
+    m.elements.push(Element { at: place, functions })
+  }
+  m.counts.elem_segments = n
+}
+
+fn data(mut m: Module, src: [u8], mut at: u64) fails { Refused } {
+  let n = items(src, mut at, SEGMENT_LIMIT)?
+  for _ in 0..n {
+    let flags = number(src, mut at)?
+    need(flags <= 2, "a segment is not supported")?
+    let place: Option<Start> = .None
+    if flags != 1 {
+      let index = if flags == 2 { number(src, mut at)? } else { 0 }
+      place = .Some(start_value(m, src, mut at, I32)?)
+      need(index < m.memories.len(), "a memory is unknown")?
+    }
+    let bytes = part(src, mut at)?
+    m.counts.data_bytes += bytes.len()
+    m.data.push(Data { at: place, bytes: bytes.to_vec() })
+  }
+  m.counts.data_segments += n
+}
+
+fn bodies(mut m: Module, src: [u8], mut at: u64, segments: Option<u64>) fails { Refused } {
+  let n = number(src, mut at)?
+  need(n == m.functions.len() - m.hosts, "functions and code differ in number")?
+  for i in 0..n {
+    let code = part(src, mut at)?
+    translate(mut m, m.hosts + i, code, segments)?
+  }
+}
+
+pub fn Module.imports(m: Module) -> [Import] { m.imports }
+
+pub fn Module.exports(m: Module) -> [Export] { m.exports }
+
+pub fn Module.custom(m: Module) -> [Custom] { m.custom }
+
+pub fn Module.counts(m: Module) -> view Counts { m.counts }
+
+pub fn Module.has_start(m: Module) -> bool { m.start.is_some() }
+
+pub fn Module.memory(m: Module) -> Option<Limits> { if m.memories.is_empty() { .None } else { .Some(m.memories[0]) } }
+
+/// How many arguments a function takes.
+pub fn Module.takes(m: Module, function: u64) -> u64 { m.types[m.functions[function].to_u64()].params.len() }
+
+pub fn Module.gives(m: Module, function: u64) -> bool { m.types[m.functions[function].to_u64()].result != NONE }
+
+/// Arguments as the engine wants them: those of 32 bits without anything above.
+pub fn Module.typed(m: Module, function: u64, args: [u64]) -> Vec<u64> {
+  let params = m.types[m.functions[function].to_u64()].params.view_of()
+  let out: Vec<u64> = []
+  for i in 0..args.len() { out.push(if params[i] == I32 { args[i] & 0xFFFFFFFF } else { args[i] }) }
+  out
+}

@@ -1,0 +1,642 @@
+namespace stellar.engine
+
+// A function is checked and rewritten in one pass. The rewritten code leaves out most of what
+// only moves values: reading a variable or a number says where the next instruction finds it.
+// What the network charges does not change with that, it is counted as if nothing was left out.
+
+const LOCAL_LIMIT: u64 = 50_000
+const TABLE_TARGETS: u64 = 131_072
+const DROP_LIMIT: u64 = 65_535
+
+const COST_BASE: u64 = 1
+const COST_ENTITY: u64 = 3
+const COST_LOAD: u64 = 2
+const COST_STORE: u64 = 1
+const COST_CALL: u64 = 67
+const LOCALS_PER_COST: u64 = 8
+
+// a value of any type, from code that never runs
+const ANY: u8 = 0
+// no value has this type
+const FLOAT: u8 = 1
+
+/// A value that WebAssembly would have on its stack.
+@derive(Copy)
+struct Held { type: u8, where: Where }
+
+@derive(Copy)
+enum Where {
+  // in the place that belongs to its height on the stack
+  Own
+  Local(u32)
+  Number(u64)
+}
+
+@derive(Copy, Eq)
+enum When { Holds, Fails }
+
+@derive(Copy, Eq)
+enum Shape { Body, Block, Loop, If, Else }
+
+/// A block that is still open.
+struct Open {
+  shape: Shape
+  result: u8
+  // how many values were there before it
+  height: u64
+  tall: u64
+  // nothing after this point of the block runs
+  dead: bool
+  // the block itself can be reached
+  live: bool
+  // the instruction that pays for it
+  fuel: u64
+  start: u64
+  // the jumps to its end, and the one from `if` to `else`
+  waits: Vec<u64>
+  other: u64
+}
+
+struct Work {
+  held: Vec<Held>
+  open: Vec<Open>
+  locals: Vec<u8>
+  // how many held values are each variable
+  uses: Vec<u32>
+  borrowed: u64
+  live: bool
+  // the last instruction made the value on top
+  fresh: bool
+  // how high the stack is in the engine of the network, and was at most
+  tall: u64
+  most: u64
+  segments: Option<u64>
+}
+
+fn translate(mut m: Module, index: u64, src: [u8], segments: Option<u64>) fails { Refused } {
+  let type = m.types[m.functions[index].to_u64()].clone()
+  let w = Work {
+    held: [],
+    open: [],
+    locals: type.params.clone(),
+    uses: [],
+    borrowed: 0,
+    live: true,
+    fresh: false,
+    tall: 0,
+    most: 0,
+    segments,
+  }
+  let at: u64 = 0
+  for _ in 0..number(src, mut at)? {
+    let n = number(src, mut at)?
+    let t = value_type(src, mut at)?
+    need(n <= LOCAL_LIMIT && w.locals.len() + n <= LOCAL_LIMIT, "there are too many variables")?
+    for _ in 0..n { w.locals.push(t) }
+  }
+  w.uses = Vec.filled(w.locals.len(), 0)
+  let start = m.ops.len()
+  need(start <= std.u32.MAX.to_u64() / 2, "the code is too long")?
+  w.open.push(Open {
+    shape: .Body,
+    result: type.result,
+    height: 0,
+    tall: 0,
+    dead: false,
+    live: true,
+    fuel: start,
+    start,
+    waits: [],
+    other: 0,
+  })
+  emit(mut m, mut w, .Fuel, COST_BASE.to_u32(), 0, 0)
+  spend(mut m, w, w.locals.len() / LOCALS_PER_COST)?
+  while !w.open.is_empty() {
+    m.counts.instructions += 1
+    step(mut m, mut w, src, mut at)?
+  }
+  need(at == src.len(), "a function goes on after its end")?
+  m.bodies.push(Body {
+    at: start.to_u32(),
+    params: type.params.len().to_u32(),
+    locals: w.locals.len().to_u32(),
+    height: w.most.to_u32(),
+    result: type.result != NONE,
+  })
+}
+
+fn emit(mut m: Module, mut w: Work, code: Code, d: u32, a: u32, b: u32) {
+  m.ops.push(Op { code, d, a, b })
+  w.fresh = false
+}
+
+fn spend(mut m: Module, w: Work, n: u64) fails { Refused } {
+  if w.live { charge(mut m, w.open[w.open.len() - 1].fuel, n)? }
+}
+
+fn charge(mut m: Module, at: u64, n: u64) fails { Refused } {
+  let sum = m.ops[at].d.to_u64() + n
+  need(sum <= std.u32.MAX.to_u64(), "a block costs too much")?
+  m.ops[at].d = sum.to_u32()
+}
+
+fn push(mut w: Work, h: Held) {
+  if h.where is .Local(n) {
+    w.uses[n.to_u64()] += 1
+    w.borrowed += 1
+  }
+  if w.live { grow(mut w) }
+  w.held.push(h)
+}
+
+fn grow(mut w: Work) {
+  w.tall += 1
+  if w.tall > w.most { w.most = w.tall }
+}
+
+/// Takes the value on top, its place on the stack is then the number of values left.
+fn pop(mut w: Work, type: u8) -> Held fails { Refused } {
+  let top = w.open.len() - 1
+  if w.held.len() == w.open[top].height {
+    need(w.open[top].dead, "a value is missing")?
+    return Held { type: ANY, where: .Own }
+  }
+  let last = w.held.len() - 1
+  let h = w.held[last]
+  w.held.truncate(last)
+  need(h.type == type || h.type == ANY || type == ANY, "a type does not fit")?
+  if h.where is .Local(n) {
+    w.uses[n.to_u64()] -= 1
+    w.borrowed -= 1
+  }
+  if w.live { w.tall -= 1 }
+  h
+}
+
+/// The place that belongs to a height on the stack.
+fn own(w: Work, at: u64) -> u32 { (w.locals.len() + at).to_u32() }
+
+/// Where an instruction finds a value.
+fn find(mut m: Module, mut w: Work, h: Held, at: u64) -> u32 {
+  let place = own(w, at)
+  match h.where {
+    .Own => place,
+    .Local(n) => n,
+    .Number(x) => {
+      put_number(mut m, mut w, place, x)
+      place
+    },
+  }
+}
+
+fn put_number(mut m: Module, mut w: Work, place: u32, x: u64) {
+  emit(mut m, mut w, .Const, place, x.to_u32(), (x >> 32).to_u32())
+}
+
+/// Moves a value to the place that belongs to `to`.
+fn settle(mut m: Module, mut w: Work, h: Held, at: u64, to: u64) {
+  let place = own(w, to)
+  match h.where {
+    .Own => { if at != to { emit(mut m, mut w, .Copy, place, own(w, at), 0) } },
+    .Local(n) => { emit(mut m, mut w, .Copy, place, n, 0) },
+    .Number(x) => { put_number(mut m, mut w, place, x) },
+  }
+}
+
+/// Gives every held variable a place of its own, before something changes it on one of two ways.
+/// All of them are in the innermost block, the ones around it did this when it began.
+fn settle_locals(mut m: Module, mut w: Work) {
+  let i = w.held.len()
+  while w.borrowed > 0 {
+    i -= 1
+    let h = w.held[i]
+    if h.where is .Local(n) {
+      settle(mut m, mut w, h, i, i)
+      w.held[i].where = .Own
+      w.uses[n.to_u64()] = 0
+      w.borrowed -= 1
+    }
+  }
+}
+
+/// Puts what an instruction leaves behind on the stack.
+fn leave(mut m: Module, mut w: Work, type: u8, code: Code, a: u32, b: u32) {
+  if w.live {
+    emit(mut m, mut w, code, own(w, w.held.len()), a, b)
+    w.fresh = true
+  }
+  push(mut w, Held { type, where: .Own })
+}
+
+/// The last instruction, if it made the value at this height and nothing else can see it.
+fn maker(m: Module, w: Work, h: Held, at: u64) -> Option<Op> {
+  if !w.fresh || !(h.where is .Own) { return .None }
+  let op = m.ops[m.ops.len() - 1]
+  if op.d == own(w, at) { .Some(op) } else { .None }
+}
+
+/// Jumps when a condition holds, or when it does not. Gives back where the jump is, its target
+/// is still open. Held variables can get their own places on the way: the condition does not see
+/// a difference, it only looks at variables and at places above theirs.
+fn jump_if(mut m: Module, mut w: Work, h: Held, at: u64, when: When, places: bool) -> u64 {
+  if maker(m, w, h, at) is .Some(made) {
+    let wanted = if when == .Holds { Option.Some(made) } else { opposite(made) }
+    if wanted is .Some(op) {
+      if jump_when(op.code) is .Some(code) {
+        m.ops.truncate(m.ops.len() - 1)
+        if places { settle_locals(mut m, mut w) }
+        emit(mut m, mut w, code, 0, op.a, op.b)
+        return m.ops.len() - 1
+      }
+    }
+  }
+  if places { settle_locals(mut m, mut w) }
+  let place = find(mut m, mut w, h, at)
+  emit(mut m, mut w, if when == .Holds { .JumpNeN } else { .JumpEqN }, 0, place, 0)
+  m.ops.len() - 1
+}
+
+fn aim(mut m: Module, jump: u64, to: u64) { m.ops[jump].d = to.to_u32() }
+
+fn enter(mut m: Module, mut w: Work, src: [u8], mut at: u64, shape: Shape) fails { Refused } {
+  let result = match byte(src, mut at)? {
+    0x40 => NONE,
+    0x7F => I32,
+    0x7E => I64,
+    _ => fail refused("a type is not supported"),
+  }
+  let jump: u64 = 0
+  if shape == .If {
+    let h = pop(mut w, I32)?
+    if w.live {
+      spend(mut m, w, COST_BASE)?
+      jump = jump_if(mut m, mut w, h, w.held.len(), .Fails, true)
+    }
+  } else if w.live {
+    settle_locals(mut m, mut w)
+  }
+  let fuel = if w.live && shape != .Block { m.ops.len() } else { w.open[w.open.len() - 1].fuel }
+  w.open.push(Open {
+    shape,
+    result,
+    height: w.held.len(),
+    tall: w.tall,
+    dead: false,
+    live: w.live,
+    fuel,
+    start: m.ops.len(),
+    waits: [],
+    other: jump,
+  })
+  w.fresh = false
+  if w.live && shape != .Block { emit(mut m, mut w, .Fuel, COST_BASE.to_u32(), 0, 0) }
+}
+
+/// Nothing after this runs, until the block ends.
+fn die(mut w: Work) {
+  let top = w.open.len() - 1
+  w.live = false
+  w.open[top].dead = true
+  while w.held.len() > w.open[top].height {
+    let last = w.held.len() - 1
+    if w.held[last].where is .Local(n) {
+      w.uses[n.to_u64()] -= 1
+      w.borrowed -= 1
+    }
+    w.held.truncate(last)
+  }
+}
+
+/// Checks what a block leaves behind and puts it where the code behind the block expects it.
+fn close(mut m: Module, mut w: Work) fails { Refused } {
+  let top = w.open.len() - 1
+  let result = w.open[top].result
+  if result != NONE {
+    let h = pop(mut w, result)?
+    if w.live && w.open[top].shape != .Body { settle(mut m, mut w, h, w.held.len(), w.open[top].height) }
+    if w.live && w.open[top].shape == .Body { give_back(mut m, mut w, h, w.held.len()) }
+  } else if w.live && w.open[top].shape == .Body {
+    emit(mut m, mut w, .Return, 0, 0, 0)
+  }
+  need(w.held.len() == w.open[top].height, "values are left at the end of a block")?
+}
+
+fn give_back(mut m: Module, mut w: Work, h: Held, at: u64) {
+  let place = find(mut m, mut w, h, at)
+  emit(mut m, mut w, .ReturnValue, 0, place, 0)
+}
+
+fn otherwise(mut m: Module, mut w: Work) fails { Refused } {
+  let top = w.open.len() - 1
+  need(w.open[top].shape == .If, "there is no if for an else")?
+  close(mut m, mut w)?
+  if w.live {
+    // the network has the code around the `if` pay for this, so it is paid on both ways
+    charge(mut m, w.open[top - 1].fuel, COST_BASE)?
+    w.open[top].waits.push(m.ops.len())
+    emit(mut m, mut w, .Jump, 0, 0, 0)
+  }
+  w.open[top].shape = .Else
+  w.open[top].dead = false
+  if w.open[top].live {
+    aim(mut m, w.open[top].other, m.ops.len())
+    w.live = true
+    w.tall = w.open[top].tall
+    w.open[top].fuel = m.ops.len()
+    emit(mut m, mut w, .Fuel, COST_BASE.to_u32(), 0, 0)
+  }
+}
+
+fn finish(mut m: Module, mut w: Work) fails { Refused } {
+  let top = w.open.len() - 1
+  if w.open[top].shape == .Body {
+    if w.live {
+      spend(mut m, w, COST_BASE)?
+      need_drop(w)?
+    }
+  }
+  close(mut m, mut w)?
+  if w.open[top].shape == .If {
+    need(w.open[top].result == NONE, "an else is missing")?
+    if w.open[top].live { aim(mut m, w.open[top].other, m.ops.len()) }
+  }
+  for jump in w.open[top].waits { aim(mut m, jump, m.ops.len()) }
+  w.live = w.open[top].live
+  if w.live { w.tall = w.open[top].tall }
+  let result = w.open[top].result
+  w.open.truncate(top)
+  w.fresh = false
+  if result != NONE {
+    grow(mut w)
+    w.held.push(Held { type: result, where: .Own })
+  }
+}
+
+/// The engine of the network can leave behind only so many values at once.
+fn need_drop(w: Work) fails { Refused } {
+  need(w.tall + w.locals.len() <= DROP_LIMIT + keep(w.open[0]), "too many values are left behind")?
+}
+
+fn keep(o: Open) -> u64 { if o.result == NONE || o.shape == .Loop { 0 } else { 1 } }
+
+/// The number of the block that a jump leaves for.
+fn target(w: Work, depth: u64) -> u64 fails { Refused } {
+  need(depth < w.open.len(), "a jump goes nowhere")?
+  w.open.len() - 1 - depth
+}
+
+/// Leaves for a block that is still open, with the value on top if the block has a result.
+fn leave_for(mut m: Module, mut w: Work, to: u64) fails { Refused } {
+  let shape = w.open[to].shape
+  let top = w.held.len()
+  if shape == .Body {
+    need_drop(w)?
+    if w.open[to].result == NONE {
+      emit(mut m, mut w, .Return, 0, 0, 0)
+    } else {
+      let h = w.held[top - 1]
+      give_back(mut m, mut w, h, top - 1)
+    }
+    return ()
+  }
+  need(w.tall - w.open[to].tall <= DROP_LIMIT + keep(w.open[to]), "too many values are left behind")?
+  if keep(w.open[to]) == 1 {
+    let h = w.held[top - 1]
+    settle(mut m, mut w, h, top - 1, w.open[to].height)
+  }
+  let jump = m.ops.len()
+  emit(mut m, mut w, .Jump, w.open[to].start.to_u32(), 0, 0)
+  if shape != .Loop { w.open[to].waits.push(jump) }
+}
+
+/// Checks that the values on top fit a jump, without taking them.
+fn fits(w: Work, to: u64) fails { Refused } {
+  if keep(w.open[to]) == 0 { return () }
+  let o = w.open[w.open.len() - 1]
+  if w.held.len() == o.height {
+    need(o.dead, "a value is missing")?
+  } else {
+    let t = w.held[w.held.len() - 1].type
+    need(t == ANY || t == w.open[to].result, "a type does not fit")?
+  }
+}
+
+fn jump(mut m: Module, mut w: Work, depth: u64) fails { Refused } {
+  let to = target(w, depth)?
+  fits(w, to)?
+  if w.live {
+    spend(mut m, w, COST_BASE)?
+    leave_for(mut m, mut w, to)?
+  }
+  die(mut w)
+}
+
+fn jump_when_set(mut m: Module, mut w: Work, depth: u64) fails { Refused } {
+  let to = target(w, depth)?
+  let h = pop(mut w, I32)?
+  fits(w, to)?
+  let kept = keep(w.open[to])
+  let result = w.open[to].result
+  if !w.live {
+    // a value of any type becomes one of the type that the block has
+    if kept == 1 && w.held.len() == w.open[w.open.len() - 1].height {
+      w.held.push(Held { type: result, where: .Own })
+    } else if kept == 1 {
+      let last = w.held.len() - 1
+      w.held[last].type = result
+    }
+    return ()
+  }
+  let shape = w.open[to].shape
+  // leaving the whole function this way is free, as it is on the network
+  if shape != .Body { spend(mut m, w, COST_BASE)? }
+  let at = w.held.len()
+  if shape != .Body && kept == 0 {
+    need(w.tall - w.open[to].tall <= DROP_LIMIT, "too many values are left behind")?
+    let jump = jump_if(mut m, mut w, h, at, .Holds, false)
+    if shape == .Loop { aim(mut m, jump, w.open[to].start) } else { w.open[to].waits.push(jump) }
+    return ()
+  }
+  let over = jump_if(mut m, mut w, h, at, .Fails, false)
+  leave_for(mut m, mut w, to)?
+  aim(mut m, over, m.ops.len())
+  w.fresh = false
+}
+
+fn jump_table(mut m: Module, mut w: Work, src: [u8], mut at: u64) fails { Refused } {
+  let n = number(src, mut at)?
+  need(n <= TABLE_TARGETS, "a jump has too many targets")?
+  let targets: Vec<u64> = []
+  for _ in 0..n { targets.push(number(src, mut at)?) }
+  // the last one is for every number that is too large
+  targets.push(number(src, mut at)?)
+  m.counts.instructions += n
+  let h = pop(mut w, I32)?
+  let kept = keep(w.open[target(w, targets[n])?])
+  for depth in targets {
+    let to = target(w, depth)?
+    need(keep(w.open[to]) == kept, "a jump has targets that differ")?
+    fits(w, to)?
+  }
+  if w.live {
+    spend(mut m, w, COST_BASE)?
+    let place = find(mut m, mut w, h, w.held.len())
+    emit(mut m, mut w, .Table, 0, place, (n + 1).to_u32())
+    let first = m.ops.len()
+    for _ in targets { emit(mut m, mut w, .Jump, 0, 0, 0) }
+    // where the way to each block starts, blocks that are named again share it
+    let ways: Vec<u32> = Vec.filled(w.open.len(), 0)
+    for i in 0..targets.len() {
+      let to = target(w, targets[i])?
+      if ways[to] == 0 {
+        ways[to] = m.ops.len().to_u32()
+        leave_for(mut m, mut w, to)?
+      }
+      aim(mut m, first + i, ways[to].to_u64())
+    }
+  }
+  die(mut w)
+}
+
+fn call(mut m: Module, mut w: Work, type: u64, code: Code, a: u32, b: u32) fails { Refused } {
+  let n = m.types[type].params.len()
+  let result = m.types[type].result
+  let i = n
+  while i > 0 {
+    i -= 1
+    let h = pop(mut w, m.types[type].params[i])?
+    if w.live { settle(mut m, mut w, h, w.held.len(), w.held.len()) }
+  }
+  if w.live { emit(mut m, mut w, code, own(w, w.held.len()), a, b) }
+  if result != NONE { push(mut w, Held { type: result, where: .Own }) }
+}
+
+fn local(w: Work, src: [u8], mut at: u64) -> u64 fails { Refused } {
+  let n = number(src, mut at)?
+  need(n < w.locals.len(), "a variable is unknown")?
+  n
+}
+
+/// Gives a variable a new value.
+fn assign(mut m: Module, mut w: Work, n: u64, h: Held, at: u64) {
+  if w.uses[n] == 0 {
+    if maker(m, w, h, at) is .Some(_) {
+      let last = m.ops.len() - 1
+      m.ops[last].d = n.to_u32()
+      w.fresh = false
+      return ()
+    }
+  } else {
+    settle_locals(mut m, mut w)
+  }
+  match h.where {
+    .Own => { emit(mut m, mut w, .Copy, n.to_u32(), own(w, at), 0) },
+    .Local(from) => { if from.to_u64() != n { emit(mut m, mut w, .Copy, n.to_u32(), from, 0) } },
+    .Number(x) => { put_number(mut m, mut w, n.to_u32(), x) },
+  }
+}
+
+// the largest alignment that an access of 1, 2, 4 or 8 bytes may claim, as a power of two
+fn access(m: Module, src: [u8], mut at: u64, most: u64) -> u32 fails { Refused } {
+  let align = number(src, mut at)?
+  let index: u64 = 0
+  if align & 64 != 0 {
+    align ^= 64
+    index = number(src, mut at)?
+  }
+  need(align < 64, "an alignment is too large")?
+  let offset = number(src, mut at)?
+  need(index < m.memories.len(), "a memory is unknown")?
+  need(align <= most, "an alignment is too large")?
+  offset.to_u32()
+}
+
+fn load_from(mut m: Module, mut w: Work, src: [u8], mut at: u64, most: u64, type: u8, code: Code) fails { Refused } {
+  let offset = access(m, src, mut at, most)?
+  let h = pop(mut w, I32)?
+  if w.live {
+    spend(mut m, w, COST_LOAD)?
+    let place = find(mut m, mut w, h, w.held.len())
+    leave(mut m, mut w, type, code, place, offset)
+  } else {
+    push(mut w, Held { type, where: .Own })
+  }
+}
+
+fn store_to(mut m: Module, mut w: Work, src: [u8], mut at: u64, most: u64, type: u8, code: Code) fails { Refused } {
+  let offset = access(m, src, mut at, most)?
+  let value = pop(mut w, type)?
+  let h = pop(mut w, I32)?
+  if w.live {
+    spend(mut m, w, COST_STORE)?
+    let to = find(mut m, mut w, h, w.held.len())
+    let from = find(mut m, mut w, value, w.held.len() + 1)
+    emit(mut m, mut w, code, from, to, offset)
+  }
+}
+
+/// Three numbers that say where something in memory or in a table goes.
+fn move_many(mut m: Module, mut w: Work, code: Code, segment: u64) fails { Refused } {
+  let n = pop(mut w, I32)?
+  let from = pop(mut w, I32)?
+  let to = pop(mut w, I32)?
+  if w.live {
+    spend(mut m, w, COST_ENTITY)?
+    let at = w.held.len()
+    let d = find(mut m, mut w, to, at)
+    let a = find(mut m, mut w, from, at + 1)
+    let b = find(mut m, mut w, n, at + 2)
+    emit(mut m, mut w, code, d, a, b)
+    emit(mut m, mut w, .More, 0, segment.to_u32(), 0)
+  }
+}
+
+fn long(mut m: Module, mut w: Work, src: [u8], mut at: u64) fails { Refused } {
+  match number(src, mut at)? {
+    8 => {
+      let segment = number(src, mut at)?
+      need(number(src, mut at)? < m.memories.len(), "a memory is unknown")?
+      need(segment < (w.segments ?? 0), "a segment is unknown")?
+      move_many(mut m, mut w, .MemoryInit, segment)?
+    },
+    9 => {
+      let segment = number(src, mut at)?
+      need(segment < (w.segments ?? 0), "a segment is unknown")?
+      if w.live {
+        spend(mut m, w, COST_ENTITY)?
+        emit(mut m, mut w, .DataDrop, 0, segment.to_u32(), 0)
+      }
+    },
+    10 => {
+      let to = number(src, mut at)?
+      let from = number(src, mut at)?
+      need(to < m.memories.len() && from < m.memories.len(), "a memory is unknown")?
+      move_many(mut m, mut w, .MemoryCopy, 0)?
+    },
+    11 => {
+      need(number(src, mut at)? < m.memories.len(), "a memory is unknown")?
+      move_many(mut m, mut w, .MemoryFill, 0)?
+    },
+    12 => {
+      let segment = number(src, mut at)?
+      need(number(src, mut at)? < m.tables.len(), "a table is unknown")?
+      need(segment < m.elements.len(), "a segment is unknown")?
+      move_many(mut m, mut w, .TableInit, segment)?
+    },
+    13 => {
+      let segment = number(src, mut at)?
+      need(segment < m.elements.len(), "a segment is unknown")?
+      if w.live {
+        spend(mut m, w, COST_ENTITY)?
+        emit(mut m, mut w, .ElemDrop, 0, segment.to_u32(), 0)
+      }
+    },
+    14 => {
+      let to = number(src, mut at)?
+      let from = number(src, mut at)?
+      need(to < m.tables.len() && from < m.tables.len(), "a table is unknown")?
+      move_many(mut m, mut w, .TableCopy, 0)?
+    },
+    _ => { fail refused("an instruction is not supported") },
+  }
+}

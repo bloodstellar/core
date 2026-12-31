@@ -1,0 +1,586 @@
+namespace engine_bench
+
+const I32: u8 = 0x7F
+const I64: u8 = 0x7E
+const EMPTY: u8 = 0x40
+
+struct Shape { params: Vec<u8>, result: u8 }
+
+@derive(Copy)
+struct Label { result: u8, back: bool, base: u64, dead: bool }
+
+/// A program that is being made up.
+struct Making {
+  dice: Dice
+  shapes: Vec<Shape>
+  // the shape of each function, those of the host first
+  functions: Vec<u64>
+  hosts: u64
+  globals: Vec<(u8, bool)>
+  segments: u64
+  elements: u64
+  out: Vec<u8>
+  locals: Vec<u8>
+  stack: Vec<u8>
+  labels: Vec<Label>
+}
+
+fn leb(mut out: Vec<u8>, number: u64) {
+  let n = number
+  while n >= 0x80 {
+    out.push((n & 0x7F | 0x80).to_u8())
+    n >>= 7
+  }
+  out.push(n.to_u8())
+}
+
+fn sleb(mut out: Vec<u8>, number: i64) {
+  let x = number
+  loop {
+    let b = (x & 0x7F).to_u8()
+    x >>= 7
+    if (x == 0 && b & 0x40 == 0) || (x == -1 && b & 0x40 != 0) {
+      out.push(b)
+      return ()
+    }
+    out.push(b | 0x80)
+  }
+}
+
+fn put(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+fn put_text(mut out: Vec<u8>, s: str) {
+  leb(mut out, s.len())
+  put(mut out, std.bytes.of_str(s))
+}
+
+fn section(mut file: Vec<u8>, id: u8, body: [u8]) {
+  file.push(id)
+  leb(mut file, body.len())
+  put(mut file, body)
+}
+
+fn Making.type(mut m: Making) -> u8 { if m.dice.often(50) { I32 } else { I64 } }
+
+fn made_up(seed: u64) -> Vec<u8> {
+  let m = Making {
+    dice: Dice { state: seed },
+    shapes: [],
+    functions: [],
+    hosts: 0,
+    globals: [],
+    segments: 0,
+    elements: 0,
+    out: [],
+    locals: [],
+    stack: [],
+    labels: [],
+  }
+  let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  let body: Vec<u8> = []
+  let n = 2 + m.dice.below(6)
+  leb(mut body, n)
+  for _ in 0..n {
+    let params: Vec<u8> = []
+    for _ in 0..m.dice.below(5) { params.push(m.type()) }
+    let result = if m.dice.often(70) { m.type() } else { EMPTY }
+    body.push(0x60)
+    leb(mut body, params.len())
+    put(mut body, params)
+    if result == EMPTY { body.push(0) } else { put(mut body, [1, result]) }
+    m.shapes.push(Shape { params, result })
+  }
+  section(mut file, 1, body)
+
+  m.hosts = m.dice.below(4)
+  body = []
+  leb(mut body, m.hosts)
+  for i in 0..m.hosts {
+    let shape = m.dice.below(n)
+    m.functions.push(shape)
+    put_text(mut body, "h$i")
+    put_text(mut body, "$i")
+    body.push(0)
+    leb(mut body, shape)
+  }
+  section(mut file, 2, body)
+
+  let own = 1 + m.dice.below(5)
+  body = []
+  leb(mut body, own)
+  for _ in 0..own {
+    let shape = m.dice.below(n)
+    m.functions.push(shape)
+    leb(mut body, shape)
+  }
+  section(mut file, 3, body)
+
+  let entries = 1 + m.dice.below(12)
+  body = [1, 0x70, 0]
+  leb(mut body, entries)
+  section(mut file, 4, body)
+
+  let pages = m.dice.below(3)
+  body = [1]
+  if m.dice.often(50) { put(mut body, [0, pages.to_u8()]) } else { put(mut body, [1, pages.to_u8(), (pages + m.dice.below(20)).to_u8()]) }
+  section(mut file, 5, body)
+
+  let globals = m.dice.below(5)
+  body = []
+  leb(mut body, globals)
+  for _ in 0..globals {
+    let type = m.type()
+    let changes = m.dice.often(70)
+    m.globals.push((type, changes))
+    put(mut body, [type, if changes { 1 } else { 0 }])
+    m.constant(mut body, type)
+    body.push(0x0B)
+  }
+  section(mut file, 6, body)
+
+  body = []
+  leb(mut body, own + 1)
+  put_text(mut body, "memory")
+  put(mut body, [2, 0])
+  for i in 0..own {
+    put_text(mut body, "f$i")
+    body.push(0)
+    leb(mut body, m.hosts + i)
+  }
+  section(mut file, 7, body)
+
+  m.elements = 1 + m.dice.below(3)
+  body = []
+  leb(mut body, m.elements)
+  for i in 0..m.elements {
+    let count = m.dice.below(5)
+    if i == 0 || m.dice.often(30) {
+      put(mut body, [0, 0x41])
+      leb(mut body, m.dice.below(entries))
+      body.push(0x0B)
+    } else {
+      put(mut body, [1, 0])
+    }
+    leb(mut body, count)
+    for _ in 0..count { leb(mut body, m.dice.below(m.functions.len())) }
+  }
+  section(mut file, 9, body)
+
+  m.segments = m.dice.below(4)
+  let data: Vec<u8> = []
+  leb(mut data, m.segments)
+  for _ in 0..m.segments {
+    if m.dice.often(50) {
+      put(mut data, [0, 0x41])
+      leb(mut data, m.dice.below(60))
+      data.push(0x0B)
+    } else {
+      data.push(1)
+    }
+    let size = m.dice.below(100)
+    leb(mut data, size)
+    for _ in 0..size { data.push(m.dice.below(256).to_u8()) }
+  }
+  body = []
+  leb(mut body, m.segments)
+  section(mut file, 12, body)
+
+  body = []
+  leb(mut body, own)
+  for i in 0..own {
+    let code = m.function(m.functions[m.hosts + i])
+    leb(mut body, code.len())
+    put(mut body, code)
+  }
+  section(mut file, 10, body)
+  section(mut file, 11, data)
+  file
+}
+
+fn Making.constant(mut m: Making, mut out: Vec<u8>, type: u8) {
+  let x = m.dice.number()
+  if type == I32 {
+    out.push(0x41)
+    sleb(mut out, x.to_u32().cast_signed().to_i64())
+  } else {
+    out.push(0x42)
+    sleb(mut out, x.cast_signed())
+  }
+}
+
+fn Making.function(mut m: Making, shape: u64) -> Vec<u8> {
+  m.locals = m.shapes[shape].params.clone()
+  m.stack = []
+  m.out = []
+  let result = m.shapes[shape].result
+  let groups = m.dice.below(4)
+  let head: Vec<u8> = []
+  leb(mut head, groups)
+  for _ in 0..groups {
+    let n = m.dice.below(4)
+    let type = m.type()
+    leb(mut head, n)
+    head.push(type)
+    for _ in 0..n { m.locals.push(type) }
+  }
+  m.labels = [Label { result, back: false, base: 0, dead: false }]
+  let size = 5 + m.dice.below(60)
+  m.block(size)
+  m.out.push(0x0B)
+  put(mut head, m.out)
+  head
+}
+
+fn Making.top(m: Making) -> Label { m.labels[m.labels.len() - 1] }
+
+fn Making.die(mut m: Making) {
+  let last = m.labels.len() - 1
+  m.labels[last].dead = true
+  m.stack.truncate(m.labels[last].base)
+}
+
+/// Fills the innermost block and leaves behind what it promises.
+fn Making.block(mut m: Making, size: u64) {
+  for _ in 0..size { m.statement(size) }
+  let l = m.top()
+  while m.stack.len() > l.base {
+    if m.stack.len() == l.base + 1 && l.result == m.stack[l.base] { return () }
+    m.out.push(0x1A)
+    m.stack.truncate(m.stack.len() - 1)
+  }
+  if l.result != EMPTY && !(l.dead && m.dice.often(50)) { m.value(l.result) }
+}
+
+/// Puts a value on the stack, most often without much work.
+fn Making.value(mut m: Making, type: u8) {
+  if m.dice.often(60) {
+    let start = m.dice.below(m.locals.len() + 1)
+    for i in start..m.locals.len() {
+      if m.locals[i] == type {
+        m.out.push(0x20)
+        leb(mut m.out, i)
+        m.stack.push(type)
+        return ()
+      }
+    }
+  }
+  if m.dice.often(20) {
+    for i in 0..m.globals.len() {
+      if m.globals[i].0 == type {
+        m.out.push(0x23)
+        leb(mut m.out, i)
+        m.stack.push(type)
+        return ()
+      }
+    }
+  }
+  let out = std.mem.take(mut m.out)
+  m.constant(mut out, type)
+  m.out = move out
+  m.stack.push(type)
+}
+
+/// Sees to it that values of these types are on top, then takes them.
+fn Making.take(mut m: Making, types: [u8]) {
+  let l = m.top()
+  let have = m.stack.len() - l.base
+  if have >= types.len() && m.stack.view_of()[m.stack.len() - types.len()..] == types {
+    m.stack.truncate(m.stack.len() - types.len())
+    return ()
+  }
+  // in code that never runs, values may be missing
+  if l.dead && have == 0 && m.dice.often(40) { return () }
+  if have > 0 && types.len() == 2 && m.stack[m.stack.len() - 1] == types[0] {
+    m.value(types[1])
+  } else {
+    for t in types { m.value(t) }
+  }
+  m.stack.truncate(m.stack.len() - types.len())
+}
+
+fn Making.op(mut m: Making, code: u8, takes: [u8], gives: u8) {
+  m.take(takes)
+  m.out.push(code)
+  if gives != EMPTY { m.stack.push(gives) }
+}
+
+/// An address that is most often good.
+fn Making.address(mut m: Making) {
+  m.take([I32])
+  m.stack.push(I32)
+  if m.dice.often(92) {
+    put(mut m.out, [0x41])
+    sleb(mut m.out, if m.dice.often(50) { 0xFF } else { 0xFFF8 })
+    m.out.push(0x71)
+  }
+}
+
+fn Making.offset(mut m: Making, most: u64) {
+  leb(mut m.out, m.dice.below(most + 1))
+  leb(mut m.out, if m.dice.often(98) { m.dice.below(40) } else { m.dice.number() & 0xFFFFFFFF })
+}
+
+fn Making.statement(mut m: Making, size: u64) {
+  match m.dice.below(30) {
+    0 | 1 | 2 => {
+      let t = m.type()
+      m.value(t)
+    },
+    3 | 4 | 5 | 6 => {
+      let code = 0x6A + m.dice.below(15)
+      m.calculate(code, I32, 0x6D)
+    },
+    7 | 8 | 9 | 10 => {
+      let code = 0x7C + m.dice.below(15)
+      m.calculate(code, I64, 0x7F)
+    },
+    11 => {
+      let k = m.dice.below(11).to_u8()
+      m.op(0x45 + k, if k == 0 { [I32].to_vec() } else { [I32, I32].to_vec() }, I32)
+    },
+    12 => {
+      let k = m.dice.below(11).to_u8()
+      m.op(0x50 + k, if k == 0 { [I64].to_vec() } else { [I64, I64].to_vec() }, I32)
+    },
+    13 => {
+      match m.dice.below(8) {
+        0 => { m.op(0x67 + m.dice.below(3).to_u8(), [I32], I32) },
+        1 => { m.op(0x79 + m.dice.below(3).to_u8(), [I64], I64) },
+        2 | 3 => { m.op(0xA7, [I64], I32) },
+        4 => { m.op(0xAC, [I32], I64) },
+        5 => { m.op(0xAD, [I32], I64) },
+        6 => { m.op(0xC0 + m.dice.below(2).to_u8(), [I32], I32) },
+        _ => { m.op(0xC2 + m.dice.below(3).to_u8(), [I64], I64) },
+      }
+    },
+    14 | 15 => { m.assign() },
+    16 | 17 => { m.load() },
+    18 | 19 => { m.store() },
+    20 | 21 | 22 => { m.nest(size) },
+    23 | 24 => { m.jump() },
+    25 => { m.call() },
+    26 => {
+      let t = m.type()
+      m.op(0x1B, [t, t, I32], t)
+    },
+    27 => {
+      if m.globals.len() > 0 {
+        let i = m.dice.below(m.globals.len())
+        let (type, changes) = m.globals[i]
+        if changes {
+          m.take([type])
+          m.out.push(0x24)
+          leb(mut m.out, i)
+        }
+      }
+    },
+    28 => { m.rare() },
+    _ => {
+      if m.stack.len() > m.top().base {
+        m.out.push(0x1A)
+        m.stack.truncate(m.stack.len() - 1)
+      } else {
+        m.out.push(0x01)
+      }
+    },
+  }
+}
+
+fn Making.calculate(mut m: Making, code: u64, type: u8, divide: u64) {
+  if code >= divide && code < divide + 4 && m.dice.often(90) {
+    m.take([type])
+    m.stack.push(type)
+    if type == I32 { put(mut m.out, [0x41, 1, 0x72]) } else { put(mut m.out, [0x42, 1, 0x84]) }
+  }
+  m.op(code.to_u8(), [type, type], type)
+}
+
+fn Making.assign(mut m: Making) {
+  if m.locals.is_empty() { return () }
+  let i = m.dice.below(m.locals.len())
+  let type = m.locals[i]
+  m.take([type])
+  if m.dice.often(50) {
+    m.out.push(0x21)
+  } else {
+    m.out.push(0x22)
+    m.stack.push(type)
+  }
+  leb(mut m.out, i)
+}
+
+const LOADS: [(u8, u8, u64); 12] = [(0x28, I32, 2), (0x29, I64, 3), (0x2C, I32, 0), (0x2D, I32, 0), (0x2E, I32, 1), (0x2F, I32, 1), (0x30, I64, 0), (0x31, I64, 0), (0x32, I64, 1), (0x33, I64, 1), (0x34, I64, 2), (0x35, I64, 2)]
+const STORES: [(u8, u8, u64); 7] = [(0x36, I32, 2), (0x37, I64, 3), (0x3A, I32, 0), (0x3B, I32, 1), (0x3C, I64, 0), (0x3D, I64, 1), (0x3E, I64, 2)]
+
+fn Making.load(mut m: Making) {
+  let (code, type, most) = LOADS[m.dice.below(12)]
+  m.address()
+  m.take([I32])
+  m.out.push(code)
+  m.offset(most)
+  m.stack.push(type)
+}
+
+fn Making.store(mut m: Making) {
+  let (code, type, most) = STORES[m.dice.below(7)]
+  m.address()
+  m.value(type)
+  m.take([I32, type])
+  m.out.push(code)
+  m.offset(most)
+}
+
+fn Making.nest(mut m: Making, size: u64) {
+  if m.labels.len() > 6 { return () }
+  let kind = 2 + m.dice.below(3)
+  if kind == 4 { m.take([I32]) }
+  let result = if m.dice.often(50) { m.type() } else { EMPTY }
+  put(mut m.out, [kind.to_u8(), result])
+  m.labels.push(Label { result, back: kind == 3, base: m.stack.len(), dead: false })
+  m.block(size / 3)
+  let l = m.top()
+  if kind == 4 && (result != EMPTY || m.dice.often(50)) {
+    m.out.push(0x05)
+    m.stack.truncate(l.base)
+    let last = m.labels.len() - 1
+    m.labels[last].dead = false
+    m.block(size / 3)
+  }
+  m.out.push(0x0B)
+  m.stack.truncate(l.base)
+  m.labels.truncate(m.labels.len() - 1)
+  if result != EMPTY { m.stack.push(result) }
+}
+
+fn kept(l: Label) -> u8 { if l.back { EMPTY } else { l.result } }
+
+fn Making.jump(mut m: Making) {
+  let depth = m.dice.below(m.labels.len())
+  let keep = kept(m.labels[m.labels.len() - 1 - depth])
+  let want: Vec<u8> = if keep == EMPTY { [] } else { [keep] }
+  match m.dice.below(12) {
+    0 => {
+      m.take(want)
+      m.out.push(0x0C)
+      leb(mut m.out, depth)
+      m.die()
+    },
+    1 => {
+      let targets: Vec<u64> = []
+      for d in 0..m.labels.len() {
+        if kept(m.labels[m.labels.len() - 1 - d]) == keep && m.dice.often(70) { targets.push(d) }
+      }
+      want.push(I32)
+      m.take(want)
+      m.out.push(0x0E)
+      leb(mut m.out, targets.len())
+      for t in targets { leb(mut m.out, t) }
+      leb(mut m.out, depth)
+      m.die()
+    },
+    2 => {
+      let result = m.labels[0].result
+      if result != EMPTY { m.take([result]) }
+      m.out.push(0x0F)
+      m.die()
+    },
+    3 => {
+      if m.dice.often(30) {
+        m.out.push(0x00)
+        m.die()
+      }
+    },
+    _ => {
+      want.push(I32)
+      m.take(want)
+      m.out.push(0x0D)
+      leb(mut m.out, depth)
+      if keep != EMPTY { m.stack.push(keep) }
+    },
+  }
+}
+
+fn Making.call(mut m: Making) {
+  if m.dice.often(70) {
+    let f = m.dice.below(m.functions.len())
+    let s = m.functions[f]
+    m.take(m.shapes[s].params.clone())
+    m.out.push(0x10)
+    leb(mut m.out, f)
+    if m.shapes[s].result != EMPTY { m.stack.push(m.shapes[s].result) }
+  } else {
+    let s = m.dice.below(m.shapes.len())
+    let want = m.shapes[s].params.clone()
+    want.push(I32)
+    if m.dice.often(80) {
+      for t in m.shapes[s].params { m.stack.push(t) }
+      m.stack.truncate(m.stack.len() - m.shapes[s].params.len())
+      let params = m.shapes[s].params.clone()
+      for t in params { m.value(t) }
+      m.out.push(0x41)
+      sleb(mut m.out, m.dice.below(8).to_i64())
+      m.stack.push(I32)
+    }
+    m.take(want)
+    m.out.push(0x11)
+    leb(mut m.out, s)
+    m.out.push(0)
+    if m.shapes[s].result != EMPTY { m.stack.push(m.shapes[s].result) }
+  }
+}
+
+/// Three small numbers, now and then a large one.
+fn Making.three(mut m: Making, most: u64) {
+  for _ in 0..3 {
+    m.out.push(0x41)
+    sleb(mut m.out, if m.dice.often(97) { m.dice.below(most).to_i64() } else { m.dice.number().to_u32().cast_signed().to_i64() })
+  }
+}
+
+fn Making.rare(mut m: Making) {
+  match m.dice.below(9) {
+    0 | 1 => {
+      put(mut m.out, [0x3F, 0])
+      m.stack.push(I32)
+    },
+    2 => {
+      if m.dice.often(80) {
+        m.out.push(0x41)
+        sleb(mut m.out, m.dice.below(4).to_i64())
+        m.stack.push(I32)
+      }
+      m.take([I32])
+      put(mut m.out, [0x40, 0])
+      m.stack.push(I32)
+    },
+    3 => {
+      m.three(200)
+      put(mut m.out, [0xFC, 10, 0, 0])
+    },
+    4 => {
+      m.three(200)
+      put(mut m.out, [0xFC, 11, 0])
+    },
+    5 => {
+      if m.segments > 0 {
+        m.three(40)
+        put(mut m.out, [0xFC, 8, m.dice.below(m.segments).to_u8(), 0])
+      }
+    },
+    6 => {
+      m.three(5)
+      put(mut m.out, [0xFC, 12, m.dice.below(m.elements).to_u8(), 0])
+    },
+    7 => {
+      m.three(5)
+      put(mut m.out, [0xFC, 14, 0, 0])
+    },
+    _ => {
+      if m.dice.often(50) {
+        put(mut m.out, [0xFC, 13, m.dice.below(m.elements).to_u8()])
+      } else if m.segments > 0 {
+        put(mut m.out, [0xFC, 9, m.dice.below(m.segments).to_u8()])
+      }
+    },
+  }
+}

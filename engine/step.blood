@@ -1,0 +1,324 @@
+namespace stellar.engine
+
+fn step(mut m: Module, mut w: Work, src: [u8], mut at: u64) fails { Refused } {
+  let op = byte(src, mut at)?
+  if op >= 0x45 && op <= 0xC4 { return calculate(mut m, mut w, op)? }
+  match op {
+    0x00 => {
+      if w.live {
+        spend(mut m, w, COST_BASE)?
+        emit(mut m, mut w, .Unreachable, 0, 0, 0)
+      }
+      die(mut w)
+    },
+    0x01 => {},
+    0x02 => { enter(mut m, mut w, src, mut at, .Block)? },
+    0x03 => { enter(mut m, mut w, src, mut at, .Loop)? },
+    0x04 => { enter(mut m, mut w, src, mut at, .If)? },
+    0x05 => { otherwise(mut m, mut w)? },
+    0x0B => { finish(mut m, mut w)? },
+    0x0C => { jump(mut m, mut w, number(src, mut at)?)? },
+    0x0D => { jump_when_set(mut m, mut w, number(src, mut at)?)? },
+    0x0E => { jump_table(mut m, mut w, src, mut at)? },
+    0x0F => { jump(mut m, mut w, w.open.len() - 1)? },
+    0x10 => {
+      let f = number(src, mut at)?
+      need(f < m.functions.len(), "a function is unknown")?
+      spend(mut m, w, COST_CALL)?
+      let code: Code = if f < m.hosts { .CallHost } else { .Call }
+      call(mut m, mut w, m.functions[f].to_u64(), code, if f < m.hosts { f } else { f - m.hosts }.to_u32(), 0)?
+    },
+    0x11 => {
+      let type = number(src, mut at)?
+      need(byte(src, mut at)? == 0, "a table is unknown")?
+      need(!m.tables.is_empty(), "a table is unknown")?
+      need(type < m.types.len(), "a type is unknown")?
+      let h = pop(mut w, I32)?
+      spend(mut m, w, COST_CALL)?
+      // it stays above the arguments, which may still move
+      let place = if w.live { find(mut m, mut w, h, w.held.len()) } else { 0 }
+      call(mut m, mut w, type, .CallIndirect, place, m.same[type])?
+    },
+    0x1A => {
+      let _ = pop(mut w, ANY)?
+      spend(mut m, w, COST_BASE)?
+    },
+    0x1B => { choose(mut m, mut w)? },
+    0x20 => {
+      let n = local(w, src, mut at)?
+      spend(mut m, w, COST_BASE)?
+      push(mut w, Held { type: w.locals[n], where: if w.live { .Local(n.to_u32()) } else { .Own } })
+    },
+    0x21 => {
+      let n = local(w, src, mut at)?
+      let h = pop(mut w, w.locals[n])?
+      if w.live {
+        spend(mut m, w, COST_BASE)?
+        assign(mut m, mut w, n, h, w.held.len())
+      }
+    },
+    0x22 => {
+      let n = local(w, src, mut at)?
+      let h = pop(mut w, w.locals[n])?
+      if w.live {
+        spend(mut m, w, COST_BASE)?
+        assign(mut m, mut w, n, h, w.held.len())
+        let where: Where = if h.where is .Number(x) { .Number(x) } else { .Local(n.to_u32()) }
+        push(mut w, Held { type: w.locals[n], where })
+      } else {
+        push(mut w, Held { type: w.locals[n], where: .Own })
+      }
+    },
+    0x23 => {
+      let n = number(src, mut at)?
+      need(n < m.globals.len(), "a global is unknown")?
+      let g = m.globals[n]
+      spend(mut m, w, COST_ENTITY)?
+      if w.live && !g.changes && g.start is .Number(x) {
+        push(mut w, Held { type: g.type, where: .Number(x) })
+      } else {
+        leave(mut m, mut w, g.type, .GlobalGet, n.to_u32(), 0)
+      }
+    },
+    0x24 => {
+      let n = number(src, mut at)?
+      need(n < m.globals.len(), "a global is unknown")?
+      need(m.globals[n].changes, "a global never changes")?
+      let h = pop(mut w, m.globals[n].type)?
+      if w.live {
+        spend(mut m, w, COST_ENTITY)?
+        let place = find(mut m, mut w, h, w.held.len())
+        emit(mut m, mut w, .GlobalSet, 0, place, n.to_u32())
+      }
+    },
+    0x28 => { load_from(mut m, mut w, src, mut at, 2, I32, .Load32)? },
+    0x29 => { load_from(mut m, mut w, src, mut at, 3, I64, .Load64)? },
+    0x2C => { load_from(mut m, mut w, src, mut at, 0, I32, .Load8S32)? },
+    0x2D => { load_from(mut m, mut w, src, mut at, 0, I32, .Load8)? },
+    0x2E => { load_from(mut m, mut w, src, mut at, 1, I32, .Load16S32)? },
+    0x2F => { load_from(mut m, mut w, src, mut at, 1, I32, .Load16)? },
+    0x30 => { load_from(mut m, mut w, src, mut at, 0, I64, .Load8S64)? },
+    0x31 => { load_from(mut m, mut w, src, mut at, 0, I64, .Load8)? },
+    0x32 => { load_from(mut m, mut w, src, mut at, 1, I64, .Load16S64)? },
+    0x33 => { load_from(mut m, mut w, src, mut at, 1, I64, .Load16)? },
+    0x34 => { load_from(mut m, mut w, src, mut at, 2, I64, .Load32S64)? },
+    0x35 => { load_from(mut m, mut w, src, mut at, 2, I64, .Load32)? },
+    0x36 => { store_to(mut m, mut w, src, mut at, 2, I32, .Store32)? },
+    0x37 => { store_to(mut m, mut w, src, mut at, 3, I64, .Store64)? },
+    0x3A => { store_to(mut m, mut w, src, mut at, 0, I32, .Store8)? },
+    0x3B => { store_to(mut m, mut w, src, mut at, 1, I32, .Store16)? },
+    0x3C => { store_to(mut m, mut w, src, mut at, 0, I64, .Store8)? },
+    0x3D => { store_to(mut m, mut w, src, mut at, 1, I64, .Store16)? },
+    0x3E => { store_to(mut m, mut w, src, mut at, 2, I64, .Store32)? },
+    0x3F | 0x40 => {
+      need(byte(src, mut at)? == 0 && !m.memories.is_empty(), "a memory is unknown")?
+      let place: u32 = 0
+      let code: Code = .MemorySize
+      if op == 0x40 {
+        let h = pop(mut w, I32)?
+        if w.live { place = find(mut m, mut w, h, w.held.len()) }
+        code = .MemoryGrow
+      }
+      spend(mut m, w, COST_ENTITY)?
+      leave(mut m, mut w, I32, code, place, 0)
+    },
+    0x41 => { hold(mut m, mut w, I32, signed(src, mut at, 32)?.to_u32().to_u64())? },
+    0x42 => { hold(mut m, mut w, I64, signed(src, mut at, 64)?)? },
+    0xFC => { long(mut m, mut w, src, mut at)? },
+    _ => { fail refused("an instruction is not supported") },
+  }
+}
+
+fn hold(mut m: Module, mut w: Work, type: u8, x: u64) fails { Refused } {
+  spend(mut m, w, COST_BASE)?
+  push(mut w, Held { type, where: if w.live { .Number(x) } else { .Own } })
+}
+
+fn choose(mut m: Module, mut w: Work) fails { Refused } {
+  let h = pop(mut w, I32)?
+  let y = pop(mut w, ANY)?
+  let x = pop(mut w, ANY)?
+  need(x.type == y.type || x.type == ANY || y.type == ANY, "a type does not fit")?
+  let type = if x.type == ANY { y.type } else { x.type }
+  if w.live {
+    spend(mut m, w, COST_BASE)?
+    let at = w.held.len()
+    let a = find(mut m, mut w, x, at)
+    let b = find(mut m, mut w, y, at + 1)
+    let c = find(mut m, mut w, h, at + 2)
+    leave(mut m, mut w, type, .Select, a, b)
+    emit(mut m, mut w, .More, 0, c, 0)
+  } else {
+    push(mut w, Held { type, where: .Own })
+  }
+}
+
+// in the order of the format
+const CALC32: [Code; 15] = [.Add32, .Sub32, .Mul32, .DivS32, .DivU, .RemS32, .RemU, .And, .Or, .Xor, .Shl32, .ShrS32, .ShrU32, .Rotl32, .Rotr32]
+const CALC64: [Code; 15] = [.Add64, .Sub64, .Mul64, .DivS64, .DivU, .RemS64, .RemU, .And, .Or, .Xor, .Shl64, .ShrS64, .ShrU64, .Rotl64, .Rotr64]
+
+fn calculate(mut m: Module, mut w: Work, op: u8) fails { Refused } {
+  match op {
+    0x45 => { zero(mut m, mut w, I32)? },
+    0x50 => { zero(mut m, mut w, I64)? },
+    0x67 => { convert(mut m, mut w, I32, I32, .Clz32)? },
+    0x68 => { convert(mut m, mut w, I32, I32, .Ctz32)? },
+    0x69 => { convert(mut m, mut w, I32, I32, .Popcnt)? },
+    0x79 => { convert(mut m, mut w, I64, I64, .Clz64)? },
+    0x7A => { convert(mut m, mut w, I64, I64, .Ctz64)? },
+    0x7B => { convert(mut m, mut w, I64, I64, .Popcnt)? },
+    0xA7 => { convert(mut m, mut w, I64, I32, .Low32)? },
+    0xAC => { convert(mut m, mut w, I32, I64, .Extend32S64)? },
+    0xAD => {
+      let h = pop(mut w, I32)?
+      spend(mut m, w, COST_BASE)?
+      let fresh = w.fresh
+      push(mut w, Held { type: I64, where: h.where })
+      w.fresh = fresh
+    },
+    0xC0 => { convert(mut m, mut w, I32, I32, .Extend8S32)? },
+    0xC1 => { convert(mut m, mut w, I32, I32, .Extend16S32)? },
+    0xC2 => { convert(mut m, mut w, I64, I64, .Extend8S64)? },
+    0xC3 => { convert(mut m, mut w, I64, I64, .Extend16S64)? },
+    0xC4 => { convert(mut m, mut w, I64, I64, .Extend32S64)? },
+    // from a floating point number, which there can only be in code that never runs
+    0xA8 | 0xA9 | 0xAA | 0xAB | 0xBC => { convert(mut m, mut w, FLOAT, I32, .Unreachable)? },
+    0xAE | 0xAF | 0xB0 | 0xB1 | 0xBD => { convert(mut m, mut w, FLOAT, I64, .Unreachable)? },
+    _ => {
+      let k = op.to_u64()
+      if k >= 0x46 && k <= 0x4F {
+        compare(mut m, mut w, I32, k - 0x46)?
+      } else if k >= 0x51 && k <= 0x5A {
+        compare(mut m, mut w, I64, k - 0x51)?
+      } else if k >= 0x6A && k <= 0x78 {
+        combine(mut m, mut w, I32, CALC32[k - 0x6A])?
+      } else if k >= 0x7C && k <= 0x8A {
+        combine(mut m, mut w, I64, CALC64[k - 0x7C])?
+      } else {
+        fail refused("an instruction is not supported")
+      }
+    },
+  }
+}
+
+fn convert(mut m: Module, mut w: Work, from: u8, to: u8, code: Code) fails { Refused } {
+  let h = pop(mut w, from)?
+  if w.live {
+    spend(mut m, w, COST_BASE)?
+    if code == .Low32 && h.where is .Number(x) {
+      push(mut w, Held { type: to, where: .Number(x & 0xFFFFFFFF) })
+      return ()
+    }
+    let place = find(mut m, mut w, h, w.held.len())
+    leave(mut m, mut w, to, code, place, 0)
+  } else {
+    push(mut w, Held { type: to, where: .Own })
+  }
+}
+
+fn zero(mut m: Module, mut w: Work, type: u8) fails { Refused } {
+  let h = pop(mut w, type)?
+  if !w.live { return push(mut w, Held { type: I32, where: .Own }) }
+  spend(mut m, w, COST_BASE)?
+  let at = w.held.len()
+  if maker(m, w, h, at) is .Some(made) {
+    if opposite(made) is .Some(op) {
+      m.ops.truncate(m.ops.len() - 1)
+      return leave(mut m, mut w, I32, op.code, op.a, op.b)
+    }
+  }
+  let place = find(mut m, mut w, h, at)
+  leave(mut m, mut w, I32, .EqN, place, 0)
+}
+
+// in the order of the format, `true` for those that the engine only has the other way around
+const COMPARE32: [(Code, bool); 10] = [(.Eq, false), (.Ne, false), (.LtS32, false), (.LtU, false), (.LtS32, true), (.LtU, true), (.LeS32, false), (.LeU, false), (.LeS32, true), (.LeU, true)]
+const COMPARE64: [(Code, bool); 10] = [(.Eq, false), (.Ne, false), (.LtS64, false), (.LtU, false), (.LtS64, true), (.LtU, true), (.LeS64, false), (.LeU, false), (.LeS64, true), (.LeU, true)]
+const COMPARE32N: [Code; 10] = [.EqN, .NeN, .LtS32N, .LtUN, .GtS32N, .GtUN, .LeS32N, .LeUN, .GeS32N, .GeUN]
+const COMPARE64N: [Code; 10] = [.EqN, .NeN, .LtS64N, .LtUN, .GtS64N, .GtUN, .LeS64N, .LeUN, .GeS64N, .GeUN]
+// the same comparison when its inputs change places
+const MIRROR: [u64; 10] = [0, 1, 4, 5, 2, 3, 8, 9, 6, 7]
+
+fn compare(mut m: Module, mut w: Work, type: u8, k: u64) fails { Refused } {
+  let y = pop(mut w, type)?
+  let x = pop(mut w, type)?
+  if !w.live { return push(mut w, Held { type: I32, where: .Own }) }
+  spend(mut m, w, COST_BASE)?
+  let at = w.held.len()
+  let codes = if type == I32 { COMPARE32N } else { COMPARE64N }
+  if short(type, codes[k], y) is .Some(n) {
+    let place = find(mut m, mut w, x, at)
+    return leave(mut m, mut w, I32, codes[k], place, n)
+  }
+  if short(type, codes[MIRROR[k]], x) is .Some(n) {
+    let place = find(mut m, mut w, y, at + 1)
+    return leave(mut m, mut w, I32, codes[MIRROR[k]], place, n)
+  }
+  let a = find(mut m, mut w, x, at)
+  let b = find(mut m, mut w, y, at + 1)
+  let (code, swapped) = if type == I32 { COMPARE32[k] } else { COMPARE64[k] }
+  if swapped { leave(mut m, mut w, I32, code, b, a) } else { leave(mut m, mut w, I32, code, a, b) }
+}
+
+/// A number that fits into the instruction itself. Most instructions add zeros above it, those
+/// for signed numbers of 64 bits add its sign.
+fn short(type: u8, code: Code, h: Held) -> Option<u32> {
+  let .Number(x) = h.where else { return .None }
+  let signs = type == I64 && (code is .LtS64N | .LeS64N | .GtS64N | .GeS64N | .Add64N | .Mul64N)
+  let back = if signs { x.to_u32().cast_signed().to_i64().cast_unsigned() } else { x & 0xFFFFFFFF }
+  if back == x { .Some(x.to_u32()) } else { .None }
+}
+
+@overflow(wrap)
+fn combine(mut m: Module, mut w: Work, type: u8, code: Code) fails { Refused } {
+  let y = pop(mut w, type)?
+  let x = pop(mut w, type)?
+  if !w.live { return push(mut w, Held { type, where: .Own }) }
+  spend(mut m, w, COST_BASE)?
+  let at = w.held.len()
+  let (with_number, n, other, height) = match code {
+    .Add32 | .Add64 | .Mul32 | .Mul64 | .And | .Or | .Xor => {
+      if x.where is .Number(_) { (numbered(code), x, y, at + 1) } else { (numbered(code), y, x, at) }
+    },
+    .Sub32 | .Sub64 => {
+      let less: Where = match y.where {
+        .Number(n) => .Number(if type == I32 { (0 - n) & 0xFFFFFFFF } else { 0 - n }),
+        where => where,
+      }
+      (if type == I32 { Code.Add32N } else { Code.Add64N }, Held { type, where: less }, x, at)
+    },
+    .Shl32 | .ShrS32 | .ShrU32 | .Shl64 | .ShrS64 | .ShrU64 => {
+      let by: Where = match y.where {
+        .Number(n) => .Number(n & (if type == I32 { 31 } else { 63 })),
+        where => where,
+      }
+      (numbered(code), Held { type, where: by }, x, at)
+    },
+    _ => (code, Held { type, where: .Own }, x, at),
+  }
+  if short(type, with_number, n) is .Some(b) {
+    let place = find(mut m, mut w, other, height)
+    return leave(mut m, mut w, type, with_number, place, b)
+  }
+  let a = find(mut m, mut w, x, at)
+  let b = find(mut m, mut w, y, at + 1)
+  leave(mut m, mut w, type, code, a, b)
+}
+
+fn numbered(code: Code) -> Code {
+  match code {
+    .Add32 => .Add32N,
+    .Add64 => .Add64N,
+    .Mul32 => .Mul32N,
+    .Mul64 => .Mul64N,
+    .And => .AndN,
+    .Or => .OrN,
+    .Xor => .XorN,
+    .Shl32 => .Shl32N,
+    .Shl64 => .Shl64N,
+    .ShrS32 => .ShrS32N,
+    .ShrS64 => .ShrS64N,
+    .ShrU32 | .ShrU64 => .ShrUN,
+    _ => code,
+  }
+}
