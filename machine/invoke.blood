@@ -196,8 +196,8 @@ fn Host.start(mut h: Host, shop: Shop, code: Code, inputs: Inputs, mut frame: Fr
   h.pay_imports(module)?
   for export in module.exports() { if export.kind == .Memory && export.name == "memory" { frame.has_memory = true } }
   for import in module.imports() {
-    if import.kind != .Function { fail .Unable(.Import) }
-    let .Some(found) = find_function(import.module, import.name) else { fail .Unable(.Import) }
+    if import.kind != .Function { fail .Of(.WasmVm(.InvalidAction)) }
+    let .Some(found) = find_function(import.module, import.name) else { fail .Of(.WasmVm(.InvalidAction)) }
     let fits = module.takes(import.index) == FUNCTIONS[found].takes.len() && module.takes_longs(import.index) && module.gives_long(import.index)
     if !fits || code.version < FUNCTIONS[found].since { fail .Of(.WasmVm(.InvalidAction)) }
     frame.imports.push(found)

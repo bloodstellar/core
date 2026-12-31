@@ -139,7 +139,7 @@ fn end_of(ran: stellar.apply.Ran) -> str {
   }
 }
 
-const KINDS: u64 = 86
+const KINDS: u64 = 95
 
 /// Finds out which kinds of work the machines count differently, by giving all others for free.
 fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {

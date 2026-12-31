@@ -1,0 +1,76 @@
+namespace stellar.machine
+
+/// What it costs to count with the numbers that points are multiplied with.
+@derive(Copy)
+struct ScalarWork { read: u64, write: u64, sum: u64, product: u64, power: u64, inverse: u64 }
+
+const BLS_SCALAR_WORK: ScalarWork = ScalarWork { read: 64, write: 65, sum: 66, product: 67, power: 68, inverse: 69 }
+const BN_SCALAR_WORK: ScalarWork = ScalarWork { read: 79, write: 80, sum: 81, product: 82, power: 83, inverse: 84 }
+
+/// A number of 256 bits with its lowest word first.
+fn Values.words(mut vs: Values, v: u64, read: u64) -> [u64; 6] fails { Fault } {
+  vs.b.pay(read, 0)?
+  if !is_object(v) { return [body(v), 0, 0, 0, 0, 0] }
+  vs.b.visit(1)?
+  let p = vs.pieces(v)?
+  [p[3], p[2], p[1], p[0], 0, 0]
+}
+
+fn Values.scalar<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  stellar.curves.Element.from_words<P>(vs.words(v, work.read)?)
+}
+
+fn Values.give_scalar<P: stellar.curves.Prime>(mut vs: Values, x: stellar.curves.Element<P>, work: ScalarWork) -> u64 fails { Fault } {
+  vs.b.pay(work.write, 0)?
+  let w = x.to_words()
+  vs.make_number(unsigned_256([w[3], w[2], w[1], w[0]]), U256_OBJECT)?
+}
+
+/// How many bits a number has up to its highest one.
+fn length_of(x: u64) -> u64 {
+  let n: u64 = 0
+  while n < 64 && x >> n != 0 { n += 1 }
+  n
+}
+
+fn Host.on_scalars(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .BlsScalarAdd | .BlsScalarSub | .BlsScalarMul | .BlsScalarPow | .BlsScalarInv => h.vs.count<stellar.curves.BlsScalar>(import, a, BLS_SCALAR_WORK)?,
+    _ => h.vs.count<stellar.curves.BnScalar>(import, a, BN_SCALAR_WORK)?,
+  }
+}
+
+fn Values.count<P: stellar.curves.Prime>(mut vs: Values, import: Import, a: [u64], work: ScalarWork) -> u64 fails { Fault } {
+  let x = vs.scalar<P>(a[0], work)?
+  let result = match import {
+    .BlsScalarInv | .BnScalarInv => {
+      if x.is_zero() { fail BAD_PROOF }
+      vs.b.pay(work.inverse, 0)?
+      x.inverted()
+    },
+    .BlsScalarPow | .BnScalarPow => {
+      let exponent = body(a[1])
+      if is_object(a[1]) {
+        vs.b.visit(2)?
+        vs.b.pay(COPY, HANDLE)?
+        exponent = vs.pieces(a[1])?[0]
+      }
+      vs.b.pay(work.power, length_of(exponent))?
+      stellar.curves.power(x, [exponent])
+    },
+    _ => {
+      let y = vs.scalar<P>(a[1], work)?
+      match import {
+        .BlsScalarMul | .BnScalarMul => {
+          vs.b.pay(work.product, 0)?
+          x.times(y)
+        },
+        _ => {
+          vs.b.pay(work.sum, 0)?
+          if import == .BlsScalarAdd || import == .BnScalarAdd { x.plus(y) } else { x.minus(y) }
+        },
+      }
+    },
+  }
+  vs.give_scalar(result, work)?
+}

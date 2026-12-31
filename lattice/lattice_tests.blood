@@ -1,0 +1,74 @@
+namespace stellar.lattice
+
+// What OpenSSL 4.1.0 makes from the same seed: the SHA-256 of the key, and that of the signature
+// without fresh random numbers.
+const MADE: [(str, str); 3] = [
+  ("9f107644c1084526af3bc8098680b05499a2325a644e388fb4f970e058d19d46", "9026a6cffc03477870e8676ae9c7871c8d906409da45a11606ce0755e151e441"),
+  ("d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9", "7b8529fe3286ce93b4a3b36ce14e5cd4fe70d144c07a4e2f2653bea2d27cd000"),
+  ("91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd", "d85b886fdd616155c465054c892d33cb952c512d864502ea7540a335fc154cd1"),
+]
+
+const MESSAGE: [u8] = b"What a contract is told"
+
+const CONTEXT: [u8] = b"ledger"
+
+fn signer(kind: Kind) -> Signer {
+  let seed: [u8; 32] = [0; 32]
+  for i in 0..32u64 { seed[i] = i.to_u8() }
+  Signer.new(kind, seed)
+}
+
+fn accepts(kind: Kind, key: [u8], signature: [u8], message: [u8], context: [u8]) -> bool {
+  let .Some(read) = Signature.read(kind, signature) else { return false }
+  Key.read(kind, key).accepts(message, context, read)
+}
+
+test "keys and signatures are those of OpenSSL" {
+  let kinds = [ML_DSA_44, ML_DSA_65, ML_DSA_87]
+  for i in 0..3u64 {
+    let s = signer(kinds[i])
+    let signature = s.sign(MESSAGE, CONTEXT)
+    assert s.key.len() == kinds[i].key_size()
+    assert signature.len() == kinds[i].signature_size()
+    assert std.enc.hex_str(std.crypto.sha256(s.key)) == MADE[i].0
+    assert std.enc.hex_str(std.crypto.sha256(signature)) == MADE[i].1
+    assert accepts(kinds[i], s.key, signature, MESSAGE, CONTEXT)
+    assert !accepts(kinds[i], s.key, signature, MESSAGE, b"")
+    assert !accepts(kinds[i], s.key, signature, b"What a contract is tolD", CONTEXT)
+  }
+}
+
+test "a signature with one other bit is not accepted" {
+  let s = signer(ML_DSA_44)
+  let signature = s.sign(MESSAGE, CONTEXT)
+  for i in 0..60u64 {
+    let other = signature.clone()
+    let at = i * 40 + 7
+    other[at] = other[at] ^ 1
+    assert !accepts(ML_DSA_44, s.key, other, MESSAGE, CONTEXT)
+  }
+}
+
+test "hints that are not in order have no meaning" {
+  let bytes: Vec<u8> = Vec.filled(ML_DSA_44.hints + 4, 0)
+  assert read_hints(ML_DSA_44, bytes).is_some()
+  bytes[0] = 5
+  assert read_hints(ML_DSA_44, bytes).is_none()
+  for i in 80..84 { bytes[i] = 1 }
+  assert read_hints(ML_DSA_44, bytes) is .Some(rows) && rows[0][5]
+  bytes[83] = 2
+  assert read_hints(ML_DSA_44, bytes).is_some()
+  bytes[82] = 2
+  bytes[83] = 1
+  assert read_hints(ML_DSA_44, bytes).is_none()
+  bytes[83] = 81
+  assert read_hints(ML_DSA_44, bytes).is_none()
+}
+
+test "gathering undoes spreading" {
+  let p: [u64; 256] = [0; 256]
+  for i in 0..N { p[i] = i * i * 7_919 % Q }
+  let out = spread_of(p)
+  gather(mut out)
+  assert out == p
+}

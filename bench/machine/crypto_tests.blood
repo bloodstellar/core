@@ -1,0 +1,12 @@
+namespace machine_bench
+
+test "the stray point is on the curve and not in the group" {
+  let p = bn_stray()
+  assert p.is_on(stellar.curves.bn_second_b())
+  assert !stellar.curves.is_in_bn_group(p)
+}
+
+test "the bytes of a prime are no number of its field" {
+  assert stellar.curves.Element.from_bytes<stellar.curves.BnBase>(prime_bytes(32)).is_none()
+  assert stellar.curves.Element.from_bytes<stellar.curves.BlsBase>(prime_bytes(48)).is_none()
+}

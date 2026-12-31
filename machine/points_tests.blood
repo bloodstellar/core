@@ -1,0 +1,34 @@
+namespace stellar.machine
+
+fn shelf() -> Values { Values { b: rich(), things: [] } }
+
+fn zeros(n: u64, first: u8) -> Vec<u8> {
+  let out: Vec<u8> = Vec.filled(n, 0)
+  out[0] = first
+  out
+}
+
+test "the two curves write the point at infinity in their own way" {
+  let vs = shelf()
+  let marked = vs.add_bytes(zeros(96, MARK))?
+  assert vs.point<stellar.curves.Element<stellar.curves.BlsBase>>(marked, .Group)? is .Infinity
+  let empty = vs.add_bytes(zeros(64, 0))?
+  assert vs.point<stellar.curves.Element<stellar.curves.BnBase>>(empty, .Group)? is .Infinity
+  let unmarked = vs.add_bytes(zeros(96, 0))?
+  assert vs.point<stellar.curves.Element<stellar.curves.BlsBase>>(unmarked, .Numbers)? is .At { .. }
+  assert (try vs.point<stellar.curves.Element<stellar.curves.BlsBase>>(unmarked, .Curve)) is .Err(_)
+  for first in [0x20u8, 0x60, 0x80, 0xc0] {
+    let odd = vs.add_bytes(zeros(96, first))?
+    assert (try vs.point<stellar.curves.Element<stellar.curves.BlsBase>>(odd, .Numbers)) is .Err(_)
+  }
+}
+
+test "a point and its negative give nothing, whichever scalar takes one there" {
+  let vs = shelf()
+  let start = vs.give_point(stellar.curves.bls_second_start(), BLS_SECOND_WORK.write)?
+  let r = stellar.curves.bls_scalar_modulus()
+  let less = vs.add_number(unsigned_256([r[3], r[2], r[1], r[0] - 1]), U256_OBJECT)?
+  let negative = vs.mul_point<stellar.curves.Two<stellar.curves.BlsBase>>([start, less], BLS_SECOND_WORK)?
+  let sum = vs.add_points<stellar.curves.Two<stellar.curves.BlsBase>>([start, negative], BLS_SECOND_WORK)?
+  assert vs.bytes(sum)?.to_vec() == zeros(192, MARK)
+}

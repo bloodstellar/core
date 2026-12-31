@@ -1,0 +1,83 @@
+namespace stellar.curves
+
+// Large numbers as words of 64 bits, the lowest first. The larger prime field needs six words and
+// the smaller ones four, whose upper two words are always 0. All of this package is for checking what
+// everyone can see, so how long it takes may tell something about the numbers. Never use it with secrets.
+
+const WORDS: u64 = 6
+
+/// Reads a number that is written in hexadecimal digits.
+fn hex(text: str) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  let digits = std.bytes.of_str(text)
+  for i in 0..digits.len() {
+    let digit = digits[digits.len() - 1 - i]
+    let value = if digit > '9' { digit - 'a' + 10 } else { digit - '0' }
+    out[i / 16] = out[i / 16] | value.to_u64() << i % 16 * 4
+  }
+  out
+}
+
+/// a + b * c + more, which always fits into two words. The higher one comes second.
+@inline(always)
+@overflow(wrap)
+fn mixed(a: u64, b: u64, c: u64, more: u64) -> (u64, u64) {
+  let low = b * c
+  let high = b.mul_hi(c)
+  let sum = low + a
+  if sum < low { high += 1 }
+  let last = sum + more
+  if last < sum { high += 1 }
+  (last, high)
+}
+
+@inline(always)
+@overflow(wrap)
+fn added(a: [u64; 6], b: [u64; 6], n: u64) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  let carry: u64 = 0
+  for i in 0..n {
+    let (x, more) = std.u64.add_carry(a[i], b[i], carry)
+    out[i] = x
+    carry = more
+  }
+  out
+}
+
+/// a - b, and 1 if b is larger. Then the result is too large by 2^(64 n).
+@inline(always)
+@overflow(wrap)
+fn taken(a: [u64; 6], b: [u64; 6], n: u64) -> ([u64; 6], u64) {
+  let out: [u64; 6] = [0; 6]
+  let borrow: u64 = 0
+  for i in 0..n {
+    let first = a[i] - b[i]
+    let under = a[i] < b[i] || first < borrow
+    out[i] = first - borrow
+    borrow = if under { 1 } else { 0 }
+  }
+  (out, borrow)
+}
+
+/// Takes a modulus away once if the number is not below it.
+@inline(always)
+fn reduced(a: [u64; 6], modulus: [u64; 6], n: u64) -> [u64; 6] {
+  let (less, borrow) = taken(a, modulus, n)
+  if borrow == 0 { less } else { a }
+}
+
+/// A number divided by a small one, rounded down.
+fn divided(a: [u64; 6], by: u64) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  let left: u64 = 0
+  for i in 0..2 * WORDS {
+    let at = 2 * WORDS - 1 - i
+    let shift = at % 2 * 32
+    left = left << 32 | a[at / 2] >> shift & 0xffff_ffff
+    out[at / 2] = out[at / 2] | left / by << shift
+    left = left % by
+  }
+  out
+}
+
+fn is_bit_set(words: [u64], i: u64) -> bool { words[i / 64] >> i % 64 & 1 == 1 }

@@ -1,0 +1,168 @@
+namespace stellar.lattice
+
+// Keys and signatures to test with. How long this takes depends on the secret, so no key that is
+// worth anything may ever come near it.
+
+/// A key with its secret parts, all of them spread.
+pub struct Signer {
+  kind: Kind
+  pub key: Vec<u8>
+  matrix: Vec<[u64; 256]>
+  seed: [u8; 32]
+  hash: [u8; 64]
+  one: Vec<[u64; 256]>
+  two: Vec<[u64; 256]>
+  low: Vec<[u64; 256]>
+}
+
+/// Algorithm 6.
+pub fn Signer.new(kind: Kind, seed: [u8; 32]) -> Signer {
+  let h = std.crypto.Shake256.new()
+  h.update(seed)
+  h.update([kind.rows.to_u8(), kind.columns.to_u8()])
+  let open: [u8; 32] = [0; 32]
+  let hidden: [u8; 64] = [0; 64]
+  let own: [u8; 32] = [0; 32]
+  h.squeeze(mut open)
+  h.squeeze(mut hidden)
+  h.squeeze(mut own)
+  let matrix = matrix_of(kind, open)
+  let one = [spread_of(small_ones(kind, hidden, i)) for i in 0..kind.columns]
+  let key = open.to_vec()
+  let two: Vec<[u64; 256]> = []
+  let low: Vec<[u64; 256]> = []
+  let rows = rows_of(kind, matrix, one)
+  for i in 0..kind.rows {
+    let rest = small_ones(kind, hidden, kind.columns + i)
+    let (high, less): ([u64; 256], [u64; 256]) = ([0; 256], [0; 256])
+    for j in 0..N {
+      let x = plus(rows[i][j], rest[j])
+      let part = x & (1 << LEFT_OUT) - 1
+      less[j] = if part > 1 << LEFT_OUT - 1 { minus(part, 1 << LEFT_OUT) } else { part }
+      high[j] = minus(x, less[j]) >> LEFT_OUT
+    }
+    pack(high, KEY_BITS, mut key)
+    two.push(spread_of(rest))
+    low.push(spread_of(less))
+  }
+  let hash: [u8; 64] = [0; 64]
+  std.crypto.shake256_into(key, mut hash)
+  Signer { kind, key, matrix, seed: own, hash, one, two, low }
+}
+
+fn spread_of(p: [u64; 256]) -> [u64; 256] {
+  let out = p
+  spread(mut out)
+  out
+}
+
+/// The matrix times a list of polynomials.
+fn rows_of(kind: Kind, matrix: [[u64; 256]], list: [[u64; 256]]) -> Vec<[u64; 256]> {
+  let out: Vec<[u64; 256]> = Vec.with_capacity(kind.rows)
+  for i in 0..kind.rows {
+    let sum: [u64; 256] = [0; 256]
+    for j in 0..kind.columns { add_product(mut sum, matrix[i * kind.columns + j], list[j]) }
+    gather(mut sum)
+    out.push(sum)
+  }
+  out
+}
+
+fn product(a: [u64; 256], b: [u64; 256]) -> [u64; 256] {
+  let out: [u64; 256] = [0; 256]
+  add_product(mut out, a, b)
+  gather(mut out)
+  out
+}
+
+/// Algorithm 31: coefficients that are close to 0.
+fn small_ones(kind: Kind, seed: [u8], number: u64) -> [u64; 256] {
+  let h = std.crypto.Shake256.new()
+  h.update(seed)
+  h.update([number.to_u8(), 0])
+  let out: [u64; 256] = [0; 256]
+  let byte: [u8; 1] = [0]
+  let n: u64 = 0
+  while n < N {
+    h.squeeze(mut byte)
+    for half in [byte[0] & 15, byte[0] >> 4] {
+      let x = half.to_u64()
+      if n == N || x >= (if kind.secret == 2 { 15 } else { 9 }) { continue }
+      out[n] = minus(kind.secret, if kind.secret == 2 { x % 5 } else { x })
+      n += 1
+    }
+  }
+  out
+}
+
+/// Algorithm 7, without fresh random numbers.
+pub fn Signer.sign(s: Signer, message: [u8], context: [u8]) -> Vec<u8> {
+  let kind = s.kind
+  let said = digest(s.hash, message, context)
+  let h = std.crypto.Shake256.new()
+  h.update(s.seed)
+  h.update([0; 32])
+  h.update(said)
+  let seed: [u8; 64] = [0; 64]
+  h.squeeze(mut seed)
+  let count: u64 = 0
+  while true {
+    let masks: Vec<[u64; 256]> = Vec.with_capacity(kind.columns)
+    for i in 0..kind.columns { masks.push(mask(kind, seed, count + i)) }
+    count += kind.columns
+    if s.answer(said, masks) is .Some(out) { return out.clone() }
+  }
+  []
+}
+
+/// Algorithm 34, for one polynomial.
+fn mask(kind: Kind, seed: [u8], number: u64) -> [u64; 256] {
+  let h = std.crypto.Shake256.new()
+  h.update(seed)
+  h.update([number.to_u8(), (number >> 8).to_u8()])
+  let bytes: Vec<u8> = Vec.filled(kind.bits * N / 8, 0)
+  h.squeeze(mut bytes)
+  let out = unpack(bytes, kind.bits)
+  for i in 0..N { out[i] = minus(1 << kind.bits - 1, out[i]) }
+  out
+}
+
+/// One try to sign. It fails if the answer would say something about the secret.
+fn Signer.answer(s: Signer, said: [u8], masks: [[u64; 256]]) -> Option<Vec<u8>> {
+  let kind = s.kind
+  let rows = rows_of(kind, s.matrix, [spread_of(m) for m in masks])
+  let high: Vec<[u64; 256]> = Vec.with_capacity(kind.rows)
+  for w in rows {
+    let part: [u64; 256] = [0; 256]
+    for j in 0..N { part[j] = split(w[j], kind.step).0 }
+    high.push(part)
+  }
+  let out = hash_of(kind, said, high)
+  let challenge = spread_of(challenge_of(kind, out))
+  for i in 0..kind.columns {
+    let part = product(challenge, s.one[i])
+    for j in 0..N {
+      part[j] = plus(part[j], masks[i][j])
+      if size_of(part[j]) >= kind.reach() { return .None }
+      part[j] = minus(1 << kind.bits - 1, part[j])
+    }
+    pack(part, kind.bits, mut out)
+  }
+  let hints: Vec<u8> = []
+  let ends: Vec<u8> = []
+  for i in 0..kind.rows {
+    let (hidden, low) = (product(challenge, s.two[i]), product(challenge, s.low[i]))
+    for j in 0..N {
+      let rest = minus(rows[i][j], hidden[j])
+      if size_of(split(rest, kind.step).1) >= kind.step / 2 - kind.ones * kind.secret { return .None }
+      if size_of(low[j]) >= kind.step / 2 { return .None }
+      if split(plus(rest, low[j]), kind.step).0 != split(rest, kind.step).0 { hints.push(j.to_u8()) }
+    }
+    if hints.len() > kind.hints { return .None }
+    ends.push(hints.len().to_u8())
+  }
+  for _ in hints.len()..kind.hints { hints.push(0) }
+  out.push_bytes(hints)
+  out.push_bytes(ends)
+  .Some(out)
+}

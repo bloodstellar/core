@@ -5,17 +5,6 @@ namespace stellar.machine
 enum Fault {
   /// The answer that the whole network gives.
   Of(stellar.xdr.ScError)
-  /// The call needs something that is not built yet.
-  Unable(Gap)
-}
-
-@derive(Copy)
-enum Gap { Import }
-
-fn Gap.show(gap: Gap) -> str {
-  match gap {
-    .Import => "the contract uses a function of the host that is not built yet",
-  }
 }
 
 const OVER: Fault = .Of(.Budget(.ExceededLimit))

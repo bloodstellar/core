@@ -1,0 +1,51 @@
+namespace stellar.curves
+
+fn many<F: Field>(p: Spot<F>, n: u64) -> Spot<F> { p.times_words([n, 0, 0, 0, 0, 0]).spot() }
+
+fn opposite<F: Field>(p: Spot<F>) -> Spot<F> { Point.of(p).negated().spot() }
+
+test "the starting points are on their curves and in their groups" {
+  assert bls_first_start().is_on(bls_first_b())
+  assert bls_second_start().is_on(bls_second_b())
+  assert bn_first_start().is_on(bn_first_b())
+  assert bn_second_start().is_on(bn_second_b())
+  assert is_in_bls_group(bls_first_start())
+  assert is_in_bls_group(bls_second_start())
+  assert bn_first_start().times_words(BN_SCALAR).is_infinity()
+  assert is_in_bn_group(bn_second_start())
+}
+
+test "points can be added in any order and any way" {
+  let p = Point.of(bls_second_start())
+  let five = p.twice().twice().plus(p)
+  assert five.spot() is .At { x, y } && many(bls_second_start(), 5) is .At { x: a, y: b } && x.is_same(a) && y.is_same(b)
+  assert five.plus(five.negated()).is_infinity()
+  assert five.plus(Point.infinity()).plus(five).plus(five.twice().negated()).is_infinity()
+}
+
+test "a pairing of BLS12-381 is linear on both sides" {
+  let (p, q) = (bls_first_start(), bls_second_start())
+  assert is_bls_pairing_one([many(p, 6), opposite(p)], [many(q, 7), many(q, 42)])
+  assert !is_bls_pairing_one([many(p, 6), opposite(p)], [many(q, 7), many(q, 43)])
+  assert !is_bls_pairing_one([p.again()], [q.again()])
+  assert is_bls_pairing_one([.Infinity, p.again()], [q.again(), .Infinity])
+}
+
+test "a pairing of BN254 is linear on both sides" {
+  let (p, q) = (bn_first_start(), bn_second_start())
+  assert is_bn_pairing_one([many(p, 6), opposite(p)], [many(q, 7), many(q, 42)])
+  assert !is_bn_pairing_one([many(p, 6), opposite(p)], [many(q, 7), many(q, 43)])
+  assert !is_bn_pairing_one([p.again()], [q.again()])
+  assert is_bn_pairing_one([.Infinity, p.again()], [q.again(), .Infinity])
+}
+
+test "raising to the power of the prime is what it says" {
+  let q = bls_second_start()
+  let .At { x, y } = q else { assert false }
+  let f = Twelve { a: Six { a: x.clone(), b: y.clone(), c: x.plus(y) }, b: Six { a: y.clone(), b: x.times(y), c: x.squared() } }
+  assert f.to_prime().is_same(power(f, BLS_BASE))
+  let .At { x, y } = bn_second_start() else { assert false }
+  let f = Twelve { a: Six { a: x.clone(), b: y.clone(), c: x.plus(y) }, b: Six { a: y.clone(), b: x.times(y), c: x.squared() } }
+  assert f.to_prime().is_same(power(f, BN_BASE))
+  assert f.times(f.inverted()).is_same(Twelve<BnBase>.one())
+}

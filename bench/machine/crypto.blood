@@ -1,0 +1,376 @@
+namespace machine_bench
+
+// Points, scalars and signatures that belong together, so that functions of the host have something to
+// do with them, and the same with a small mistake.
+
+/// One argument of a function.
+enum Piece {
+  /// a value that needs no object
+  Plain(u64)
+  /// something that the contract has kept
+  Kept(u64)
+  Bytes(Vec<u8>)
+  Name(Vec<u8>)
+  Value(stellar.xdr.ScVal)
+}
+
+// where the bytes of all pieces are in the memory of the contract, and how many there may be when a new
+// call begins. What one call needs is less than what is left in the first page.
+const PIECES_AT: u64 = 20_480
+const MOST_PIECES: u64 = 14_000
+
+// what a contract keeps points under, as the functions that make them say it
+const BLS_FIRST: u8 = 'A'
+const BLS_SECOND: u8 = 'B'
+const BN_FIRST: u8 = 'C'
+
+fn is_point(letter: u8) -> bool { letter == BLS_FIRST || letter == BLS_SECOND || letter == BN_FIRST }
+
+/// Calls a function with arguments that fit together, if it is one that needs that.
+fn Dice.fitting_call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64) -> bool {
+  if p.pieces.len() > MOST_PIECES { return false }
+  let pieces = d.recipe(m, HOST[f].0, HOST[f].1)
+  if pieces.is_empty() { return false }
+  for piece in pieces {
+    match piece {
+      .Plain(v) => m.push(v),
+      .Kept(at) => m.load(at),
+      .Bytes(bytes) => m.make(mut p, bytes, "3"),
+      .Name(text) => m.make(mut p, text, "j"),
+      .Value(v) => {
+        let wire: Vec<u8> = []
+        let _ = try stellar.xdr.ScVal.write(v, mut wire)
+        m.make(mut p, wire, "3")
+        m.body.push(0x10)
+        leb(mut m.body, p.import(find_host("b", "0")))
+      },
+    }
+  }
+  true
+}
+
+/// Makes an object out of bytes that are in the memory from the start.
+fn Mix.make(mut m: Mix, mut p: Probe, bytes: Vec<u8>, name: str) {
+  m.number(PIECES_AT + p.pieces.len())
+  m.number(bytes.len())
+  m.body.push(0x10)
+  leb(mut m.body, p.import(find_host("b", name)))
+  p.pieces.push_bytes(bytes)
+}
+
+fn Dice.recipe(mut d: Dice, m: Mix, module: str, name: str) -> Vec<Piece> {
+  if module != "c" { return [] }
+  match name {
+    "4" | "x" => [d.point_piece(m, BLS_FIRST)],
+    "a" | "y" => [d.point_piece(m, BLS_SECOND)],
+    "z" => [d.point_piece(m, BN_FIRST)],
+    "5" => [d.point_piece(m, BLS_FIRST), d.point_piece(m, BLS_FIRST)],
+    "b" => [d.point_piece(m, BLS_SECOND), d.point_piece(m, BLS_SECOND)],
+    "m" => [d.point_piece(m, BN_FIRST), d.point_piece(m, BN_FIRST)],
+    "6" => [d.point_piece(m, BLS_FIRST), d.scalar_piece(m)],
+    "c" => [d.point_piece(m, BLS_SECOND), d.scalar_piece(m)],
+    "n" => [d.point_piece(m, BN_FIRST), d.scalar_piece(m)],
+    "7" => d.sum_pieces(BLS_FIRST),
+    "d" => d.sum_pieces(BLS_SECOND),
+    "r" => d.sum_pieces(BN_FIRST),
+    "8" => [.Bytes(d.coordinate(1))],
+    "e" => [.Bytes(d.coordinate(2))],
+    "9" | "f" => {
+      let (n, size) = (d.length(), if d.often(90) { 1 + d.below(60) } else { [0u64, 254, 255, 256][d.below(4)] })
+      [.Bytes(d.bytes(n)), .Bytes(d.bytes(size))]
+    },
+    "g" => d.pairing_pieces(true),
+    "o" => d.pairing_pieces(false),
+    "h" | "i" | "j" | "s" | "t" | "u" => [d.scalar_piece(m), d.scalar_piece(m)],
+    "l" | "w" => [d.scalar_piece(m)],
+    "k" | "v" => [d.scalar_piece(m), .Value(.U64(d.number()))],
+    "p" => d.poseidon_pieces(true),
+    "q" => d.poseidon_pieces(false),
+    "A" => d.signature_pieces(stellar.lattice.ML_DSA_44),
+    "B" => d.signature_pieces(stellar.lattice.ML_DSA_65),
+    "C" => d.signature_pieces(stellar.lattice.ML_DSA_87),
+    _ => [],
+  }
+}
+
+fn Dice.kept_piece(mut d: Dice, m: Mix, letter: u8) -> Option<Piece> {
+  let fitting: Vec<u64> = [k.at for k in m.kept if stands_for(k.letter, letter)]
+  if fitting.is_empty() || d.often(40) { .None } else { .Some(.Kept(fitting[d.below(fitting.len())])) }
+}
+
+fn Dice.point_piece(mut d: Dice, m: Mix, letter: u8) -> Piece {
+  if d.kept_piece(m, letter) is .Some(piece) { return move piece }
+  .Bytes(d.any_point(letter))
+}
+
+/// The wire form of a point, now and then with a mistake or outside of the group.
+fn Dice.any_point(mut d: Dice, letter: u8) -> Vec<u8> {
+  let bytes = match letter {
+    BLS_FIRST => if d.often(4) {
+      point_bytes(stellar.curves.map_to_first(stellar.curves.Element.from_u64(d.next())), true, 96)
+    } else {
+      bls_first(d.multiple())
+    },
+    BLS_SECOND => if d.often(4) {
+      point_bytes(stellar.curves.map_to_second(stellar.curves.Two { a: stellar.curves.Element.from_u64(d.next()), b: stellar.curves.Element.from_u64(d.next()) }), true, 192)
+    } else {
+      bls_second(d.multiple())
+    },
+    _ => bn_first(d.multiple()),
+  }
+  if d.often(4) { d.spoil_point(mut bytes, if letter == BN_FIRST { 32 } else { 48 }) }
+  bytes
+}
+
+fn point_bytes<F: stellar.curves.Written>(p: stellar.curves.Spot<F>, has_mark: bool, size: u64) -> Vec<u8> {
+  let out: Vec<u8> = Vec.with_capacity(size)
+  match p {
+    .At { x, y } => {
+      x.to_wire(mut out)
+      y.to_wire(mut out)
+    },
+    .Infinity => {
+      for _ in 0..size { out.push(0) }
+      if has_mark { out[0] = 0x40 }
+    },
+  }
+  out
+}
+
+fn multiple_of<F: stellar.curves.Field>(move start: stellar.curves.Spot<F>, times: [u64; 6]) -> stellar.curves.Spot<F> {
+  stellar.curves.sum_of([move start], [times], 4).spot()
+}
+
+fn bls_first(times: [u64; 6]) -> Vec<u8> { point_bytes(multiple_of(stellar.curves.bls_first_start(), times), true, 96) }
+
+fn bls_second(times: [u64; 6]) -> Vec<u8> { point_bytes(multiple_of(stellar.curves.bls_second_start(), times), true, 192) }
+
+fn bn_first(times: [u64; 6]) -> Vec<u8> { point_bytes(multiple_of(stellar.curves.bn_first_start(), times), false, 64) }
+
+fn Dice.multiple(mut d: Dice) -> [u64; 6] {
+  if d.often(20) { [d.below(4), 0, 0, 0, 0, 0] } else { [d.next(), d.next(), 0, 0, 0, 0] }
+}
+
+fn Dice.flip(mut d: Dice, mut bytes: Vec<u8>) {
+  if bytes.is_empty() { return }
+  let at = d.below(bytes.len())
+  bytes[at] = bytes[at] ^ 1 << d.below(8).to_u8()
+}
+
+fn Dice.spoil_point(mut d: Dice, mut bytes: Vec<u8>, width: u64) {
+  match d.below(8) {
+    0 => bytes[0] = bytes[0] ^ 0x20 << d.below(3).to_u8(),
+    1 => { let _ = try bytes.pop() },
+    2 => bytes.push(0),
+    3 => bytes = Vec.filled(bytes.len(), 0),
+    4 => {
+      bytes = Vec.filled(bytes.len(), 0)
+      bytes[0] = 0x40
+      if d.often(50) { d.flip(mut bytes) }
+    },
+    5 => {
+      // the prime itself in place of a number
+      let at = d.below(bytes.len() / width) * width
+      let prime = prime_bytes(width)
+      for i in 0..width { bytes[at + i] = prime[i] }
+    },
+    _ => d.flip(mut bytes),
+  }
+}
+
+fn prime_bytes(width: u64) -> Vec<u8> {
+  let out: Vec<u8> = []
+  if width == 32 {
+    stellar.curves.Element<stellar.curves.BnBase>.one().negated().write(mut out)
+  } else {
+    stellar.curves.Element<stellar.curves.BlsBase>.one().negated().write(mut out)
+  }
+  // one less than an odd number ends with a zero
+  out[width - 1] = out[width - 1] | 1
+  out
+}
+
+/// One or two numbers below the prime of BLS12-381, or almost.
+fn Dice.coordinate(mut d: Dice, parts: u64) -> Vec<u8> {
+  let out: Vec<u8> = []
+  for _ in 0..parts {
+    if d.often(5) {
+      out.push_bytes(prime_bytes(48))
+    } else if d.often(10) {
+      out.push_bytes(Vec.filled(47, 0u8))
+      out.push(d.below(4).to_u8())
+    } else {
+      out.push(d.below(if d.often(5) { 40 } else { 26 }).to_u8())
+      out.push_bytes(d.bytes(47))
+    }
+  }
+  if d.often(3) { out.push(0) }
+  out
+}
+
+fn whole_number(w: [u64; 6]) -> stellar.xdr.ScVal { .U256(stellar.xdr.UInt256Parts { hi_hi: w[3], hi_lo: w[2], lo_hi: w[1], lo_lo: w[0] }) }
+
+fn Dice.scalar(mut d: Dice) -> stellar.xdr.ScVal {
+  let w = if d.often(50) { stellar.curves.bls_scalar_modulus() } else { stellar.curves.bn_scalar_modulus() }
+  match d.below(8) {
+    0 => whole_number(w),
+    1 => whole_number([w[0] + 1, w[1], w[2], w[3], 0, 0]),
+    2 => whole_number([w[0] - 1, w[1], w[2], w[3], 0, 0]),
+    3 => whole_number([d.below(4), 0, 0, 0, 0, 0]),
+    4 => .U256(stellar.xdr.UInt256Parts { hi_hi: d.high(), hi_lo: d.high(), lo_hi: d.high(), lo_lo: d.number() }),
+    _ => whole_number([d.next(), d.next(), d.next(), d.next(), 0, 0]),
+  }
+}
+
+fn Dice.scalar_piece(mut d: Dice, m: Mix) -> Piece {
+  if d.kept_piece(m, 'c') is .Some(piece) { return move piece }
+  .Value(d.scalar())
+}
+
+fn list_of(move items: Vec<stellar.xdr.ScVal>) -> stellar.xdr.ScVal { .Vec(.Some(move items)) }
+
+/// Puts something else into a list, now and then.
+fn Dice.spoil_list(mut d: Dice, mut items: Vec<stellar.xdr.ScVal>, percent: u64) {
+  if items.is_empty() || !d.often(percent) { return }
+  match d.below(3) {
+    0 => { let _ = try items.pop() },
+    1 => items.push(items[0].clone()),
+    _ => items[d.below(items.len())] = d.value(1),
+  }
+}
+
+fn Dice.sum_pieces(mut d: Dice, letter: u8) -> Vec<Piece> {
+  let n = if d.often(3) { 0 } else { 1 + d.below(5) }
+  let points: Vec<stellar.xdr.ScVal> = [.Bytes(d.any_point(letter)) for _ in 0..n]
+  let scalars: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
+  d.spoil_list(mut points, 4)
+  d.spoil_list(mut scalars, 4)
+  [.Value(list_of(move points)), .Value(list_of(move scalars))]
+}
+
+// a point of the second curve of BN254 that is not in the group, with 1 for x
+const BN_STRAY_A: [u64; 6] = [0xab4b_871c_0531_f1bb, 0xaadd_70e5_2c98_30e9, 0xf8e2_728f_db82_5a51, 0x2869_111d_5381_f072, 0, 0]
+const BN_STRAY_B: [u64; 6] = [0x1b7f_8da8_2de0_48a4, 0x998c_7f79_0cb4_d751, 0x3684_6e70_a193_4187, 0x0d12_7195_3ed9_ea08, 0, 0]
+
+fn bn_stray() -> stellar.curves.Spot<stellar.curves.Two<stellar.curves.BnBase>> {
+  .At {
+    x: stellar.curves.Two { a: stellar.curves.Element.from_u64(1), b: stellar.curves.Element.from_u64(0) },
+    y: stellar.curves.Two { a: stellar.curves.Element.from_words(BN_STRAY_A), b: stellar.curves.Element.from_words(BN_STRAY_B) },
+  }
+}
+
+fn Dice.bn_second(mut d: Dice, times: [u64; 6]) -> Vec<u8> {
+  let start = if d.often(2) { bn_stray() } else { stellar.curves.bn_second_start() }
+  point_bytes(multiple_of(move start, times), false, 128)
+}
+
+/// Pairs of points for which the product of all pairings is 1, most of the time.
+fn Dice.pairing_pieces(mut d: Dice, is_bls: bool) -> Vec<Piece> {
+  if is_bls {
+    let (first, second) = d.pairs_of_multiples<stellar.curves.BlsScalar>()
+    return d.pairs_piece([bls_first(x) for x in first], [bls_second(x) for x in second], 48)
+  }
+  let (first, second) = d.pairs_of_multiples<stellar.curves.BnScalar>()
+  d.pairs_piece([bn_first(x) for x in first], [d.bn_second(x) for x in second], 32)
+}
+
+fn Dice.pairs_piece(mut d: Dice, move first: Vec<Vec<u8>>, move second: Vec<Vec<u8>>, width: u64) -> Vec<Piece> {
+  let lists: Vec<Vec<stellar.xdr.ScVal>> = []
+  for side in [first, second] {
+    let list: Vec<stellar.xdr.ScVal> = []
+    for point in side {
+      let bytes = point.clone()
+      if d.often(2) { d.spoil_point(mut bytes, width) }
+      list.push(.Bytes(move bytes))
+    }
+    d.spoil_list(mut list, 3)
+    lists.push(move list)
+  }
+  if d.often(2) { return [.Value(.Vec(.Some([]))), .Value(.Vec(.Some([])))] }
+  [.Value(list_of(lists[0].clone())), .Value(list_of(lists[1].clone()))]
+}
+
+fn Dice.pairs_of_multiples<P: stellar.curves.Prime>(mut d: Dice) -> (Vec<[u64; 6]>, Vec<[u64; 6]>) {
+  let (first, second): (Vec<[u64; 6]>, Vec<[u64; 6]>) = ([], [])
+  let sum = stellar.curves.Element<P>.zero()
+  for _ in 0..d.below(4) {
+    let (a, b) = (stellar.curves.Element.from_words<P>(d.multiple()), stellar.curves.Element.from_words<P>(d.multiple()))
+    first.push(a.to_words())
+    second.push(b.to_words())
+    sum = sum.plus(a.times(b))
+  }
+  if first.is_empty() || d.often(75) {
+    let by = stellar.curves.Element.from_u64<P>(1 + d.below(1_000))
+    first.push(sum.negated().times(by.inverted()).to_words())
+    second.push(by.to_words())
+  }
+  (first, second)
+}
+
+fn Dice.poseidon_pieces(mut d: Dice, is_first: bool) -> Vec<Piece> {
+  let n = if d.often(90) { [1u64, 2, 2, 3, 3, 3, 4, 4][d.below(8)] } else { [0u64, 5, 8, 12, 16, 20, 24][d.below(7)] }
+  if !is_first && n == 1 && d.often(90) { n = 2 }
+  let (outer, inner) = if n > 4 { (2 * d.below(2), d.below(3)) } else { (2 * d.below(5), d.below(if d.often(5) { 57 } else { 6 })) }
+  let input: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
+  let mixer: Vec<stellar.xdr.ScVal> = if is_first { [d.scalar_row(n) for _ in 0..n] } else { [d.scalar() for _ in 0..n] }
+  let constants: Vec<stellar.xdr.ScVal> = [d.scalar_row(n) for _ in 0..outer + inner]
+  d.spoil_list(mut input, 2)
+  d.spoil_list(mut mixer, 2)
+  d.spoil_list(mut constants, 2)
+  let numbers: [u64; 4] = [n, 5, outer, inner]
+  if d.often(4) { numbers[d.below(4)] = if d.often(50) { d.below(8) } else { d.number() & 0xffff_ffff } }
+  if d.often(1) {
+    // more rounds than there are numbers for them
+    numbers[2] = 0xffff_fffe
+    numbers[3] = 2 + d.below(3)
+  }
+  let name = if d.often(50) { "BLS12_381" } else { "BN254" }
+  let pieces: Vec<Piece> = [.Value(list_of(move input)), d.field_name(name)]
+  for x in numbers { pieces.push(.Plain(x << 32 | 4)) }
+  pieces.push(.Value(list_of(move mixer)))
+  pieces.push(.Value(list_of(move constants)))
+  pieces
+}
+
+fn Dice.scalar_row(mut d: Dice, n: u64) -> stellar.xdr.ScVal {
+  let items: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
+  if d.below(200) == 0 { return list_of([]) }
+  if d.below(200) == 0 { d.spoil_list(mut items, 100) }
+  list_of(move items)
+}
+
+fn Dice.field_name(mut d: Dice, name: str) -> Piece {
+  if d.often(3) { return .Value(.Symbol(d.symbol())) }
+  if d.often(20) { .Name(std.bytes.of_str(name)) } else { .Value(.Symbol(std.bytes.of_str(name))) }
+}
+
+fn Dice.signature_pieces(mut d: Dice, kind: stellar.lattice.Kind) -> Vec<Piece> {
+  let signer = stellar.lattice.Signer.new(kind, d.hash())
+  let n = d.length()
+  let message = d.bytes(n)
+  let context = d.bytes(if d.often(60) { 0 } else if d.often(80) { d.below(40) } else { 253 + d.below(3) })
+  let signature = signer.sign(message, context)
+  let key = signer.key.clone()
+  if d.often(25) {
+    match d.below(10) {
+      0 | 1 => d.flip(mut key),
+      2 => d.flip(mut signature),
+      3 => {
+        // the hints are at the end
+        let at = signature.len() - 1 - d.below(kind.rows + kind.hints)
+        signature[at] = d.below(80).to_u8()
+      },
+      4 => {
+        // a large number in the answer
+        let at = kind.hash + d.below(kind.columns * kind.bits * 32)
+        for i in at..std.num.min(at + 3, signature.len()) { signature[i] = if d.often(50) { 0 } else { 255 } }
+      },
+      5 => d.flip(mut message),
+      6 => if d.often(50) { context.push(0) } else { context = d.bytes(256) },
+      7 => if d.often(50) { key.push(0) } else { let _ = try key.pop() },
+      8 => if d.often(50) { signature.push(0) } else { let _ = try signature.pop() },
+      _ => message = context.clone(),
+    }
+  }
+  [.Bytes(move key), .Bytes(move message), .Bytes(move signature), .Bytes(move context)]
+}

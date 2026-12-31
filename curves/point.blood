@@ -1,0 +1,98 @@
+namespace stellar.curves
+
+/// A point of a curve y^2 = x^3 + b, or the point at infinity.
+pub enum Spot<F> {
+  Infinity
+  At { x: F, y: F }
+}
+
+/// The same with (x / z^2, y / z^3) for a point, which can be added without a division.
+/// The point at infinity has a z of 0.
+pub struct Point<F> { priv x: F, priv y: F, priv z: F }
+
+pub fn Spot.is_on<F: Field>(p: Spot<F>, b: F) -> bool {
+  match p {
+    .Infinity => true,
+    .At { x, y } => y.squared().is_same(x.squared().times(x).plus(b)),
+  }
+}
+
+pub fn Point.infinity<F: Field>() -> Point<F> { Point { x: F.one(), y: F.one(), z: F.zero() } }
+
+pub fn Point.of<F: Field>(p: Spot<F>) -> Point<F> {
+  match p {
+    .Infinity => Point.infinity(),
+    .At { x, y } => Point { x: x.again(), y: y.again(), z: F.one() },
+  }
+}
+
+pub fn Point.spot<F: Field>(p: Point<F>) -> Spot<F> {
+  if p.z.is_zero() { return .Infinity }
+  let inverse = p.z.inverted()
+  let square = inverse.squared()
+  .At { x: p.x.times(square), y: p.y.times(square).times(inverse) }
+}
+
+fn Point.again<F: Field>(p: Point<F>) -> Point<F> { Point { x: p.x.again(), y: p.y.again(), z: p.z.again() } }
+
+fn Spot.again<F: Field>(p: Spot<F>) -> Spot<F> {
+  match p {
+    .Infinity => .Infinity,
+    .At { x, y } => .At { x: x.again(), y: y.again() },
+  }
+}
+
+pub fn Point.is_infinity<F: Field>(p: Point<F>) -> bool { p.z.is_zero() }
+
+pub fn Point.negated<F: Field>(p: Point<F>) -> Point<F> { Point { x: p.x.again(), y: p.y.negated(), z: p.z.again() } }
+
+pub fn Point.twice<F: Field>(p: Point<F>) -> Point<F> {
+  let a = p.x.squared()
+  let b = p.y.squared()
+  let c = b.squared()
+  let d = doubled(p.x.plus(b).squared().minus(a).minus(c))
+  let e = doubled(a).plus(a)
+  let x = e.squared().minus(doubled(d))
+  let y = e.times(d.minus(x)).minus(doubled(doubled(doubled(c))))
+  Point { x, y, z: doubled(p.y.times(p.z)) }
+}
+
+pub fn Point.plus<F: Field>(p: Point<F>, q: Point<F>) -> Point<F> {
+  if p.z.is_zero() { return q.again() }
+  if q.z.is_zero() { return p.again() }
+  let (pz, qz) = (p.z.squared(), q.z.squared())
+  let (px, qx) = (p.x.times(qz), q.x.times(pz))
+  let (py, qy) = (p.y.times(qz).times(q.z), q.y.times(pz).times(p.z))
+  let h = qx.minus(px)
+  let r = qy.minus(py)
+  if h.is_zero() { return if r.is_zero() { p.twice() } else { Point.infinity() } }
+  let square = h.squared()
+  let cube = square.times(h)
+  let v = px.times(square)
+  let x = r.squared().minus(cube).minus(doubled(v))
+  let y = r.times(v.minus(x)).minus(py.times(cube))
+  Point { x, y, z: p.z.times(q.z).times(h) }
+}
+
+/// The sum of all points, each multiplied with its own number. The numbers have their lowest word first.
+pub fn sum_of<F: Field>(points: [Spot<F>], numbers: [[u64; 6]], size: u64) -> Point<F> {
+  let tables: Vec<Vec<Point<F>>> = Vec.with_capacity(points.len())
+  for p in points {
+    let first = Point.of(p)
+    let table: Vec<Point<F>> = [first.again()]
+    for i in 1..15u64 { table.push(table[i - 1].plus(first)) }
+    tables.push(move table)
+  }
+  let out: Point<F> = Point.infinity()
+  for i in 0..size * 16 {
+    let at = size * 16 - 1 - i
+    for _ in 0..4 { out = out.twice() }
+    for k in 0..points.len() {
+      let digit = numbers[k][at / 16] >> at % 16 * 4 & 15
+      if digit != 0 { out = out.plus(tables[k][digit - 1]) }
+    }
+  }
+  out
+}
+
+fn Spot.times_words<F: Field>(p: Spot<F>, number: [u64; 6]) -> Point<F> { sum_of([p.again()], [number], WORDS) }

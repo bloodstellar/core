@@ -30,6 +30,8 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own |
 | `stellar.engine` | Runs WebAssembly, and counts its work as the network does |
 | `stellar.machine` | Runs contracts without the official host. It is new: only calls of protocol 30, without contracts of assets, cryptography or making new contracts, and nothing uses it unless you ask for it |
+| `stellar.curves` | Points, pairings and scalars of BLS12-381 and BN254, to check public proofs and signatures |
+| `stellar.lattice` | Checks ML-DSA signatures |
 | `stellar.scp` | The Stellar Consensus Protocol |
 | `stellar.overlay` | Handshake and messages between nodes |
 | `stellar.archive` | Checks files of the history archive |

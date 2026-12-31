@@ -125,7 +125,7 @@ fn Host.calls_since(h: Host, contract: [u8; 32]) -> Option<u64> {
 fn can_go_on(fault: Fault) -> bool {
   match fault {
     .Of(.Contract(_)) => true,
-    .Of(.Storage(.ExceededLimit)) | .Of(.Budget(.ExceededLimit)) | .Unable(_) => false,
+    .Of(.Storage(.ExceededLimit)) | .Of(.Budget(.ExceededLimit)) => false,
     .Of(error) => !is_internal(error),
   }
 }

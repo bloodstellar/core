@@ -23,7 +23,7 @@ pub fn Shop.forget(mut shop: Shop, name: stellar.apply.Name) { let _ = shop.read
 
 pub enum Answer {
   Done(stellar.apply.Ran)
-  /// The call needs something that is not built yet.
+  /// The machine does not know the version of the protocol.
   Unable(str)
 }
 
@@ -73,12 +73,9 @@ pub fn call(
     },
   }
   let yield = job.run(shop, sizes, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
-    fault => match fault {
-      .Unable(gap) => return .Unable(gap.show()),
-      .Of(error) => {
-        let end: stellar.apply.End = if is_internal(error) { .Broken(words(error)) } else { .Failed(words(error)) }
-        return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
-      },
+    Fault.Of(error) => {
+      let end: stellar.apply.End = if is_internal(error) { .Broken(words(error)) } else { .Failed(words(error)) }
+      return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
     },
   }
   .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak })

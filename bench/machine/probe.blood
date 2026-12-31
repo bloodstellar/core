@@ -45,6 +45,8 @@ struct Probe {
   // what is called one after the other, for someone who looks for a mistake
   steps: Vec<str> = []
   count: u64 = 0
+  // bytes that the contract makes objects from
+  pieces: Vec<u8> = []
 }
 
 // the types of its functions, by their arguments
@@ -230,8 +232,16 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   if odd == 4 || odd == 5 { section(mut file, 9, [1, 0, 0x41, odd.to_u8() - 4, 0x0B, 1, 0]) }
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
   let data: Vec<u8> = if odd == 6 { [1, 0, 0x41, 0xF6, 0xFF, 3, 0x0B] } else { [1, 0, 0x41, 0, 0x0B] }
+  if !p.pieces.is_empty() { data[0] = 2 }
   leb(mut data, start.len())
   put(mut data, start)
+  if !p.pieces.is_empty() {
+    put(mut data, [0, 0x41])
+    sleb(mut data, PIECES_AT.to_i64())
+    data.push(0x0B)
+    leb(mut data, p.pieces.len())
+    put(mut data, p.pieces)
+  }
   section(mut file, 11, data)
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")

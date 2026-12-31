@@ -125,7 +125,9 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     function_name: std.bytes.of_str(name),
     args,
   })
-  d.finish(net, move entries, ask, [], [code], if is_mix { steps } else { [] }, 8_000_000)?
+  // counting with points takes much more than all else
+  let most: u32 = if is_mix && has_points(steps) && d.often(97) { 400_000_000 } else { 8_000_000 }
+  d.finish(net, move entries, ask, [], [code], if is_mix { steps } else { [] }, most)?
 }
 
 /// Makes a call out of what is asked for and what the ledger has.
@@ -195,6 +197,11 @@ fn Dice.finish(
   }
 }
 
+fn has_points(steps: Vec<str>) -> bool {
+  for step in steps { if step.starts_with("c.") { return true } }
+  false
+}
+
 /// Another network, that keeps things for another time and has other prices.
 fn Dice.change_terms(mut d: Dice, mut terms: stellar.apply.Terms) {
   let s = terms.settings.archival
@@ -224,9 +231,10 @@ fn Dice.fee(mut d: Dice) -> i64 {
 fn Dice.change_prices(mut d: Dice, wire: [u8]) -> Vec<u8> {
   let out: Vec<u8> = wire.to_vec()
   // every price is three numbers of 4, 8 and 8 bytes
-  for _ in 0..d.below(12) {
-    let at = 4 + d.below(45) * 20
-    let (base, slope) = if d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
+  let is_all = d.often(20)
+  for _ in 0..if is_all { 4 * KINDS } else { d.below(12) } {
+    let at = 4 + d.below(KINDS) * 20
+    let (base, slope) = if !is_all && d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
     let entry: Vec<u8> = []
     stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: base.to_i64(), linear_term: slope.to_i64() }, mut entry)
     let _ = std.slice.copy_from(mut out.slice_mut(at, at + 20), entry)

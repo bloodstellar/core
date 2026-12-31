@@ -29,7 +29,7 @@ const START: u64 = 33
 const CURVE_KEY: u64 = 43
 const CURVE_CHECK: u64 = 44
 // those above are never used here
-const KINDS: u64 = 45
+const KINDS: u64 = 95
 
 /// How deep a call may go into itself or into a value.
 const MOST_DEPTH: u32 = 100

@@ -49,6 +49,7 @@ fn stands_for(letter: u8, wanted: u8) -> bool {
     'W' => letter == 'W' || letter == '0',
     'c' => letter == 'c' || letter == '6',
     'd' => letter == 'd' || letter == '7',
+    '8' => letter == '8' || is_point(letter),
     _ => letter == wanted,
   }
 }
@@ -100,7 +101,7 @@ fn Dice.keep(mut _d: Dice, mut m: Mix, letter: u8) {
 }
 
 fn Dice.call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64, depth: u64) {
-  for letter in std.bytes.of_str(HOST[f].2) { d.argument(mut m, mut p, letter, depth) }
+  if d.often(4) || !d.fitting_call(mut m, mut p, f) { for letter in std.bytes.of_str(HOST[f].2) { d.argument(mut m, mut p, letter, depth) } }
   m.body.push(0x10)
   leb(mut m.body, p.import(f))
   p.steps.push("${HOST[f].0}.${HOST[f].1}")
