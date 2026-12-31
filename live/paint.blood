@@ -1,0 +1,90 @@
+namespace stellar.live
+
+/// How the terminal shows an ink. The two colors are from the middle of the scale, so that
+/// they can be read on black and on white.
+@derive(Copy, Eq, Show)
+pub enum Colors { None, Many }
+
+/// Puts pictures on a terminal, and writes only what is not there yet.
+pub struct Painter {
+  priv colors: Colors
+  priv shown: Frame
+}
+
+const RESET: str = "\x1b[0m"
+
+pub fn Painter.new(colors: Colors) -> Painter { Painter { colors, shown: Frame.new(0, 0) } }
+
+/// Begins a screen of its own, without a cursor and without line breaks at the edge.
+pub fn Painter.enter() -> str { "\x1b[?1049h\x1b[?25l\x1b[?7l" }
+
+/// Undoes `enter`, and an update that was cut off.
+pub fn Painter.leave() -> str { "\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l" }
+
+/// What to write so that `frame` is on the screen. It is empty if that is so already.
+pub fn Painter.paint(mut p: Painter, move frame: Frame) -> Vec<u8> {
+  let out: Vec<u8> = []
+  let fresh = frame.width != p.shown.width || frame.height != p.shown.height
+  if fresh {
+    out.push_bytes("\x1b[0m\x1b[2J")
+    p.shown = Frame.new(frame.width, frame.height)
+  }
+  let ink: Ink = .Plain
+  for row in 0..frame.height {
+    let column: u64 = 0
+    while column < frame.width {
+      if p.same(frame, row, column) {
+        column += 1
+        continue
+      }
+      out.push_bytes("\x1b[${row + 1};${column + 1}H")
+      // a few unchanged characters are shorter than another jump
+      let end = column + 1
+      let look = end
+      while look < frame.width && look < end + 6 {
+        if !p.same(frame, row, look) { end = look + 1 }
+        look += 1
+      }
+      for i in row * frame.width + column..row * frame.width + end {
+        if frame.inks[i] != ink {
+          ink = frame.inks[i]
+          out.push_bytes(p.code(ink))
+        }
+        out.push(frame.text[i])
+      }
+      column = end
+    }
+  }
+  if ink != .Plain { out.push_bytes(RESET) }
+  p.shown = move frame
+  if out.is_empty() { return out }
+  // terminals that know this show the change at once, and others ignore it
+  let whole: Vec<u8> = []
+  whole.push_bytes("\x1b[?2026h")
+  whole.push_bytes(out)
+  whole.push_bytes("\x1b[?2026l")
+  whole
+}
+
+fn Painter.same(p: Painter, frame: Frame, row: u64, column: u64) -> bool {
+  let i = row * frame.width + column
+  frame.text[i] == p.shown.text[i] && (frame.inks[i] == p.shown.inks[i] || frame.text[i] == ' ' && frame.inks[i] != .Notice && p.shown.inks[i] != .Notice)
+}
+
+fn Painter.code(p: Painter, ink: Ink) -> str {
+  match (ink, p.colors) {
+    (.Plain, _) => RESET,
+    (.Strong, _) => "\x1b[0;1m",
+    (.Notice, _) => "\x1b[0;7m",
+    (.Faint, .Many) => "\x1b[0;38;5;243m",
+    (.Waiting, .Many) => "\x1b[0;38;5;166m",
+    (.WaitingStrong, .Many) => "\x1b[0;1;38;5;166m",
+    (.Settled, .Many) => "\x1b[0;38;5;32m",
+    (.SettledStrong, .Many) => "\x1b[0;1;38;5;32m",
+    (.Faint, .None) => RESET,
+    (.Waiting, .None) => RESET,
+    (.Settled, .None) => RESET,
+    (.WaitingStrong, .None) => "\x1b[0;1m",
+    (.SettledStrong, .None) => "\x1b[0;1m",
+  }
+}

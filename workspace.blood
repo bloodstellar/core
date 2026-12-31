@@ -1,5 +1,5 @@
 Workspace {
-  members: ["xdr", "strkey", "values", "tx", "ledger", "rpc", "scp", "overlay", "watch", "archive", "state", "buckets", "apply", "host", "engine", "curves", "lattice", "machine", "bench/blood", "bench/scp", "bench/archive", "bench/apply", "bench/town", "bench/engine", "bench/machine"]
+  members: ["xdr", "strkey", "values", "tx", "ledger", "rpc", "scp", "overlay", "live", "view", "watch", "archive", "state", "buckets", "apply", "host", "engine", "curves", "lattice", "machine", "bench/blood", "bench/live", "bench/scp", "bench/archive", "bench/apply", "bench/town", "bench/engine", "bench/machine"]
   toolchain: "0.0.28"
   grants: [
     Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }

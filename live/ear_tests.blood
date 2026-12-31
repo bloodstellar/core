@@ -1,0 +1,338 @@
+namespace stellar.live
+
+fn someone(name: str) -> stellar.tx.Key { stellar.tx.Key { secret: std.crypto.sha256(name) } }
+
+// three organisations of three, two of each in two of them
+fn town() -> stellar.xdr.ScpQuorumSet {
+  let inner_sets: Vec<stellar.xdr.ScpQuorumSet> = []
+  for i in 0u64..3 {
+    let validators: Vec<stellar.xdr.PublicKey> = [someone("${i * 3}").id(), someone("${i * 3 + 1}").id(), someone("${i * 3 + 2}").id()]
+    inner_sets.push(stellar.xdr.ScpQuorumSet { threshold: 2, validators, inner_sets: [] })
+  }
+  stellar.xdr.ScpQuorumSet { threshold: 2, validators: [], inner_sets }
+}
+
+fn listener() -> Ear {
+  let ear = Ear.new(Network.Testnet.id(), town(), std.crypto.SipKey.from_bytes([7; 16]))
+  ear.greet()
+  ear.replies.clear()
+  ear
+}
+
+fn payment(from: str, units: i64) -> stellar.xdr.TransactionEnvelope {
+  let source = someone(from)
+  let tx = stellar.xdr.Transaction {
+    source_account: .Ed25519(source.public()),
+    fee: 100,
+    seq_num: 1,
+    cond: .None,
+    memo: .None,
+    operations: [stellar.xdr.Operation {
+      source_account: .None,
+      body: .Payment(stellar.xdr.PaymentOp { destination: .Ed25519(someone("shop").public()), asset: .Native, amount: units }),
+    }],
+    ext: .V0,
+  }
+  .Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] })
+}
+
+fn set_of(txs: Vec<stellar.xdr.TransactionEnvelope>) -> stellar.xdr.GeneralizedTransactionSet {
+  .V1(stellar.xdr.TransactionSetV1 {
+    previous_ledger_hash: [1; 32],
+    phases: [.V0([.TxsetCompTxsMaybeDiscountedFee(stellar.xdr.TxSetComponentTxsMaybeDiscountedFee { base_fee: .None, txs: txs.clone() })])],
+  })
+}
+
+// what peers advertise a transaction with
+fn advertised(envelope: stellar.xdr.TransactionEnvelope) -> [u8; 32] {
+  let bytes: Vec<u8> = []
+  stellar.xdr.TransactionEnvelope.write(envelope, mut bytes) ?? ()
+  std.crypto.sha256(bytes)
+}
+
+fn hash_of(set: stellar.xdr.GeneralizedTransactionSet) -> [u8; 32] {
+  let bytes: Vec<u8> = []
+  stellar.xdr.GeneralizedTransactionSet.write(set, mut bytes) ?? ()
+  std.crypto.sha256(bytes)
+}
+
+fn value(set: [u8; 32], ext: stellar.xdr.StellarValueExt) -> Vec<u8> {
+  let bytes: Vec<u8> = []
+  stellar.xdr.StellarValue.write(stellar.xdr.StellarValue { tx_set_hash: set, close_time: 1000, upgrades: [], ext: ext.clone() }, mut bytes) ?? ()
+  bytes
+}
+
+fn final_vote(who: str, slot: u64, value: Vec<u8>) -> stellar.xdr.StellarMessage {
+  let node = someone(who)
+  let statement = stellar.xdr.ScpStatement {
+    node_id: node.id(),
+    slot_index: slot,
+    pledges: .Externalize(stellar.xdr.ScpStatementExternalize {
+      commit: stellar.xdr.ScpBallot { counter: 1, value: value.clone() },
+      n_h: 1,
+      commit_quorum_set_hash: [0; 32],
+    }),
+  }
+  let bytes: Vec<u8> = []
+  bytes.push_bytes(Network.Testnet.id())
+  bytes.push_u32_be(ENVELOPE_TYPE_SCP)
+  stellar.xdr.ScpStatement.write(statement, mut bytes) ?? ()
+  .ScpMessage(stellar.xdr.ScpEnvelope { statement, signature: std.crypto.ed25519_sign_bytes(node.secret, bytes).to_vec() })
+}
+
+fn agree(mut ear: Ear, slot: u64, value: Vec<u8>, at: u64) {
+  for who in ["0", "1", "3", "4"] { ear.hear(final_vote(who, slot, value), 200, at) }
+}
+
+fn closed(mut ear: Ear) -> Vec<Ledger> {
+  let found: Vec<Ledger> = []
+  while ear.news.pop_front() is .Some(news) {
+    if news is .Closed(ledger) { found.push(ledger.clone()) }
+  }
+  found
+}
+
+test "a transaction that the peer has is asked for once, and told once" {
+  let ear = listener()
+  let envelope = payment("anna", 125_000_000)
+  let id = stellar.tx.hash(Network.Testnet.id(), envelope)?
+  let advert: stellar.xdr.StellarMessage = .FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [advertised(envelope)] })
+  ear.hear(advert, 40, 1)
+  // the peer has not said yet that it takes questions
+  assert ear.replies.is_empty()
+  ear.hear(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: 5, num_bytes: 1000 }), 12, 2)
+  let .Some(.FloodDemand(demand)) = ear.replies.pop_front() else { assert false; return }
+  assert demand.tx_hashes == [advertised(envelope)]
+  ear.hear(advert, 40, 3)
+  assert ear.replies.is_empty()
+
+  ear.hear(.Transaction(envelope.clone()), 200, 4)
+  ear.hear(.Transaction(envelope), 200, 5)
+  let .Some(.Waiting(tx)) = ear.news.pop_front() else { assert false; return }
+  assert tx.hash == id
+  assert tx.at == 4
+  assert tx.source == stellar.strkey.show(.Account(someone("anna").public()))
+  assert ear.news.is_empty()
+}
+
+test "a transaction with other signatures is the same one" {
+  let ear = listener()
+  ear.hear(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: 5, num_bytes: 1000 }), 12, 1)
+  let bare = payment("anna", 1)
+  let .Tx(signed) = bare.clone() else { assert false; return }
+  signed.signatures.push(someone("anna").sign([0; 32]))
+  let other: stellar.xdr.TransactionEnvelope = .Tx(signed)
+  ear.hear(.FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [advertised(bare), advertised(other)] }), 72, 2)
+  ear.hear(.Transaction(bare), 200, 3)
+  ear.hear(.Transaction(other), 280, 4)
+  assert ear.news.len() == 1
+}
+
+test "a transaction that nobody asked for is no news" {
+  let ear = listener()
+  ear.hear(.Transaction(payment("anna", 1)), 200, 1)
+  assert ear.news.is_empty()
+}
+
+test "a ledger closes when enough validators are final about one value, and not before" {
+  let ear = listener()
+  let set = set_of([payment("anna", 1), payment("ben", 2)])
+  let value = value(hash_of(set), .Basic)
+  // a stranger, one of each organisation, and another value
+  for who in ["9", "0", "3", "6"] { ear.hear(final_vote(who, 50, value), 200, 10) }
+  ear.hear(final_vote("1", 50, [1, 2, 3]), 200, 11)
+  ear.hear(final_vote("4", 50, value), 200, 12)
+  assert ear.replies.is_empty()
+  // this one would do, if its signature were right
+  let .ScpMessage(forged) = final_vote("7", 50, value) else { assert false; return }
+  forged.signature[0] = forged.signature[0] ^ 1
+  ear.hear(.ScpMessage(forged), 200, 13)
+  assert ear.replies.is_empty()
+  let last: Option<News> = .None
+  while ear.news.pop_front() is .Some(news) { last = .Some(news) }
+  let .Some(.Voted(vote)) = last else { assert false; return }
+  assert !vote.good
+  assert vote.stage == "externalize"
+
+  ear.hear(final_vote("7", 50, value), 200, 14)
+  let .Some(.GetTxSet(asked)) = ear.replies.pop_front() else { assert false; return }
+  assert asked == hash_of(set)
+  assert closed(mut ear).is_empty()
+
+  // a set that nobody signed changes nothing
+  ear.hear(.GeneralizedTxSet(set_of([payment("eve", 1)])), 500, 15)
+  assert closed(mut ear).is_empty()
+
+  ear.hear(.GeneralizedTxSet(set.clone()), 500, 16)
+  let ledgers = closed(mut ear)
+  assert ledgers.len() == 1
+  assert ledgers[0].sequence == 50
+  assert ledgers[0].close_time == 1000
+  assert ledgers[0].at == 14
+  assert ledgers[0].transactions.len() == 2
+  assert ledgers[0].waited == 0
+
+  // neither the set nor more votes close it again
+  ear.hear(.GeneralizedTxSet(set), 500, 17)
+  agree(mut ear, 50, value, 18)
+  assert closed(mut ear).is_empty()
+}
+
+test "only transactions that were heard before the agreement count as waiting" {
+  let ear = listener()
+  ear.hear(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: 5, num_bytes: 1000 }), 12, 1)
+  let early = payment("anna", 1)
+  let late = payment("ben", 2)
+  ear.hear(.FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [advertised(early), advertised(late)] }), 72, 2)
+  ear.hear(.Transaction(early.clone()), 200, 3)
+  let set = set_of([early, late.clone(), payment("carl", 3)])
+  agree(mut ear, 9, value(hash_of(set), .Basic), 5)
+  ear.hear(.Transaction(late), 200, 6)
+  ear.hear(.GeneralizedTxSet(set), 500, 7)
+  let ledgers = closed(mut ear)
+  assert ledgers[0].waited == 1
+  assert ledgers[0].transactions[0].at == 3
+  assert ledgers[0].transactions[1].at == 5
+  assert ledgers[0].transactions[2].at == 5
+}
+
+test "a ledger that was agreed to be empty needs no set" {
+  let ear = listener()
+  let signature = stellar.xdr.LedgerCloseValueSignature { node_id: someone("0").id(), signature: [] }
+  let proposed = stellar.xdr.StellarValueProposedValue {
+    tx_set_hash: [3; 32],
+    previous_ledger_hash: [4; 32],
+    previous_ledger_version: 30,
+    lc_value_signature: signature,
+  }
+  agree(mut ear, 7, value([0; 32], .EmptyTxSet(proposed)), 5)
+  assert ear.replies.is_empty()
+  let ledgers = closed(mut ear)
+  assert ledgers.len() == 1
+  assert ledgers[0].transactions.is_empty()
+}
+
+test "a set that does not come is asked for again, by and by not any more, and anew from the next peer" {
+  let ear = listener()
+  let set = set_of([payment("anna", 1)])
+  agree(mut ear, 7, value(hash_of(set), .Basic), 5)
+  let asked: u64 = 0
+  for i in 0u64..100 {
+    while ear.replies.pop_front() is .Some(message) {
+      if message is .GetTxSet(_) { asked += 1 }
+    }
+    if i < 3 { ear.tick(5 + i * ASK_AGAIN) }
+  }
+  assert asked == 3
+
+  ear.greet()
+  let .Some(.SendMoreExtended(_)) = ear.replies.pop_front() else { assert false; return }
+  let .Some(.GetScpState(from)) = ear.replies.pop_front() else { assert false; return }
+  assert from == 8
+  for i in 1u64..100 { ear.tick(i * ASK_AGAIN) }
+  assert ear.replies.len() == MOST_TRIES.to_u64()
+  ear.hear(.GeneralizedTxSet(set), 500, 7)
+  assert closed(mut ear).is_empty()
+}
+
+test "the peer gets back what it used up" {
+  let ear = listener()
+  let nothing: stellar.xdr.StellarMessage = .FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [] })
+  for _ in 0..REFILL_MESSAGES - 1 { ear.hear(nothing, 10, 1) }
+  // answers to our own questions are not part of it
+  ear.hear(.GeneralizedTxSet(set_of([])), 5000, 1)
+  assert ear.replies.is_empty()
+  ear.hear(nothing, 10, 1)
+  let .Some(.SendMoreExtended(more)) = ear.replies.pop_front() else { assert false; return }
+  assert more.num_messages == REFILL_MESSAGES
+  assert more.num_bytes == 10 * REFILL_MESSAGES
+  ear.hear(nothing, REFILL_BYTES.to_u64(), 1)
+  let .Some(.SendMoreExtended(big)) = ear.replies.pop_front() else { assert false; return }
+  assert big.num_messages == 1
+}
+
+test "a peer that asks us hears at once that we have nothing" {
+  let ear = listener()
+  ear.hear(.GetTxSet([5; 32]), 36, 1)
+  let .Some(.DontHave(answer)) = ear.replies.pop_front() else { assert false; return }
+  assert answer.req_hash == [5; 32]
+}
+
+test "what is remembered has bounds" {
+  let ear = listener()
+  for i in 0u64..150 {
+    let hashes: Vec<[u8; 32]> = []
+    for j in 0u64..1000 { hashes.push(std.crypto.sha256("$i $j")) }
+    ear.wanted.clear()
+    ear.hear(.FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: hashes }), 32_000, 1)
+  }
+  assert ear.young.len() + ear.old.len() <= 2 * MOST_KNOWN
+  for i in 0u64..10 {
+    let hashes: Vec<[u8; 32]> = []
+    for j in 0u64..1000 { hashes.push(std.crypto.sha256("more $i $j")) }
+    ear.hear(.FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: hashes }), 32_000, 1)
+  }
+  assert ear.wanted.len() == MOST_WANTED
+  for slot in 1u64..100 { ear.hear(final_vote("0", slot, [1]), 200, 1) }
+  assert ear.slots.len() == MOST_SLOTS
+}
+
+test "a vote about a ledger that is far off or long past does no harm" {
+  let ear = listener()
+  ear.hear(final_vote("9", std.u64.MAX, [1]), 200, 1)
+  ear.hear(final_vote("0", std.u64.MAX, [1]), 200, 1)
+  agree(mut ear, 1000, value([3; 32], .Basic), 2)
+  let slots = ear.slots.len()
+  ear.hear(final_vote("0", 1000 - LEDGERS_BACK, [1]), 200, 3)
+  assert ear.slots.len() == slots
+  ear.hear(final_vote("0", 1001 - LEDGERS_BACK, [1]), 200, 3)
+  assert ear.slots.len() == slots + 1
+}
+
+test "the validators of mainnet are ten organisations of three" {
+  let set = trusted(.Mainnet)
+  assert set.threshold == 7
+  assert set.inner_sets.len() == 10
+  assert stellar.scp.members(set).len() == 30
+  assert stellar.scp.is_sane(set, true)
+  for inner in set.inner_sets { assert inner.threshold == 2 }
+  assert trusted(.Testnet).validators.len() == 3
+  assert trusted(.Testnet).threshold == 2
+  assert validator_name("GCGB2S2KGYARPVIA37HYZXVRM2YZUEXA6S33ZU5BUDC6THSB62LZSTYH") == .Some("SDF 1")
+}
+
+// all final votes about a ledger that a node passed on, and the transaction set that it gave
+const RECORDED: str = "live/testdata/ledger-66284198.xdr.gz"
+
+test "a ledger of mainnet closes with the transactions that it has" {
+  let bytes = provide { std.sys.SystemFs } { std.compress.gzip.decompress(std.sys.Fs.read(RECORDED)?, 1_000_000)? }
+  let ear = Ear.new(Network.Mainnet.id(), trusted(.Mainnet), std.crypto.SipKey.from_bytes([7; 16]))
+  let at: u64 = 0
+  let own = stellar.scp.hash(trusted(.Mainnet))?
+  let count = stellar.xdr.read_u32(bytes, mut at)?
+  assert count == 36
+  let known: u64 = 0
+  for i in 0..count {
+    let envelope = stellar.xdr.ScpEnvelope.read(bytes, mut at)?
+    let .Externalize(last) = envelope.statement.pledges else { assert false; return }
+    // the validators say themselves that they decide by the set that is trusted here
+    if last.commit_quorum_set_hash == own { known += 1 }
+    ear.hear(.ScpMessage(envelope), 200, i.to_u64())
+  }
+  assert known == 30
+  while ear.news.pop_front() is .Some(news) {
+    let .Voted(vote) = news else { assert false; return }
+    assert vote.good
+    assert vote.slot == 66_284_198
+  }
+  ear.hear(.GeneralizedTxSet(stellar.xdr.GeneralizedTransactionSet.read(bytes, mut at)?), 0, 99)
+  assert at == bytes.len()
+  let ledgers = closed(mut ear)
+  assert ledgers.len() == 1
+  assert ledgers[0].sequence == 66_284_198
+  // the count and the hashes, sorted and hashed as one text, are those that Horizon has
+  let hashes = ledgers[0].transactions.map { tx => std.enc.hex_str(tx.hash) }
+  assert hashes.len() == 182
+  hashes.sort()
+  assert std.enc.hex_str(std.crypto.sha256(std.text.join(hashes, ""))) == "34900a7514b6e52cd9b56e64f16c4351f7dab7c85835264fc4b7dc5f4596c467"
+}

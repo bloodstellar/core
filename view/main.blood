@@ -1,0 +1,82 @@
+namespace view
+
+const MOST_SECONDS: u64 = 1_000_000
+
+// a screen that waits longer for news feels stuck
+const PATIENCE: u64 = 40_000_000
+
+/// Shows a network as one of its nodes tells of it, or prints that, one line for each piece of news.
+pub fn main() needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+  let arguments = std.os.args()
+  let as_text = !arguments.is_empty() && arguments[0] == "text"
+  let at: u64 = if as_text { 1 } else { 0 }
+  let name = if arguments.len() > at { arguments[at].clone() } else { "mainnet" }
+  let network: Option<stellar.live.Network> = match name {
+    "mainnet" => .Some(.Mainnet),
+    "testnet" => .Some(.Testnet),
+    _ => .None,
+  }
+  if network is .Some(network) {
+    if !as_text {
+      show(network, name, rest(arguments, 1)) catch {
+        e => {
+          std.sys.Stdio.eprintln("the terminal does not work: $e")
+          std.sys.Process.exit(1)
+        },
+      }
+      return
+    }
+    let seconds = if arguments.len() > 2 { std.text.parse_u64(arguments[2]) ?? 0 } else { 60 }
+    if seconds > 0 && seconds <= MOST_SECONDS {
+      print(network, rest(arguments, 3), seconds)
+      return
+    }
+  }
+  std.sys.Stdio.eprintln("usage: live [mainnet|testnet [HOST:PORT...]]\n       live text mainnet|testnet [SECONDS [HOST:PORT...]]")
+  std.sys.Process.exit(2)
+}
+
+fn rest(arguments: Vec<str>, from: u64) -> Vec<str> { arguments.slice(std.num.min(from, arguments.len()), arguments.len()) }
+
+fn show(network: stellar.live.Network, name: str, peers: Vec<str>) needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+  let stage = stellar.live.Stage.open(name, false)?
+  defer stage.close()
+  let feed = stellar.live.Feed.open(network, peers.clone())
+  defer feed.close()
+  while stage.turn(std.perf.now_ns())? {
+    if feed.next(PATIENCE) is .Some(news) { stage.hear(news) }
+  }
+}
+
+fn print(network: stellar.live.Network, peers: Vec<str>, seconds: u64) needs { std.os.Libc, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+  let feed = stellar.live.Feed.open(network, peers.clone())
+  let end = std.perf.now_ns() + seconds * 1_000_000_000
+  loop {
+    let now = std.perf.now_ns()
+    if now >= end { break }
+    if feed.next(end - now) is .Some(news) {
+      // without a reader there is nothing left to do
+      std.sys.Stdio.write_out("${line(news)}\n") ?? break
+    }
+  }
+  feed.close()
+}
+
+// Times are milliseconds of the steady clock.
+fn line(news: stellar.live.News) -> str {
+  let now = std.perf.now_ns() / 1_000_000
+  match news {
+    .Joined(peer) => "$now joined ${peer.address} ${stellar.live.short(peer.node)} ${peer.version}",
+    .Lost(why) => "$now lost $why",
+    .Waiting(tx) => "${tx.at / 1_000_000} waiting ${std.enc.hex_str(tx.hash)} ${stellar.live.short(tx.source)} ${tx.words}",
+    .Voted(vote) => {
+      let name = stellar.live.validator_name(vote.node) ?? stellar.live.short(vote.node)
+      let mark = if vote.good { "" } else { ", but the signature is wrong" }
+      "${vote.at / 1_000_000} vote ${vote.slot} ${vote.stage} by $name$mark"
+    },
+    .Closed(ledger) => {
+      let count = ledger.transactions.len()
+      "${ledger.at / 1_000_000} closed ${ledger.sequence} with $count transactions, ${ledger.waited} of them seen waiting, close time ${ledger.close_time}, known in full at $now"
+    },
+  }
+}

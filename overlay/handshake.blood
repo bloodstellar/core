@@ -164,7 +164,7 @@ pub fn framed_len(src: [u8], at: u64, authenticated: bool) -> Option<u64> fails 
   let len = (marker & 0x7fff_ffff).to_u64()
   let limit = if authenticated { MAX_BYTES } else { MAX_UNAUTH_BYTES }
   if len == 0 || len > limit { fail .Value }
-  if at + len > src.len() { return .None }
+  if p + len > src.len() { return .None }
   .Some(len)
 }
 

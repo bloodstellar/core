@@ -1,0 +1,73 @@
+namespace stellar.live
+
+const ESCAPE: u8 = 0x1b
+const BELL: u8 = 0x07
+
+/// At most `most` printable ASCII characters of `text`. Names and phrases come from strangers,
+/// so escape codes go away whole, and what is not ASCII becomes a question mark.
+pub fn clean(text: str, most: u64) -> str {
+  let out: str = ""
+  let bytes: [u8] = text
+  let at: u64 = 0
+  while at < bytes.len() && out.len() < most {
+    let byte = bytes[at]
+    if byte == ESCAPE {
+      at = after_escape(bytes, at)
+      continue
+    }
+    if byte >= 0x20 && byte < 0x7f { out.push_byte(byte) }
+    // a longer character starts here, and its other bytes say nothing new
+    if byte >= 0xc0 { out.push_byte('?') }
+    at += 1
+  }
+  out
+}
+
+/// Where the text goes on after the escape code at `at`.
+fn after_escape(bytes: [u8], at: u64) -> u64 {
+  let next = at + 1
+  if next >= bytes.len() { return next }
+  let kind = bytes[next]
+  next += 1
+  if kind == '[' {
+    while next < bytes.len() && bytes[next] >= 0x20 && bytes[next] < 0x40 { next += 1 }
+    return if next < bytes.len() && bytes[next] >= 0x40 && bytes[next] < 0x7f { next + 1 } else { next }
+  }
+  // these carry a text of any length, up to a bell or another escape
+  if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+    while next < bytes.len() && bytes[next] != BELL && bytes[next] != ESCAPE { next += 1 }
+    return if next < bytes.len() && bytes[next] == BELL { next + 1 } else { next }
+  }
+  if kind < 0x20 || kind >= 0x7f { return next - 1 }
+  while next < bytes.len() && bytes[next - 1] >= 0x20 && bytes[next - 1] < 0x30 { next += 1 }
+  next
+}
+
+/// The two ends of an address, which is how people compare them.
+fn both_ends(address: str) -> str {
+  let whole = clean(address, 80)
+  if whole.len() <= 10 { return whole }
+  "${whole[0..4]}..${whole[whole.len() - 4..whole.len()]}"
+}
+
+/// A number with commas between the thousands.
+fn grouped(n: u64) -> str {
+  let digits = "$n"
+  let out: str = ""
+  for i in 0..digits.len() {
+    if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+    out.push(digits[i..i + 1])
+  }
+  out
+}
+
+fn counted(n: u64, one: str, many: str) -> str {
+  let word = if n == 1 { one } else { many }
+  "${grouped(n)} $word"
+}
+
+/// A short span of time in a narrow column.
+fn brief(ns: u64) -> str {
+  let seconds = ns / A_SECOND
+  if seconds < 100 { "$seconds s" } else { "${std.num.min(seconds / 60, 99)} min" }
+}

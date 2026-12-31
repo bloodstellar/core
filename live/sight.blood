@@ -1,0 +1,258 @@
+namespace stellar.live
+
+const A_SECOND: u64 = 1_000_000_000
+
+// a stranger decides how much is sent, so everything that is kept has an end
+const MOST_WISHES: u64 = 4000
+const MOST_NODES: u64 = 512
+const MOST_LEDGERS: u64 = 64
+const MOST_STRANGERS: u64 = 128
+const MOST_WORDS: u64 = 160
+
+/// Nodes forget a transaction that missed this many ledgers.
+const PATIENCE: u32 = 4
+/// A vote further ahead than this is not about anything that will close soon.
+const FAR: u64 = 10
+
+const USUAL_GAP: u64 = 5_500_000_000
+
+@derive(Copy, Eq)
+struct Name { hash: [u8; 32] }
+
+impl std.Hash for Name {
+  // it is a SHA-256 hash already
+  fn hash(v: Name) -> u64 {
+    let sum: u64 = 0
+    for i in 0..8 { sum = sum << 8 | v.hash[i].to_u64() }
+    sum
+  }
+}
+
+/// A transaction that was heard before its ledger closed.
+struct Wish {
+  name: Name
+  source: str
+  words: str
+  at: u64
+  /// When the one before it was heard.
+  before: u64
+  missed: u32
+  /// It is in the newest ledger.
+  settled: bool
+}
+
+/// A transaction that was first seen in a ledger.
+struct Stranger { source: str, words: str }
+
+@derive(Copy)
+struct Past {
+  sequence: u64
+  count: u64
+  waited: u64
+  at: u64
+  /// When it was known here, which can be a while after it closed.
+  told: u64
+  voters: u64
+}
+
+/// All that is known, one piece of news after the other.
+pub struct Sight {
+  priv network: str
+  priv made_up: bool
+  priv peer: str
+  priv trouble: str
+  priv wishes: Vec<Wish>
+  priv waiting: u64
+  priv last_heard: u64
+  /// The hashes in `wishes`, and those of the last ledgers, newest last.
+  priv known: Set<Name>
+  priv done: Vec<Set<Name>>
+  priv strangers: Vec<Stranger>
+  /// Newest last.
+  priv ledgers: Vec<Past>
+  /// The newest ledger that each node voted on.
+  priv voters: Map<str, u64>
+}
+
+/// `made_up` marks each picture as one that does not show the real network.
+pub fn Sight.new(network: str, made_up: bool) -> Sight {
+  Sight {
+    network: clean(network, 20),
+    made_up,
+    peer: "",
+    trouble: "",
+    wishes: [],
+    waiting: 0,
+    last_heard: 0,
+    known: Set.new(),
+    done: [],
+    strangers: [],
+    ledgers: [],
+    voters: Map.new(),
+  }
+}
+
+/// `now` is the time of the steady clock.
+pub fn Sight.hear(mut s: Sight, news: News, now: u64) {
+  match news {
+    .Joined(peer) => {
+      s.trouble = ""
+      s.peer = clean(peer.address, 60)
+    },
+    .Lost(why) => {
+      s.peer = ""
+      s.trouble = clean(why, MOST_WORDS)
+    },
+    .Waiting(glimpse) => s.wish(glimpse),
+    .Voted(vote) => s.vote(vote),
+    .Closed(ledger) => s.close(ledger, now),
+  }
+}
+
+fn Sight.wish(mut s: Sight, glimpse: Glimpse) {
+  let name = Name { hash: glimpse.hash }
+  // one that comes late may be in a ledger already
+  for hashes in s.done { if hashes.contains(name) { return } }
+  if !s.known.insert(name) { return }
+  if s.wishes.len() >= MOST_WISHES { s.forget_oldest() }
+  s.wishes.push(Wish {
+    name,
+    source: both_ends(glimpse.source),
+    words: words_of(glimpse),
+    at: glimpse.at,
+    before: s.last_heard,
+    missed: 0,
+    settled: false,
+  })
+  s.waiting += 1
+  s.last_heard = glimpse.at
+}
+
+fn Sight.forget_oldest(mut s: Sight) {
+  // several at once, as each time all the others move up
+  let some = MOST_WISHES / 8
+  for i in 0..some {
+    let _ = s.known.remove(s.wishes[i].name)
+    if !s.wishes[i].settled { s.waiting -= 1 }
+  }
+  s.wishes = s.wishes.slice(some, s.wishes.len())
+}
+
+fn words_of(glimpse: Glimpse) -> str {
+  let words = clean(glimpse.words, MOST_WORDS)
+  if words.is_empty() { clean(glimpse.kind, MOST_WORDS) } else { words }
+}
+
+fn Sight.vote(mut s: Sight, vote: Vote) {
+  if !vote.good { return }
+  let newest = s.newest_sequence()
+  if newest > 0 && (vote.slot < newest || vote.slot > newest + FAR) { return }
+  let node = clean(vote.node, 80)
+  match s.voters.lookup(node) {
+    .Some(slot) => if slot >= vote.slot { return },
+    .None => if s.voters.len() >= MOST_NODES { return },
+  }
+  s.voters.insert(node, vote.slot)
+  if newest > 0 {
+    // most nodes say what they agreed on only after the first of them did
+    let last = s.ledgers.len() - 1
+    s.ledgers[last].voters = std.num.max(s.ledgers[last].voters, s.voted(newest))
+  }
+}
+
+fn Sight.newest_sequence(s: Sight) -> u64 {
+  if s.ledgers.is_empty() { 0 } else { s.ledgers[s.ledgers.len() - 1].sequence }
+}
+
+/// How many nodes voted on this ledger or a later one.
+fn Sight.voted(s: Sight, sequence: u64) -> u64 {
+  let count: u64 = 0
+  for slot in s.voters.values_view() { if slot >= sequence { count += 1 } }
+  count
+}
+
+fn Sight.close(mut s: Sight, ledger: Ledger, now: u64) {
+  if ledger.sequence <= s.newest_sequence() { return }
+  let inside: Set<Name> = Set.new()
+  for glimpse in ledger.transactions { let _ = inside.insert(Name { hash: glimpse.hash }) }
+
+  let kept: Vec<Wish> = []
+  let known: Set<Name> = Set.new()
+  let heard: Set<Name> = Set.new()
+  s.waiting = 0
+  for old in s.wishes {
+    if old.settled { continue }
+    let settled = inside.contains(old.name)
+    if !settled && old.missed >= PATIENCE { continue }
+    let wish = old.clone()
+    let _ = known.insert(wish.name)
+    wish.settled = settled
+    if settled {
+      let _ = heard.insert(wish.name)
+    } else {
+      wish.missed += 1
+      s.waiting += 1
+    }
+    kept.push(move wish)
+  }
+  s.wishes = move kept
+  s.known = move known
+
+  s.strangers = []
+  for glimpse in ledger.transactions {
+    if s.strangers.len() < MOST_STRANGERS && !heard.contains(Name { hash: glimpse.hash }) {
+      s.strangers.push(Stranger { source: both_ends(glimpse.source), words: words_of(glimpse) })
+    }
+  }
+
+  if s.done.len() >= PATIENCE.to_u64() { let _ = s.done.remove(0) ?? Set.new() }
+  s.done.push(move inside)
+  if s.ledgers.len() >= MOST_LEDGERS { s.ledgers = s.ledgers.slice(1, MOST_LEDGERS) }
+  s.ledgers.push(Past {
+    sequence: ledger.sequence,
+    count: ledger.transactions.len(),
+    waited: ledger.waited.to_u64(),
+    at: ledger.at,
+    told: now,
+    voters: s.voted(ledger.sequence),
+  })
+  // without nodes that went silent, and those that voted on something absurd before the first ledger
+  let current: Map<str, u64> = Map.new()
+  for (node, slot) in s.voters.entries() {
+    if slot >= ledger.sequence - std.num.min(ledger.sequence, FAR) && slot <= ledger.sequence + FAR { current.insert(node.clone(), slot) }
+  }
+  s.voters = move current
+}
+
+/// How long a ledger took lately.
+fn Sight.usual_gap(s: Sight) -> u64 {
+  let sum: u64 = 0
+  let count: u64 = 0
+  let i = s.ledgers.len()
+  while i >= 2 && count < 5 {
+    i -= 1
+    let .Some(gap) = s.gap_before(i) else { break }
+    sum += gap
+    count += 1
+  }
+  if count == 0 { USUAL_GAP } else { std.num.clamp(sum / count, 3 * A_SECOND, 15 * A_SECOND) }
+}
+
+/// The time between a ledger and the one before, if both were heard.
+fn Sight.gap_before(s: Sight, i: u64) -> Option<u64> {
+  if i == 0 || s.ledgers[i - 1].sequence + 1 != s.ledgers[i].sequence || s.ledgers[i].at < s.ledgers[i - 1].at { return .None }
+  .Some(s.ledgers[i].at - s.ledgers[i - 1].at)
+}
+
+/// The newest ledger as a line, for output that is not a terminal.
+fn Sight.newest_line(s: Sight) -> str {
+  let i = s.ledgers.len() - 1
+  let ledger = s.ledgers[i]
+  let line = "ledger ${grouped(ledger.sequence)} closed with ${counted(ledger.count, "transaction", "transactions")}, ${grouped(ledger.waited)} of them heard before"
+  if s.gap_before(i) is .Some(gap) {
+    let tenths = gap / (A_SECOND / 10)
+    line.push(", ${tenths / 10}.${tenths % 10} s after the last one")
+  }
+  line.push("; ${counted(s.waiting, "other waits", "others wait")}")
+  line
+}

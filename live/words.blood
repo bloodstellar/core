@@ -1,0 +1,184 @@
+namespace stellar.live
+
+const UNITS: i64 = 10_000_000
+
+// how many kinds of operations are named before the rest is left out
+const MOST_KINDS: u64 = 3
+
+/// What a transaction asks for, in words. `hash` is what it is known by. The source is the
+/// account that the words are about, which a lone operation may choose for itself.
+pub fn glimpse(envelope: stellar.xdr.TransactionEnvelope, hash: [u8; 32], at: u64) -> Glimpse {
+  let tx = stellar.tx.transaction(envelope)
+  let contract = tx.operations.any({ operation => operation.body is .InvokeHostFunction(_) })
+  let count = tx.operations.len()
+  if count == 1 {
+    let operation = tx.operations[0]
+    let source = if operation.source_account is .Some(own) { account(own) } else { account(tx.source_account) }
+    return Glimpse { hash, source, kind: kind(operation.body), words: words(operation.body, source), operations: 1, contract, at }
+  }
+  Glimpse {
+    hash,
+    source: account(tx.source_account),
+    kind: "$count operations",
+    words: "asks for ${summary(tx.operations)}",
+    operations: count.to_u32(),
+    contract,
+    at,
+  }
+}
+
+fn summary(operations: Vec<stellar.xdr.Operation>) -> str {
+  if operations.is_empty() { return "nothing" }
+  let kinds: Map<str, u64> = Map.new()
+  for operation in operations {
+    let name = kind(operation.body)
+    let before = kinds.lookup(name) ?? 0
+    kinds.insert(name, before + 1)
+  }
+  let parts: Vec<str> = []
+  for (name, count) in kinds.entries() {
+    if parts.len() == MOST_KINDS {
+      parts.push("other operations")
+      break
+    }
+    parts.push("$name x$count")
+  }
+  std.text.join(parts, ", ")
+}
+
+fn kind(body: stellar.xdr.OperationBody) -> str {
+  match body {
+    .CreateAccount(_) => "new account",
+    .Payment(_) => "payment",
+    .PathPaymentStrictReceive(_) | .PathPaymentStrictSend(_) => "path payment",
+    .ManageSellOffer(_) | .ManageBuyOffer(_) | .CreatePassiveSellOffer(_) => "offer",
+    .SetOptions(_) => "settings",
+    .ChangeTrust(_) => "trustline",
+    .AllowTrust(_) | .SetTrustLineFlags(_) => "permission",
+    .AccountMerge(_) => "merge",
+    .Inflation => "inflation",
+    .ManageData(_) => "data",
+    .BumpSequence(_) => "sequence",
+    .CreateClaimableBalance(_) => "claimable balance",
+    .ClaimClaimableBalance(_) => "claim",
+    .BeginSponsoringFutureReserves(_) | .EndSponsoringFutureReserves | .RevokeSponsorship(_) => "sponsorship",
+    .Clawback(_) | .ClawbackClaimableBalance(_) => "clawback",
+    .LiquidityPoolDeposit(_) => "pool deposit",
+    .LiquidityPoolWithdraw(_) => "pool withdrawal",
+    .InvokeHostFunction(op) => match op.host_function {
+      .InvokeContract(_) => "contract call",
+      .CreateContract(_) | .CreateContractV2(_) => "new contract",
+      .UploadContractWasm(_) => "contract code",
+    },
+    .ExtendFootprintTtl(_) | .RestoreFootprint(_) => "contract storage",
+  }
+}
+
+fn words(body: stellar.xdr.OperationBody, source: str) -> str {
+  match body {
+    .CreateAccount(op) => "opens the account ${short(key(op.destination))} with ${lumens(op.starting_balance)}",
+    .Payment(op) => "pays ${amount(op.amount)} ${asset(op.asset)} to ${short(account(op.destination))}",
+    .PathPaymentStrictReceive(op) => {
+      let to = account(op.destination)
+      let got = "${amount(op.dest_amount)} ${asset(op.dest_asset)}"
+      if to == source { "swaps ${asset(op.send_asset)} for $got" } else { "pays $got to ${short(to)}, out of ${asset(op.send_asset)}" }
+    },
+    .PathPaymentStrictSend(op) => {
+      let to = account(op.destination)
+      let spent = "${amount(op.send_amount)} ${asset(op.send_asset)}"
+      if to == source { "swaps $spent for ${asset(op.dest_asset)}" } else { "pays $spent to ${short(to)}, as ${asset(op.dest_asset)}" }
+    },
+    .ManageSellOffer(op) => {
+      if op.amount == 0 { "takes back an offer of ${asset(op.selling)}" } else { "offers ${amount(op.amount)} ${asset(op.selling)} for ${asset(op.buying)}" }
+    },
+    .ManageBuyOffer(op) => {
+      if op.buy_amount == 0 { "takes back an offer of ${asset(op.selling)}" } else { "offers ${asset(op.selling)} for ${amount(op.buy_amount)} ${asset(op.buying)}" }
+    },
+    .CreatePassiveSellOffer(op) => "offers ${amount(op.amount)} ${asset(op.selling)} for ${asset(op.buying)}",
+    .SetOptions(_) => "changes the settings of its account",
+    .ChangeTrust(op) => {
+      let line = match op.line {
+        .Native => "XLM",
+        .CreditAlphanum4(a) => plain(a.asset_code),
+        .CreditAlphanum12(a) => plain(a.asset_code),
+        .PoolShare(_) => "shares of a pool",
+      }
+      if op.limit == 0 { "stops holding $line" } else { "agrees to hold $line" }
+    },
+    .AllowTrust(op) => "changes what ${short(key(op.trustor))} may do with its asset",
+    .SetTrustLineFlags(op) => "changes what ${short(key(op.trustor))} may do with ${asset(op.asset)}",
+    .AccountMerge(to) => "closes its account and gives the rest to ${short(account(to))}",
+    .Inflation => "asks for inflation",
+    .ManageData(op) => if op.data_value is .Some(_) { "writes the entry ${plain(op.data_name)}" } else { "deletes the entry ${plain(op.data_name)}" },
+    .BumpSequence(_) => "raises its sequence number",
+    .CreateClaimableBalance(op) => "sets ${amount(op.amount)} ${asset(op.asset)} aside to be claimed",
+    .ClaimClaimableBalance(_) => "claims a balance that was set aside",
+    .BeginSponsoringFutureReserves(op) => "pays the reserves of ${short(key(op.sponsored_id))}",
+    .EndSponsoringFutureReserves => "ends a sponsorship",
+    .RevokeSponsorship(_) => "gives up a sponsorship",
+    .Clawback(op) => "claws ${amount(op.amount)} ${asset(op.asset)} back from ${short(account(op.from_))}",
+    .ClawbackClaimableBalance(_) => "claws back a balance that was set aside",
+    .LiquidityPoolDeposit(_) => "puts assets into a pool",
+    .LiquidityPoolWithdraw(_) => "takes assets out of a pool",
+    .InvokeHostFunction(op) => match op.host_function {
+      .InvokeContract(call) => "calls ${plain(call.function_name)} on ${short(stellar.values.show_address(call.contract_address))}",
+      .CreateContract(_) | .CreateContractV2(_) => "makes a contract",
+      .UploadContractWasm(code) => "uploads ${code.len()} bytes of contract code",
+    },
+    .ExtendFootprintTtl(_) => "keeps entries of contracts alive for longer",
+    .RestoreFootprint(_) => "brings back archived entries of contracts",
+  }
+}
+
+fn lumens(units: i64) -> str { "${amount(units)} XLM" }
+
+// Amounts are whole numbers of ten-millionths. Nobody has checked them yet, so one can be
+// below zero.
+fn amount(units: i64) -> str {
+  let size = units.unsigned_abs()
+  let whole = size / UNITS.to_u64()
+  let rest = size % UNITS.to_u64()
+  let sign = if units < 0 { "-" } else { "" }
+  if rest == 0 { return "$sign$whole" }
+  let digits = "${rest + UNITS.to_u64()}"
+  let end = digits.len()
+  while digits.byte(end - 1) == '0' { end -= 1 }
+  "$sign$whole.${digits[1..end]}"
+}
+
+fn asset(asset: stellar.xdr.Asset) -> str {
+  match asset {
+    .Native => "XLM",
+    .CreditAlphanum4(a) => plain(a.asset_code),
+    .CreditAlphanum12(a) => plain(a.asset_code),
+  }
+}
+
+fn account(who: stellar.xdr.MuxedAccount) -> str {
+  stellar.strkey.show(.Account(match who {
+    .Ed25519(key) => key,
+    .MuxedEd25519(one) => one.ed25519,
+  }))
+}
+
+fn key(who: stellar.xdr.PublicKey) -> str {
+  let .PublicKeyTypeEd25519(key) = who
+  stellar.strkey.show(.Account(key))
+}
+
+/// The ends of an address, enough to recognise it.
+pub fn short(address: str) -> str {
+  if address.len() <= 10 { address.clone() } else { "${address[0..4]}..${address[address.len() - 4..address.len()]}" }
+}
+
+// Strangers write these texts, and a terminal obeys some bytes. Zeros fill up the codes of assets.
+fn plain(bytes: [u8]) -> str {
+  let end = bytes.len()
+  while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+  let out = ""
+  for i in 0..end {
+    let letter: [u8; 1] = [if bytes[i] >= ' ' && bytes[i] <= '~' { bytes[i] } else { '?' }]
+    out.push(std.text.from_utf8_lossy(letter))
+  }
+  out
+}

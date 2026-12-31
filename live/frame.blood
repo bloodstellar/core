@@ -1,0 +1,57 @@
+namespace stellar.live
+
+/// What a piece of text means. Each color stands for one thing only: `Waiting` or `Settled`.
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Strong, Faint, Waiting, WaitingStrong, Settled, SettledStrong, Notice }
+
+/// A picture of `width` times `height` characters, all of them printable ASCII.
+pub struct Frame {
+  pub width: u64
+  pub height: u64
+  pub text: Vec<u8>
+  pub inks: Vec<Ink>
+}
+
+pub fn Frame.new(width: u64, height: u64) -> Frame {
+  Frame { width, height, text: Vec.filled(width * height, ' '), inks: Vec.filled(width * height, .Plain) }
+}
+
+/// Writes from `column` on, cuts what does not fit, and returns the column after it.
+fn Frame.put(mut f: Frame, row: u64, column: u64, ink: Ink, text: str) -> u64 {
+  if row >= f.height { return column }
+  let bytes: [u8] = text
+  let at = column
+  for byte in bytes {
+    if at >= f.width { break }
+    f.text[row * f.width + at] = byte
+    f.inks[row * f.width + at] = ink
+    at += 1
+  }
+  at
+}
+
+/// As `put`, but it ends before `end` and shows that something is missing.
+fn Frame.put_within(mut f: Frame, row: u64, column: u64, end: u64, ink: Ink, text: str) -> u64 {
+  let room = std.num.min(end, f.width) - std.num.min(column, std.num.min(end, f.width))
+  if text.len() <= room { return f.put(row, column, ink, text) }
+  if room < 4 { return column }
+  let next = f.put(row, column, ink, text[0..room - 2])
+  f.put(row, next, .Faint, "..")
+}
+
+fn Frame.repeat(mut f: Frame, row: u64, column: u64, ink: Ink, mark: str, times: u64) -> u64 {
+  let at = column
+  for _ in 0..times { at = f.put(row, at, ink, mark) }
+  at
+}
+
+/// The rows as text without the spaces at their ends.
+pub fn Frame.lines(f: Frame) -> Vec<str> {
+  let lines: Vec<str> = []
+  for row in 0..f.height {
+    let end = (row + 1) * f.width
+    while end > row * f.width && f.text[end - 1] == ' ' { end -= 1 }
+    lines.push(f.text.view_of()[row * f.width..end].to_vec().to_str() ?? "")
+  }
+  lines
+}

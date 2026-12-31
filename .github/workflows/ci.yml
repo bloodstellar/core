@@ -31,6 +31,7 @@ jobs:
         run: |
           blood build rpc.main -o out/rpc --release
           blood build watch.main -o out/watch --release
+          blood build view.main -o out/live --release
           blood build bench.main -o out/bench-blood --release
           blood build scp_bench.main -o out/scp-bench --release
           blood build arc_bench.main -o out/arc-bench --release
@@ -38,6 +39,9 @@ jobs:
           blood build town.main -o out/town --release
           blood build engine_bench.main -o out/engine --release
           blood build machine_bench.main -o out/machine --release
+          blood build live_demo.main -o out/live-demo --release
+      - name: Play the live view in a terminal
+        run: python3 bench/live/terminal.py out/live-demo
       - name: Compare the engine and the machine with the official ones
         run: |
           out/engine edges

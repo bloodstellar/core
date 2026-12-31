@@ -1,0 +1,140 @@
+namespace live_demo
+
+const MILLI: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+
+const LETTERS: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+const NODES: u64 = 64
+
+/// News that nobody sent: the same seed always tells the same story.
+pub struct Story {
+  dice: std.rand.Rng
+  sequence: u64
+  opened: u64
+  closes: u64
+  next_wish: u64
+  /// All that wait for a ledger.
+  pool: Vec<stellar.live.Glimpse>
+  people: Vec<str>
+  contracts: Vec<str>
+  nodes: Vec<str>
+  /// The votes on the next ledger, latest first.
+  votes: Vec<stellar.live.Vote>
+  joined: bool
+}
+
+pub fn Story.new(seed: u64, start: u64) -> Story {
+  let t = Story {
+    dice: std.rand.seeded(seed),
+    sequence: 1_000_000,
+    opened: start,
+    closes: start + 3400 * MILLI,
+    next_wish: start + 300 * MILLI,
+    pool: [],
+    people: [],
+    contracts: [],
+    nodes: [],
+    votes: [],
+    joined: false,
+  }
+  for _ in 0..300 { t.people.push(t.address('G')) }
+  for _ in 0..20 { t.contracts.push(t.address('C')) }
+  for _ in 0..NODES { t.nodes.push(t.address('G')) }
+  t.plan_votes()
+  t
+}
+
+fn Story.address(mut t: Story, kind: u8) -> str {
+  let out: Vec<u8> = [kind]
+  for _ in 0..55 { out.push(LETTERS[t.dice.below(32)]) }
+  out.to_str() ?? ""
+}
+
+/// The next thing that happens before `until`.
+pub fn Story.next(mut t: Story, until: u64) -> Option<stellar.live.News> {
+  if !t.joined {
+    if t.opened > until { return .None }
+    t.joined = true
+    return .Some(.Joined(stellar.live.Peer { address: "nowhere.example:11625", version: "made up", node: t.nodes[0].clone() }))
+  }
+  let vote_at = if t.votes.is_empty() { std.u64.MAX } else { t.votes[t.votes.len() - 1].at }
+  let first = std.num.min(std.num.min(t.next_wish, vote_at), t.closes)
+  if first > until { return .None }
+  if first == vote_at {
+    let .Some(vote) = (try t.votes.pop()).ok() else { return .None }
+    return .Some(.Voted(vote))
+  }
+  if first == t.closes { return .Some(.Closed(t.close())) }
+  let glimpse = t.glimpse(first)
+  t.pool.push(glimpse.clone())
+  // they come in groups with pauses between them
+  t.next_wish += if t.dice.below(12) == 0 { t.dice.range_u64(100, 500) } else { t.dice.range_u64(1, 24) } * MILLI
+  .Some(.Waiting(glimpse))
+}
+
+fn Story.close(mut t: Story) -> stellar.live.Ledger {
+  let at = t.closes
+  let inside: Vec<stellar.live.Glimpse> = []
+  let left: Vec<stellar.live.Glimpse> = []
+  let pool = std.mem.take(mut t.pool)
+  for glimpse in move pool {
+    // the youngest did not make it in time, and a few offer too little
+    if glimpse.at + 900 * MILLI < at && t.dice.below(100) < 95 { inside.push(move glimpse) } else { left.push(move glimpse) }
+  }
+  t.pool = [glimpse.clone() for glimpse in left if glimpse.at + 25 * SECOND > at]
+  let waited = inside.len()
+  for _ in 0..waited / 12 + 1 { inside.push(t.glimpse(at)) }
+  let sequence = t.sequence
+  t.sequence += 1
+  t.opened = at
+  t.closes = at + t.dice.range_u64(5200, 6100) * MILLI
+  t.plan_votes()
+  stellar.live.Ledger { sequence, close_time: 1_000_000_000 + (sequence - 1_000_000) * 5, transactions: inside, waited: waited.to_u32(), at }
+}
+
+fn Story.plan_votes(mut t: Story) {
+  let votes: Vec<stellar.live.Vote> = []
+  for i in 0..NODES {
+    // some are slow, and some are silent this time
+    if t.dice.below(10) == 0 { continue }
+    let late = t.dice.below(1500) * MILLI
+    votes.push(stellar.live.Vote { node: t.nodes[i].clone(), slot: t.sequence, stage: "nominate", good: true, at: t.closes - 1100 * MILLI + late })
+  }
+  for vote in t.votes { votes.push(vote.clone()) }
+  votes.sort_by({ (a: stellar.live.Vote, b: stellar.live.Vote) -> std.Ordering => b.at.cmp(a.at) })
+  t.votes = move votes
+}
+
+fn Story.glimpse(mut t: Story, at: u64) -> stellar.live.Glimpse {
+  let hash: [u8; 32] = [0; 32]
+  for i in 0..32 { hash[i] = t.dice.below(256).to_u8() }
+  let source = t.people[t.dice.below(t.people.len())].clone()
+  let roll = t.dice.below(100)
+  let contract = roll >= 72
+  let (kind, words) = if roll < 40 {
+    ("payment", "wants to pay ${t.amount()} to ${ends(t.people[t.dice.below(t.people.len())])}")
+  } else if roll < 58 {
+    let sold = t.amount()
+    ("offer", "wants to sell $sold for ${if sold.ends_with("XLM") { "USDC" } else { "XLM" }}")
+  } else if roll < 64 {
+    ("new account", "wants to open the account ${ends(t.people[t.dice.below(t.people.len())])} with ${t.dice.range_u64(1, 9)} XLM")
+  } else if roll < 72 {
+    ("trust", "wants to be able to hold ${["USDC", "EURC", "AQUA"][t.dice.below(3)]}")
+  } else {
+    let name = ["swap", "deposit", "claim", "transfer", "harvest", "submit"][t.dice.below(6)]
+    ("contract call", "wants to call $name of ${ends(t.contracts[t.dice.below(t.contracts.len())])}")
+  }
+  stellar.live.Glimpse { hash, source, kind, words, operations: 1, contract, at }
+}
+
+fn Story.amount(mut t: Story) -> str {
+  let asset = ["XLM", "XLM", "XLM", "USDC", "EURC"][t.dice.below(5)]
+  let whole = match t.dice.below(3) {
+    0 => t.dice.range_u64(1, 20),
+    1 => t.dice.range_u64(20, 900),
+    _ => t.dice.range_u64(1, 90) * 100,
+  }
+  "$whole $asset"
+}
+
+fn ends(address: str) -> str { "${address[0..4]}..${address[52..56]}" }
