@@ -1,0 +1,484 @@
+namespace stellar.machine
+
+// Who has allowed what. A permission is a tree of calls: its root has to be asked for first, and what is
+// below something only counts while that is still running.
+
+const NOT_ALLOWED: Fault = .Of(.Auth(.InvalidAction))
+const BAD_PERMISSION: Fault = .Of(.Auth(.InvalidInput))
+const AUTH_FAILED: Fault = .Of(.Auth(.InternalError))
+
+/// Something that needs a permission.
+enum Asked {
+  Call { address: u64, name: u64, args: Vec<u64> }
+  Make(stellar.xdr.CreateContractArgsV2)
+}
+
+struct Node { asked: Asked, below: Vec<u64>, is_used: bool = false }
+
+/// What a call that runs has been allowed by.
+@derive(Copy, Eq)
+enum Match { None, Root, Below(u64) }
+
+/// A tree of calls with its root first and every node before those below it, and how far it is used.
+struct Tree {
+  nodes: Vec<Node>
+  matches: Vec<Match> = []
+  root_at: Option<u64> = .None
+  is_over: bool = false
+}
+
+/// How an account proves that a permission is its own.
+@derive(Copy, Eq)
+enum Proof {
+  /// It has signed the transaction.
+  Source
+  Plain
+  /// The signature is also for the address.
+  Bound
+  /// Others may sign for it.
+  Shared
+}
+
+/// Someone who may sign for an account. The first one of a list stands for the account itself.
+struct Signer { address: u64, signature: u64, below: Vec<u64>, is_used: bool = false }
+
+/// A permission that came with the transaction.
+struct Permission {
+  address: u64
+  tree: Tree
+  signature: u64
+  proof: Proof
+  nonce: i64 = 0
+  until: u32 = 0
+  signers: Vec<Signer> = []
+  // those of the signers that are being asked
+  path: Vec<u64> = []
+  is_verified: bool = false
+  // nothing else can use it while its account looks at it
+  is_busy: bool = false
+}
+
+/// A permission that a contract gives to others while it runs.
+struct Grant { address: u64, tree: Tree }
+
+@derive(Copy)
+struct Called { address: u64, name: u64 }
+
+/// A permission that an account is looking at.
+@derive(Copy)
+struct Check { permission: u64, payload: u64, context: u64 }
+
+struct Auth {
+  permissions: Vec<Permission> = []
+  grants: Vec<Grant> = []
+  calls: Vec<Called> = []
+  checks: Vec<Check> = []
+}
+
+/// How a permission was used before a call.
+struct PermissionMark { used: Vec<bool>, is_verified: bool, signers: Vec<bool>, path: Vec<u64> }
+
+struct AuthMark { permissions: Vec<Option<PermissionMark>>, grants: Vec<Vec<bool>> }
+
+const PERMISSION_ITEM: u64 = 328
+const PERMISSION_MARK: u64 = 104
+const NODE_ITEM: u64 = 224
+const NODE_MARK: u64 = 48
+const SIGNER_ITEM: u64 = 64
+
+/// Makes the permissions of a transaction ready.
+fn Host.learn_permissions(mut h: Host, entries: Vec<stellar.xdr.SorobanAuthorizationEntry>, source: [u8; 32]) fails { Fault } {
+  h.vs.b.pay_list(LIST, PERMISSION_ITEM, entries.len())?
+  for entry in entries {
+    let permission = match entry.credentials {
+      .SourceAccount => {
+        h.vs.b.pay(COPY, HASH)?
+        let address = h.vs.add_address(.Account(.PublicKeyTypeEd25519(source)))?
+        Permission { address, tree: Tree { nodes: [] }, signature: VOID, proof: .Source }
+      },
+      .Address(c) => h.permission_of(c, .Plain)?,
+      .AddressV2(c) => h.permission_of(c, .Bound)?,
+      .AddressWithDelegates(c) => {
+        let made = h.permission_of(c.address_credentials, .Shared)?
+        let signers: Vec<Signer> = []
+        let _ = h.learn_signers(mut signers, .None, c.delegates)?
+        made.signers = move signers
+        made
+      },
+    }
+    let nodes: Vec<Node> = []
+    let _ = h.learn_tree(mut nodes, entry.root_invocation)?
+    permission.tree = Tree { nodes: move nodes }
+    h.auth.permissions.push(move permission)
+  }
+}
+
+fn Values.add_address(mut vs: Values, address: stellar.xdr.ScAddress) -> u64 fails { Fault } {
+  let made = vs.add(ADDRESS_OBJECT, .One(.Address(address)))?
+  if !(address is .Account(_) | .Contract(_)) { fail OUT_OF_ORDER }
+  made
+}
+
+fn Host.permission_of(mut h: Host, c: stellar.xdr.SorobanAddressCredentials, proof: Proof) -> Permission fails { Fault } {
+  let address = h.vs.add_address(c.address)?
+  let signature = h.vs.take_in(c.signature)?
+  Permission { address, tree: Tree { nodes: [] }, signature, proof, nonce: c.nonce, until: c.signature_expiration_ledger }
+}
+
+fn Host.learn_signers(
+  mut h: Host,
+  mut signers: Vec<Signer>,
+  own: Option<stellar.xdr.SorobanDelegateSignature>,
+  list: Vec<stellar.xdr.SorobanDelegateSignature>,
+) -> u64 fails { Fault } {
+  h.vs.b.enter()?
+  for i in 1..std.num.max(list.len(), 1) {
+    if !(h.vs.b.weigh(ADDRESS, order_addresses(list[i - 1].address, list[i].address))? is .Less) { fail BAD_PERMISSION }
+  }
+  let at = signers.len()
+  let (address, signature) = match own {
+    .Some(s) => (h.vs.add_address(s.address)?, h.vs.take_in(s.signature)?),
+    .None => (VOID, VOID),
+  }
+  signers.push(Signer { address, signature, below: [] })
+  h.vs.b.pay_list(OUTCOME_LIST, SIGNER_ITEM, list.len())?
+  let below: Vec<u64> = Vec.with_capacity(list.len())
+  for s in list { below.push(h.learn_signers(mut signers, .Some(s.clone()), s.nested_delegates)?) }
+  signers[at].below = move below
+  h.vs.b.depth -= 1
+  at
+}
+
+fn Host.learn_tree(mut h: Host, mut nodes: Vec<Node>, v: stellar.xdr.SorobanAuthorizedInvocation) -> u64 fails { Fault } {
+  let at = nodes.len()
+  nodes.push(Node { asked: .Call { address: VOID, name: VOID, args: [] }, below: [] })
+  h.vs.b.pay_list(OUTCOME_LIST, NODE_ITEM, v.sub_invocations.len())?
+  let below: Vec<u64> = Vec.with_capacity(v.sub_invocations.len())
+  for sub in v.sub_invocations { below.push(h.learn_tree(mut nodes, sub)?) }
+  let asked: Asked = match v.function {
+    .ContractFn(f) => {
+      let address = h.vs.add_address(f.contract_address)?
+      let name = h.take_in_name(f.function_name)?
+      .Call { address, name, args: h.vs.take_in_all(f.args)? }
+    },
+    .CreateContractHostFn(c) => .Make(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: c.contract_id_preimage.clone(), executable: c.executable.clone(), constructor_args: [] }),
+    .CreateContractV2HostFn(c) => .Make(c.clone()),
+  }
+  nodes[at] = Node { asked, below: move below }
+  at
+}
+
+/// Lets all permissions know that a call begins.
+fn Host.enter_auth(mut h: Host, frame: Frame) -> AuthMark fails { Fault } {
+  if frame.contract is .Some(contract) {
+    h.vs.b.pay(COPY, HASH)?
+    let address = h.vs.add_address(.Contract(contract))?
+    h.vs.b.pay_list(LIST, 16, 1)?
+    h.auth.calls.push(Called { address, name: frame.name })
+    for i in 0..h.auth.permissions.len() {
+      if h.auth.permissions[i].is_busy { continue }
+      h.vs.b.pay_list(LIST, HANDLE, 1)?
+      h.auth.permissions[i].tree.matches.push(.None)
+    }
+    for i in 0..h.auth.grants.len() {
+      h.vs.b.pay_list(LIST, HANDLE, 1)?
+      h.auth.grants[i].tree.matches.push(.None)
+    }
+  }
+  h.vs.b.pay_list(LIST, PERMISSION_MARK, h.auth.permissions.len())?
+  let permissions: Vec<Option<PermissionMark>> = Vec.with_capacity(h.auth.permissions.len())
+  for p in h.auth.permissions {
+    if p.is_busy {
+      permissions.push(.None)
+      continue
+    }
+    let used = p.tree.mark(mut h.vs.b)?
+    let signers: Vec<bool> = Vec.with_capacity(p.signers.len())
+    for s in p.signers {
+      h.vs.b.pay_list(OUTCOME_LIST, NODE_MARK, s.below.len())?
+      signers.push(s.is_used)
+    }
+    if p.proof == .Shared { h.vs.b.pay_list(LIST, HANDLE, p.path.len())? }
+    permissions.push(.Some(PermissionMark { used, is_verified: p.is_verified, signers, path: p.path.clone() }))
+  }
+  h.vs.b.pay_list(OUTCOME_LIST, NODE_MARK, h.auth.grants.len())?
+  let grants: Vec<Vec<bool>> = Vec.with_capacity(h.auth.grants.len())
+  for g in h.auth.grants { grants.push(g.tree.mark(mut h.vs.b)?) }
+  AuthMark { permissions, grants }
+}
+
+fn Tree.mark(t: Tree, mut b: Budget) -> Vec<bool> fails { Fault } {
+  let used: Vec<bool> = Vec.with_capacity(t.nodes.len())
+  for node in t.nodes {
+    b.pay_list(OUTCOME_LIST, NODE_MARK, node.below.len())?
+    used.push(node.is_used)
+  }
+  used
+}
+
+fn Tree.undo(mut t: Tree, used: Vec<bool>) {
+  for i in 0..used.len() { t.nodes[i].is_used = used[i] }
+  if !t.nodes[0].is_used {
+    t.root_at = .None
+    t.is_over = false
+  }
+}
+
+/// Makes everything unused that a call which has failed did use.
+fn Host.undo_auth(mut h: Host, mark: AuthMark) fails { Fault } {
+  for i in 0..mark.permissions.len() {
+    let .Some(old) = mark.permissions[i] else { continue }
+    h.auth.permissions[i].tree.undo(old.used)
+    h.auth.permissions[i].is_verified = old.is_verified
+    if h.auth.permissions[i].proof != .Shared { continue }
+    for k in 0..old.signers.len() { h.auth.permissions[i].signers[k].is_used = old.signers[k] }
+    h.vs.b.pay_list(LIST, HANDLE, old.path.len())?
+    h.auth.permissions[i].path = old.path.clone()
+  }
+  h.auth.grants.truncate(mark.grants.len())
+  for i in 0..mark.grants.len() { h.auth.grants[i].tree.undo(mark.grants[i]) }
+}
+
+/// Lets all permissions know that a call is over.
+fn Host.leave_auth(mut h: Host) {
+  if (try h.auth.calls.pop()) is .Err(_) { return }
+  for i in 0..h.auth.permissions.len() { if !h.auth.permissions[i].is_busy { h.auth.permissions[i].tree.leave() } }
+  for i in 0..h.auth.grants.len() { h.auth.grants[i].tree.leave() }
+  while h.auth.grants.len() > 0 && h.auth.grants[h.auth.grants.len() - 1].tree.matches.is_empty() { let _ = try h.auth.grants.pop() }
+}
+
+fn Tree.leave(mut t: Tree) {
+  let _ = try t.matches.pop()
+  if t.root_at is .Some(at) && at >= t.matches.len() { t.is_over = true }
+}
+
+fn Tree.is_matched(t: Tree) -> bool { t.matches.len() > 0 && t.matches[t.matches.len() - 1] != .None }
+
+/// Tries to find in a permission what a call asks for.
+fn Tree.allows(mut t: Tree, mut vs: Values, asked: Asked, can_start: bool) -> bool fails { Fault } {
+  let n = t.matches.len()
+  if n == 0 { fail AUTH_FAILED }
+  if t.is_matched() { return false }
+  let above: Option<u64> = .None
+  for m in t.matches {
+    match m {
+      .None => {},
+      .Root => { above = .Some(0) },
+      .Below(at) => { above = .Some(at) },
+    }
+  }
+  let .Some(at) = above else {
+    if t.nodes[0].is_used || !can_start || !vs.is_same(t.nodes[0].asked, asked)? { return false }
+    t.nodes[0].is_used = true
+    t.matches[n - 1] = .Root
+    t.root_at = .Some(n - 1)
+    return true
+  }
+  for i in 0..t.nodes[at].below.len() {
+    let below = t.nodes[at].below[i]
+    if t.nodes[below].is_used || !vs.is_same(t.nodes[below].asked, asked)? { continue }
+    t.nodes[below].is_used = true
+    t.matches[n - 1] = .Below(below)
+    return true
+  }
+  false
+}
+
+fn Values.is_same(mut vs: Values, x: Asked, y: Asked) -> bool fails { Fault } {
+  match (x, y) {
+    (.Call { address: p, name: f, args: a }, .Call { address: q, name: g, args: b }) => {
+      if !(vs.order(p, q)? is .Equal) || !(vs.order_names(f, g)? is .Equal) { return false }
+      for i in 0..std.num.min(a.len(), b.len()) { if !(vs.order(a[i], b[i])? is .Equal) { return false } }
+      a.len() == b.len()
+    },
+    (.Make(p), .Make(q)) => vs.b.is_same_contract(p, q)?,
+    _ => false,
+  }
+}
+
+fn Values.order_names(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
+  if type_of(x) != type_of(y) { return type_of(x).cmp(type_of(y)) }
+  vs.order(x, y)?
+}
+
+const PREIMAGE: u64 = 80
+
+fn Budget.is_same_contract(mut b: Budget, x: stellar.xdr.CreateContractArgsV2, y: stellar.xdr.CreateContractArgsV2) -> bool fails { Fault } {
+  b.pay(COMPARE, PREIMAGE)?
+  let (p, q) = (wire_of_preimage(x.contract_id_preimage), wire_of_preimage(y.contract_id_preimage))
+  if p != q { return false }
+  if !(b.weigh(EXECUTABLE, order_code(x.executable, y.executable))? is .Equal) { return false }
+  let n = x.constructor_args.len()
+  for i in 0..std.num.min(n, y.constructor_args.len()) { if !(b.order_values(x.constructor_args[i], y.constructor_args[i])? is .Equal) { return false } }
+  n == y.constructor_args.len()
+}
+
+fn wire_of_preimage(v: stellar.xdr.ContractIdPreimage) -> Vec<u8> {
+  let out: Vec<u8> = []
+  stellar.xdr.ContractIdPreimage.write(v, mut out)
+  out
+}
+
+/// Fails if an address has not allowed what the contract that runs does.
+fn Host.require(mut h: Host, shop: Shop, address: u64, move args: Vec<u64>) fails { Fault } {
+  let n = h.auth.calls.len()
+  if n == 0 { fail AUTH_FAILED }
+  let own = h.auth.calls[n - 1]
+  h.vs.b.pay(COPY, HANDLE)?
+  let asked: Asked = .Call { address: own.address, name: own.name, args: move args }
+  if n > 1 {
+    // a contract that calls another one allows it to do so
+    if h.vs.order(h.auth.calls[n - 2].address, address)? is .Equal { return }
+    for i in 0..h.auth.grants.len() {
+      let giver = h.auth.grants[i].address
+      if h.vs.order(giver, own.address)? is .Equal { continue }
+      if h.vs.order(giver, address)? is .Equal && h.auth.grants[i].tree.allows(mut h.vs, asked, true)? { return }
+    }
+  }
+  let is_going = for p in h.auth.permissions {
+    if p.is_busy || !(h.vs.order(p.address, address)? is .Equal) { continue }
+    if p.tree.nodes[0].is_used && !p.tree.is_over && !p.tree.is_matched() { break true }
+  } else { false }
+  for i in 0..h.auth.permissions.len() {
+    if h.auth.permissions[i].is_busy || !(h.vs.order(h.auth.permissions[i].address, address)? is .Equal) { continue }
+    if !h.auth.permissions[i].tree.allows(mut h.vs, asked, !is_going)? { continue }
+    if !h.auth.permissions[i].is_verified {
+      h.auth.permissions[i].is_busy = true
+      let end = try { h.verify(shop, i)? }
+      h.auth.permissions[i].is_busy = false
+      end?
+      h.auth.permissions[i].is_verified = true
+    }
+    return
+  }
+  fail NOT_ALLOWED
+}
+
+/// Finds out whether a permission really comes from its account, and makes sure that it is used only once.
+fn Host.verify(mut h: Host, shop: Shop, i: u64) fails { Fault } {
+  if h.auth.permissions[i].proof == .Source { return }
+  h.authenticate(shop, i) catch { fault => fail if can_go_on(fault) { NOT_ALLOWED } else { fault } }
+  let (address, nonce, until) = (h.auth.permissions[i].address, h.auth.permissions[i].nonce, h.auth.permissions[i].until)
+  if h.now.sequence > until || until > h.now.last_ledger()? { fail BAD_PERMISSION }
+  h.use_nonce(address, nonce, until)?
+}
+
+fn Host.authenticate(mut h: Host, shop: Shop, i: u64) fails { Fault } {
+  let address = h.address_of(h.auth.permissions[i].address)?
+  let hash = h.payload(i)?
+  let payload = h.vs.copy_bytes(hash.to_vec())?
+  let context = h.contexts_of(i)?
+  let signature = h.auth.permissions[i].signature
+  h.auth.checks.push(Check { permission: i, payload, context })
+  let end = try { h.ask_account(shop, address, payload, signature, context, .Check)? }
+  let _ = try h.auth.checks.pop()
+  end?
+}
+
+fn Host.ask_account(mut h: Host, shop: Shop, address: stellar.xdr.ScAddress, payload: u64, signature: u64, context: u64, way: Way) fails { Fault } {
+  match address {
+    .Account(.PublicKeyTypeEd25519(key)) => h.check_account(key, payload, signature)?,
+    .Contract(contract) => {
+      let name = h.take_in_name(std.bytes.of_str(CHECK))?
+      if h.call_contract(shop, contract, name, [payload, signature, context], way)? != VOID { fail BAD_TYPE }
+    },
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+}
+
+const CHECK: str = "__check_auth"
+
+fn Host.use_nonce(mut h: Host, account: u64, nonce: i64, until: u32) fails { Fault } {
+  let contract = h.address_of(account)?
+  h.vs.b.pay(COPY, ADDRESS)?
+  h.vs.b.pay(COPY, VALUE)?
+  h.vs.b.pay(ALLOC, KEY)?
+  let name: stellar.xdr.ScVal = .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce })
+  let key: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: name.clone(), durability: .Temporary })
+  let .Some(least) = h.temporary_until else { fail .Of(.Context(.InternalError)) }
+  if h.store.has(mut h.vs.b, key)? { fail .Of(.Auth(.ExistingValue)) }
+  h.vs.b.pay(ALLOC, ENTRY)?
+  let data = stellar.xdr.ContractDataEntry { ext: .V0, contract, key: name, durability: .Temporary, val: .Void }
+  h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .ContractData(move data), ext: .V0 }, .Some(std.num.max(until, least)))?
+}
+
+fn Host.on_auth(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .RequireAuth => {
+      h.vs.b.pay_list(LIST, HANDLE, h.frame.args.len())?
+      h.require(shop, a[0], h.frame.args.clone())?
+    },
+    .RequireAuthForArgs => {
+      let args = h.vs.copy_list(a[1])?
+      h.require(shop, a[0], move args)?
+    },
+    .AuthorizeAsCurrContract => h.grant(a[0])?,
+    .GetDelegatedSignersForCurrentAuthCheck => {
+      let check = h.current_check()?
+      let .Some(at) = h.current_signer(check) else {
+        let none = h.vs.add(VEC_OBJECT, .List([]))?
+        h.vs.b.visit(1)?
+        return none
+      }
+      let list: Vec<u64> = []
+      for i in h.auth.permissions[check.permission].signers[at].below {
+        list.push(h.auth.permissions[check.permission].signers[i].address)
+        h.vs.b.pay_list(LIST, HANDLE, list.len())?
+      }
+      return h.vs.add(VEC_OBJECT, .List(move list))?
+    },
+    _ => {
+      let check = h.current_check()?
+      let .Some(at) = h.current_signer(check) else { fail BAD_PERMISSION }
+      let i = check.permission
+      let found: Option<u64> = .None
+      for k in 0..h.auth.permissions[i].signers[at].below.len() {
+        let below = h.auth.permissions[i].signers[at].below[k]
+        if h.vs.order(h.auth.permissions[i].signers[below].address, a[0])? is .Equal {
+          found = .Some(below)
+          break
+        }
+      }
+      let .Some(below) = found else { fail BAD_PERMISSION }
+      if h.auth.permissions[i].signers[below].is_used { fail BAD_PERMISSION }
+      h.auth.permissions[i].signers[below].is_used = true
+      h.auth.permissions[i].path.push(below)
+      let signature = h.auth.permissions[i].signers[below].signature
+      let address = h.address_of(a[0])?
+      h.ask_account(shop, address, check.payload, signature, check.context, .Helper)?
+      let _ = try h.auth.permissions[i].path.pop()
+    },
+  }
+  VOID
+}
+
+/// The permission that the contract which runs is asked about.
+fn Host.current_check(mut h: Host) -> Check fails { Fault } {
+  h.vs.b.pay(COPY, HANDLE)?
+  if !(h.vs.order_name(h.frame.name, std.bytes.of_str(CHECK))? is .Equal) { fail FORBIDDEN }
+  if h.auth.checks.is_empty() { fail AUTH_FAILED }
+  h.auth.checks[h.auth.checks.len() - 1]
+}
+
+fn Host.current_signer(h: Host, check: Check) -> Option<u64> {
+  let path = h.auth.permissions[check.permission].path
+  if h.auth.permissions[check.permission].proof != .Shared { return .None }
+  .Some(if path.is_empty() { 0 } else { path[path.len() - 1] })
+}
+
+const GRANT: u64 = 264
+
+/// Lets other contracts act for the one that runs.
+fn Host.grant(mut h: Host, list: u64) fails { Fault } {
+  let entries = h.vs.copy_list(list)?
+  h.vs.b.pay_list(LIST, GRANT, entries.len())?
+  for entry in entries {
+    h.vs.b.pay(COPY, HASH)?
+    let giver: stellar.xdr.ScAddress = .Contract(h.contract())
+    let nodes: Vec<Node> = []
+    let read = h.read_grant(entry)?
+    let _ = h.grant_tree(mut nodes, giver, read)?
+    let address = h.vs.add_address(giver)?
+    h.auth.grants.push(Grant { address, tree: Tree { nodes: move nodes } })
+  }
+}

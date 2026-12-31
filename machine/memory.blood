@@ -7,7 +7,7 @@ const OUT_OF_ORDER: Fault = .Of(.Object(.InvalidInput))
 const OTHER_SIZE: Fault = .Of(.Object(.UnexpectedSize))
 
 /// Contracts can only share a memory that they have named.
-fn Host.need_memory(h: Host) fails { Fault } { if !h.has_memory { fail NO_SUCH } }
+fn Host.need_memory(h: Host) fails { Fault } { if !h.frame.has_memory { fail NO_SUCH } }
 
 /// Where a part of something ends. The network counts such places in 32 bits.
 fn end_of(from: u64, size: u64) -> u64 fails { Fault } {

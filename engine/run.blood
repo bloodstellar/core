@@ -20,11 +20,12 @@ pub enum Trap {
 @derive(Copy, Eq, Show)
 pub enum Growth { Allowed, Denied, Limited }
 
-/// What a module gets from outside.
-pub trait Env {
+/// What a module gets from outside. `W` is what the host only reads, like the other modules that it
+/// can call. It goes along with every call because a host that is in use cannot be asked for it.
+pub trait Env<W> {
   /// Runs an imported function. What it gives back does not
   /// matter if the function has no result, and is cut to the size of the result if it has one.
-  fn call(mut host: Self, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Trap }
+  fn call(mut host: Self, world: W, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Trap }
   /// Asks for a memory of `to` bytes in place of `from`, where the module itself wants at most `most`.
   fn grow(mut host: Self, from: u64, to: u64, most: u64) -> Growth
 }
@@ -49,7 +50,7 @@ const BYTES_PER_COST: u64 = 64
 const ITEMS_PER_COST: u64 = 8
 
 /// Makes the state of a module. Fails if its memory is not allowed or its segments do not fit.
-pub fn Instance.new<H: Env>(m: Module, mut host: H) -> Instance fails { Refused } {
+pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance fails { Refused } {
   need(m.start.is_none(), "a module may not start by itself")?
   need(m.hosts == m.imports.len(), "an import is no function")?
   let s = Instance { memory: [], most: 0, globals: [], table: [], data_gone: [], elements_gone: [], values: [] }
@@ -93,21 +94,21 @@ pub fn Instance.memory(s: Instance) -> [u8] { s.memory }
 struct Caller { at: u64, base: u64 }
 
 /// Runs a function of a module. `fuel` is what it may use, and then what is left.
-pub fn Instance.call<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args: [u64], mut fuel: u64) -> u64 fails { Trap } {
+pub fn Instance.call<W, H: Env<W>>(mut s: Instance, m: Module, world: W, mut host: H, function: u64, args: [u64], mut fuel: u64) -> u64 fails { Trap } {
   if function < m.hosts {
     // called from outside, a function of the host does not see a memory
     let none: Vec<u8> = []
-    let result = host.call(function, args, mut none.view_of_mut(), mut fuel)?
+    let result = host.call(world, function, args, mut none.view_of_mut(), mut fuel)?
     return cut(m, function, result)
   }
   // a host function may call the same module again, that call gets its own values
   let values = std.mem.take(mut s.values)
-  let end = try { execute(mut s, m, mut host, function, args, mut fuel, mut values)? }
+  let end = try { execute(mut s, m, world, mut host, function, args, mut fuel, mut values)? }
   s.values = move values
   end?
 }
 
-fn execute<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args: [u64], mut fuel: u64, mut values: Vec<u64>) -> u64 fails { Trap } {
+fn execute<W, H: Env<W>>(mut s: Instance, m: Module, world: W, mut host: H, function: u64, args: [u64], mut fuel: u64, mut values: Vec<u64>) -> u64 fails { Trap } {
   values.clear()
   for x in args { values.push(x) }
   let callers: Vec<Caller> = []
@@ -131,7 +132,7 @@ fn execute<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args:
       },
       .CallHost => {
         enter_call(mut callers, at, base)?
-        call_host(m, mut s, mut host, op.a.to_u64(), base + op.d.to_u64(), mut fuel, mut values)?
+        call_host(m, mut s, world, mut host, op.a.to_u64(), base + op.d.to_u64(), mut fuel, mut values)?
         callers.truncate(callers.len() - 1)
       },
       .CallIndirect => {
@@ -142,7 +143,7 @@ fn execute<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args:
         if m.same[m.functions[f].to_u64()] != op.b { fail .BadSignature }
         enter_call(mut callers, at, base)?
         if f < m.hosts {
-          call_host(m, mut s, mut host, f, base + op.d.to_u64(), mut fuel, mut values)?
+          call_host(m, mut s, world, mut host, f, base + op.d.to_u64(), mut fuel, mut values)?
           callers.truncate(callers.len() - 1)
         } else {
           base += op.d.to_u64()
@@ -193,11 +194,11 @@ fn begin(m: Module, body: u64, base: u64, mut values: Vec<u64>) -> u64 fails { T
   f.at.to_u64()
 }
 
-fn call_host<H: Env>(m: Module, mut s: Instance, mut host: H, function: u64, base: u64, mut fuel: u64, mut values: Vec<u64>) fails { Trap } {
+fn call_host<W, H: Env<W>>(m: Module, mut s: Instance, world: W, mut host: H, function: u64, base: u64, mut fuel: u64, mut values: Vec<u64>) fails { Trap } {
   let n = m.takes(function)
   let gives = m.gives(function)
   if base + n + std.num.max(n, if gives { 1u64 } else { 0u64 }) > VALUE_LIMIT { fail .StackOverflow }
-  let result = host.call(function, values.view_of()[base..base + n], mut s.memory.view_of_mut(), mut fuel)?
+  let result = host.call(world, function, values.view_of()[base..base + n], mut s.memory.view_of_mut(), mut fuel)?
   if gives { values[base] = cut(m, function, result) }
 }
 
@@ -213,7 +214,7 @@ fn pay(mut fuel: u64, n: u64) fails { Trap } {
 
 const NOT_GROWN: u64 = 0xFFFFFFFF
 
-fn grow_memory<H: Env>(mut s: Instance, mut host: H, pages: u64, mut fuel: u64) -> u64 fails { Trap } {
+fn grow_memory<W, H: Env<W>>(mut s: Instance, mut host: H, pages: u64, mut fuel: u64) -> u64 fails { Trap } {
   if pages > PAGE { return NOT_GROWN }
   pay(mut fuel, pages * PAGE / BYTES_PER_COST)?
   let from = s.memory.len()

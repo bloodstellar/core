@@ -1,6 +1,5 @@
 namespace stellar.machine
 
-const RUNNING: u64 = 64
 const STRANGE: Fault = .Of(.WasmVm(.UnexpectedType))
 const ODD_SIZE: Fault = .Of(.WasmVm(.UnexpectedSize))
 const NO_SUCH: Fault = .Of(.WasmVm(.MissingValue))
@@ -8,25 +7,24 @@ const FORBIDDEN: Fault = .Of(.Context(.InvalidAction))
 
 /// Runs the function that a transaction asks for.
 fn Host.invoke(mut h: Host, shop: Shop, ask: stellar.xdr.InvokeContractArgs) -> stellar.xdr.ScVal fails { Fault } {
-  h.enter_frame()?
-  if !(ask.contract_address is .Contract(_)) { fail BAD_TYPE }
-  let name = h.take_in_name(ask.function_name)?
-  h.vs.b.pay_list(OUTCOME_LIST, LIST, ask.args.len())?
-  let args: Vec<u64> = Vec.with_capacity(ask.args.len())
-  for arg in ask.args { args.push(h.vs.take_in(arg)?) }
-  h.pay_name(name, ask.function_name)?
-  if ask.function_name.len() >= 2 && ask.function_name[0] == '_' && ask.function_name[1] == '_' { fail FORBIDDEN }
-  let end = h.run_contract(shop, name, ask.function_name, args)?
-  let end = no_error(end)?
+  let mark = h.enter_frame(Frame {})?
+  let end = try { h.answer(shop, ask)? }
+  let end = h.leave_frame(mark, end)?
   h.vs.give_out(end, .Other)?
 }
 
-/// Pays for what the network keeps to be able to undo a step.
-fn Host.enter_frame(mut h: Host) fails { Fault } {
-  h.vs.b.pay_list(LIST, HANDLE, 0)?
-  h.vs.b.pay_list(OUTCOME_LIST, HANDLE, 0)?
-  h.store.pay_copy(mut h.vs.b)?
-  h.vs.b.pay_list(LIST, CONTEXT, 1)?
+fn Host.answer(mut h: Host, shop: Shop, ask: stellar.xdr.InvokeContractArgs) -> u64 fails { Fault } {
+  let .Contract(contract) = ask.contract_address else { fail BAD_TYPE }
+  let name = h.take_in_name(ask.function_name)?
+  let args = h.vs.take_in_all(ask.args)?
+  h.call_contract(shop, contract, name, move args, .Plain)?
+}
+
+fn Values.take_in_all(mut vs: Values, args: Vec<stellar.xdr.ScVal>) -> Vec<u64> fails { Fault } {
+  vs.b.pay_list(OUTCOME_LIST, LIST, args.len())?
+  let list: Vec<u64> = Vec.with_capacity(args.len())
+  for arg in args { list.push(vs.take_in(arg)?) }
+  list
 }
 
 /// Makes the name of a function a value.
@@ -45,38 +43,55 @@ fn Host.pay_name(mut h: Host, name: u64, text: [u8]) fails { Fault } {
   h.vs.b.pay(COPY, text.len())?
 }
 
-/// A contract that ends with an error has failed.
-fn no_error(v: u64) -> u64 fails { Fault } {
-  if type_of(v) != ERROR { return v }
-  if middle(v) == 0 { fail .Of(.Contract((v >> HALF).to_u32())) }
-  fail FORBIDDEN
+/// The entry of a contract itself.
+fn Host.instance(mut h: Host, key: stellar.xdr.LedgerKey) -> stellar.xdr.ScContractInstance fails { Fault } {
+  let at = h.store.get(mut h.vs.b, key)?
+  h.vs.b.pay_instance(h.store.data(at)?)?
 }
 
-fn Host.run_contract(mut h: Host, shop: Shop, name: u64, text: [u8], args: Vec<u64>) -> u64 fails { Fault } {
-  let key = h.vs.b.data_key(h.contract, .LedgerKeyContractInstance, .Persistent)?
-  let at = h.store.get(mut h.vs.b, key)?
-  let .ContractInstance(instance) = h.store.data(at)?.val else { fail HOST_FAILED }
-  h.vs.b.pay(COPY, INSTANCE)?
-  h.vs.b.pay_inside_instance(instance)?
-  h.kept = instance.storage.clone()
+/// Pays for a copy of the entry of a contract itself.
+fn Budget.pay_instance(mut b: Budget, data: stellar.xdr.ContractDataEntry) -> stellar.xdr.ScContractInstance fails { Fault } {
+  let .ContractInstance(instance) = data.val else { fail HOST_FAILED }
+  b.pay(COPY, INSTANCE)?
+  b.pay_inside_instance(instance)?
+  instance.clone()
+}
+
+fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, text: [u8], move args: Vec<u64>) -> u64 fails { Fault } {
+  let key = h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)?
+  let instance = h.instance(key)?
   h.vs.b.pay_list(LIST, HANDLE, args.len())?
   let hash = match instance.executable {
     .Wasm(hash) => hash,
     .StellarAsset => { fail .Unable(.Asset) },
-    .ExternalRef(_) => { fail .Unable(.Reference) },
+    .ExternalRef(code) => h.follow(code)?,
   }
+  // the memory that a contract starts with is its own, but only once it has started
+  let before = h.frame.memory
   h.vs.b.pay(COPY, HASH)?
   let key = h.vs.b.code_key(hash)?
+  let frame = Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone() }
   if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
-    let state = h.start(ready, Inputs.of(ready.module))?
-    return h.run(ready.module, mut state, name, text, args)?
+    let state = h.start(shop, ready, Inputs.of(ready.module), mut frame)?
+    return h.run(shop, ready.module, mut state, text, move frame, before)?
   }
   let (code, inputs) = h.code(hash)?
   h.pay_parse(inputs)?
   let ready = make(code)?
   h.pay_imports(ready.module)?
-  let state = h.start(ready, inputs)?
-  h.run(ready.module, mut state, name, text, args)?
+  let state = h.start(shop, ready, inputs, mut frame)?
+  h.run(shop, ready.module, mut state, text, move frame, before)?
+}
+
+/// The code that someone has given a name.
+fn Host.follow(mut h: Host, code: stellar.xdr.ContractExecutableExternalRef) -> [u8; 32] fails { Fault } {
+  let key = h.vs.b.tag_key(code)?
+  let at = h.store.get(mut h.vs.b, key)?
+  let .Bytes(bytes) = h.store.data(at)?.val else { fail HOST_FAILED }
+  let at: u64 = 0
+  if bytes.len() != HASH { fail OTHER_SIZE }
+  h.vs.b.pay(COPY, HASH)?
+  stellar.xdr.read_array32(bytes, mut at) catch { _ => fail OTHER_SIZE }
 }
 
 /// What it depends on how much work it is to get code ready.
@@ -146,58 +161,66 @@ fn Host.pay_imports(mut h: Host, module: stellar.engine.Module) fails { Fault } 
   h.vs.b.pay_list(LIST, IMPORT_SIZE, seen.len())?
 }
 
-/// Makes the state that a contract starts with.
-fn Host.start(mut h: Host, code: Code, inputs: Inputs) -> stellar.engine.Instance fails { Fault } {
+/// Makes the state that a contract starts with, and finds out what it needs from the host.
+fn Host.start(mut h: Host, shop: Shop, code: Code, inputs: Inputs, mut frame: Frame) -> stellar.engine.Instance fails { Fault } {
   h.pay_start(inputs)?
   let module = code.module
   h.pay_imports(module)?
-  for export in module.exports() { if export.kind == .Memory && export.name == "memory" { h.has_memory = true } }
+  for export in module.exports() { if export.kind == .Memory && export.name == "memory" { frame.has_memory = true } }
   for import in module.imports() {
     if import.kind != .Function { fail .Unable(.Import) }
     let .Some(found) = find_function(import.module, import.name) else { fail .Unable(.Import) }
     let fits = module.takes(import.index) == FUNCTIONS[found].takes.len() && module.takes_longs(import.index) && module.gives_long(import.index)
     if !fits || code.version < FUNCTIONS[found].since { fail .Of(.WasmVm(.InvalidAction)) }
-    h.imports.push(found)
+    frame.imports.push(found)
   }
-  stellar.engine.Instance.new(module, mut h) catch { _ => fail OVER }
+  stellar.engine.Instance.new(module, shop, mut h) catch { _ => fail OVER }
 }
 
-/// Calls a function of a contract that is ready, and keeps what it has stored.
+/// Calls a function of a contract that has started. `before` is what the caller had in memory of its
+/// own before that.
 fn Host.run(
   mut h: Host,
+  shop: Shop,
   module: stellar.engine.Module,
   mut state: stellar.engine.Instance,
-  name: u64,
   text: [u8],
-  args: Vec<u64>,
+  move frame: Frame,
+  before: u64,
 ) -> u64 fails { Fault } {
-  h.vs.b.pay(COPY, HASH)?
-  h.vs.b.pay(ALLOC, RUNNING)?
-  h.vs.b.pay_list(LIST, 16, 1)?
-  h.enter_frame()?
+  frame.memory = h.frame.memory - before
+  h.frame.memory = before
+  let mark = h.enter_frame(move frame)?
+  let end = try { h.go(shop, module, mut state, text)? }
+  h.leave_frame(mark, end)?
+}
+
+fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: stellar.engine.Instance, text: [u8]) -> u64 fails { Fault } {
+  let args = h.frame.args.clone()
   h.vs.b.pay_list(LIST, 16, args.len())?
   let lent: Vec<u64> = Vec.with_capacity(args.len())
   for arg in args { lent.push(h.lend(arg)?) }
   h.vs.b.pay(INVOKE, 0)?
-  h.pay_name(name, text)?
+  h.pay_name(h.frame.name, text)?
   let function = function_named(module, text)?
   if lent.len() > MOST_ARGS { fail BAD_CODE }
-  h.given = h.vs.b.fuel()
   if module.takes(function) != lent.len() { fail ODD_SIZE }
   if !module.takes_longs(function) { fail STRANGE }
   if !module.gives(function) { fail ODD_SIZE }
+  h.given = h.vs.b.fuel()
   let fuel = h.given
-  let end = try { state.call(module, mut h, function, lent, mut fuel)? }
-  h.settle(fuel)?
+  let end = try { state.call(module, shop, mut h, function, lent, mut fuel)? }
+  let paid = try { h.settle(fuel)? }
+  // a contract that called this one has nothing to do with it
+  h.given = 0
+  paid?
   let result = match end {
     .Ok(result) => result,
-    .Err(trap) => { fail h.fault ?? fault_of(trap) },
+    .Err(.Host) => { fail std.mem.take(mut h.fault) ?? fault_of(.Host) },
+    .Err(trap) => { fail fault_of(trap) },
   }
   if !module.gives_long(function) || !is_good(result) { fail BAD_TYPE }
-  let result = no_error(h.known(result)?)?
-  h.save_own()?
-  h.free()
-  result
+  h.known(result)?
 }
 
 fn function_named(module: stellar.engine.Module, text: [u8]) -> u64 fails { Fault } {

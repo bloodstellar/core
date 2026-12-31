@@ -127,7 +127,7 @@ fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) 
     if !makers.is_empty() { return d.call(mut m, mut p, makers[d.below(makers.len())], depth - 1) }
   }
   match wanted {
-    'S' => m.push(d.below(1 << 18) << 8 | 14),
+    'S' => m.push(if d.often(50) { d.below(1 << 18) << 8 | 14 } else { small_name(NAMED[d.below(NAMED.len())]) }),
     'c' => m.push(d.next() << 8 | 12),
     'd' => m.push(d.next() << 8 | 13),
     'W' => m.push(d.next() << 8 | 6),
@@ -136,6 +136,19 @@ fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) 
     // there is nothing that could be right
     _ => m.load(d.below(PARAMS)),
   }
+}
+
+const NAMED: [str; 5] = ["mix", "echo", "put", "get", "stop"]
+
+/// A short name as a value.
+fn small_name(name: str) -> u64 {
+  let v: u64 = 0
+  for b in std.bytes.of_str(name) {
+    // the network counts the letters of a name in the order that this list has, from one on
+    let letter = (std.slice.find_index(LETTERS, |x| x == b) ?? 0) + 1
+    v = v << 6 | letter
+  }
+  v << 8 | 14
 }
 
 fn find_host(module: str, name: str) -> u64 {

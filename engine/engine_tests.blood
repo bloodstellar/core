@@ -2,8 +2,8 @@ namespace stellar.engine
 
 struct Nobody {}
 
-impl Env for Nobody {
-  fn call(mut _host: Nobody, _function: u64, _args: [u64], mut _memory: [u8], mut _fuel: u64) -> u64 fails { Trap } { fail .Host }
+impl Env<()> for Nobody {
+  fn call(mut _host: Nobody, _world: (), _function: u64, _args: [u64], mut _memory: [u8], mut _fuel: u64) -> u64 fails { Trap } { fail .Host }
   fn grow(mut _host: Nobody, _from: u64, _to: u64, _most: u64) -> Growth { .Allowed }
 }
 
@@ -19,8 +19,8 @@ fn one(body: [u8]) -> Vec<u8> {
 fn answer(body: [u8], n: u64, mut fuel: u64) -> Result<u64, Trap> fails { Refused } {
   let m = load(one(body))?
   let host = Nobody {}
-  let s = Instance.new(m, mut host)?
-  try s.call(m, mut host, 0, [n], mut fuel)
+  let s = Instance.new(m, (), mut host)?
+  try s.call(m, (), mut host, 0, [n], mut fuel)
 }
 
 test "a loop adds numbers and pays for each round" {

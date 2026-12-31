@@ -1,0 +1,166 @@
+namespace stellar.machine
+
+/// What belongs to one call of a contract, or to what a transaction asks for itself.
+struct Frame {
+  // nobody's if it is the transaction
+  contract: Option<[u8; 32]> = .None
+  name: u64 = VOID
+  args: Vec<u64> = []
+  // what it calls from the host, by the place in the list of all functions
+  imports: Vec<u64> = []
+  has_memory: bool = false
+  // what the contract calls its objects by
+  handles: Vec<u64> = []
+  // the data in the entry of the contract itself, as it is in the ledger and as the contract sees it
+  kept: Option<Vec<stellar.xdr.ScMapEntry>> = .None
+  own: Option<Vec<Pair>> = .None
+  own_changed: bool = false
+  // memory that is given back when the contract is done
+  memory: u64 = 0
+}
+
+/// Where everything was before a call, to go back there if it fails.
+struct Mark { changes: u64, events: u64, auth: AuthMark }
+
+const MOST_CALLS: u64 = 100
+
+/// The contract that is running.
+fn Host.contract(h: Host) -> [u8; 32] { h.frame.contract ?? [0; 32] }
+
+fn Host.enter_frame(mut h: Host, move frame: Frame) -> Mark fails { Fault } {
+  if h.callers.len() >= MOST_CALLS { fail TOO_DEEP }
+  let auth = h.enter_auth(frame)?
+  h.store.pay_copy(mut h.vs.b)?
+  h.vs.b.pay_list(LIST, CONTEXT, 1)?
+  h.callers.push(std.mem.replace(mut h.frame, move frame))
+  Mark { changes: h.store.changes.len(), events: h.events.len(), auth }
+}
+
+/// Ends a call. What it has done stays only if it went well.
+fn Host.leave_frame(mut h: Host, mark: Mark, end: Result<u64, Fault>) -> u64 fails { Fault } {
+  let result = try { h.keep_work(end?)? }
+  let caller = (try h.callers.pop()).ok() ?? Frame {}
+  let frame = std.mem.replace(mut h.frame, move caller)
+  if result is .Err(_) {
+    h.store.undo(mark.changes)
+    for i in mark.events..h.events.len() { h.events[i].is_undone = true }
+    h.undo_auth(mark.auth)?
+  }
+  h.leave_auth()
+  h.vs.b.give_back(frame.memory)
+  result?
+}
+
+/// Makes what a call has done count, if it did not end with an error.
+fn Host.keep_work(mut h: Host, end: u64) -> u64 fails { Fault } {
+  let result = no_error(end)?
+  if h.save_own()? { h.refresh_callers()? }
+  result
+}
+
+/// A contract that ends with an error has failed.
+fn no_error(v: u64) -> u64 fails { Fault } {
+  if type_of(v) != ERROR { return v }
+  if middle(v) == 0 { fail .Of(.Contract((v >> HALF).to_u32())) }
+  fail FORBIDDEN
+}
+
+/// Lets calls of the same contract that still run see what this one has stored.
+fn Host.refresh_callers(mut h: Host) fails { Fault } {
+  let contract = h.contract()
+  for i in 0..h.callers.len() {
+    if h.callers[i].contract != .Some(contract) { continue }
+    let key = h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)?
+    let kept = h.instance(key)?.storage
+    let own = h.read_own(kept)?
+    h.callers[i].kept = move kept
+    h.callers[i].own = .Some(move own)
+    h.callers[i].own_changed = false
+  }
+}
+
+/// How a contract gets called.
+@derive(Copy, Eq)
+enum Way {
+  /// By a transaction, or by another contract.
+  Plain
+  /// To find out whether it allows something. A contract may ask itself.
+  Check
+  /// To find out whether it allows something for an account that trusts it.
+  Helper
+}
+
+fn Host.call_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, move args: Vec<u64>, way: Way) -> u64 fails { Fault } {
+  let text = h.vs.name_text(name)?
+  if way == .Plain {
+    h.pay_name(name, text)?
+    if text.len() >= 2 && text[0] == '_' && text[1] == '_' { fail FORBIDDEN }
+  }
+  if h.calls_since(contract) is .Some(n) {
+    if way != .Check || n > 0 { fail FORBIDDEN }
+    h.save_own()?
+  }
+  h.run_contract(shop, contract, name, text, move args)?
+}
+
+/// How many other contracts have been called since one that still runs.
+fn Host.calls_since(h: Host, contract: [u8; 32]) -> Option<u64> {
+  if h.frame.contract == .Some(contract) { return .Some(0) }
+  let n: u64 = if h.frame.contract.is_some() { 1 } else { 0 }
+  for i in 0..h.callers.len() {
+    let other = h.callers[h.callers.len() - 1 - i].contract
+    if other == .Some(contract) { return .Some(n) }
+    if other.is_some() { n += 1 }
+  }
+  .None
+}
+
+/// If a contract that calls another one may go on after this.
+fn can_go_on(fault: Fault) -> bool {
+  match fault {
+    .Of(.Contract(_)) => true,
+    .Of(.Storage(.ExceededLimit)) | .Of(.Budget(.ExceededLimit)) | .Unable(_) => false,
+    .Of(error) => !is_internal(error),
+  }
+}
+
+fn Host.on_call(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fails { Fault } {
+  let args = h.vs.copy_list(a[2])?
+  let contract = h.contract_of(a[0])?
+  let name = a[1]
+  if import == .Call { return h.call_contract(shop, contract, name, move args, .Plain)? }
+  let depth = h.vs.b.depth
+  h.call_contract(shop, contract, name, move args, .Plain) catch {
+    fault => {
+      h.vs.b.depth = depth
+      if !can_go_on(fault) { fail fault }
+      match fault {
+        .Of(.Contract(n)) => write_error(.Contract(n)),
+        _ => write_error(.Context(.InvalidAction)),
+      }
+    },
+  }
+}
+
+/// What a value that is an address stands for.
+fn Host.address_of(mut h: Host, v: u64) -> stellar.xdr.ScAddress fails { Fault } {
+  h.vs.b.visit(1)?
+  h.vs.b.pay(COPY, ADDRESS)?
+  let .Address(address) = h.vs.one(v)? else { fail .Of(.Object(.InternalError)) }
+  address
+}
+
+fn Host.contract_of(mut h: Host, v: u64) -> [u8; 32] fails { Fault } {
+  let .Contract(id) = h.address_of(v)? else { fail .Of(.Object(.InvalidInput)) }
+  id
+}
+
+fn Values.copy_list(mut vs: Values, v: u64) -> Vec<u64> fails { Fault } {
+  vs.b.visit(1)?
+  let list = vs.list(v)?.to_owned()
+  vs.b.pay_list(LIST, HANDLE, list.len())?
+  list
+}
+
+/// The letters of a name.
+fn Values.name_text(vs: Values, name: u64) -> Vec<u8> fails { Fault } { if is_object(name) { vs.bytes(name)?.to_vec() } else { symbol_text(name) } }

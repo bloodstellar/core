@@ -2,7 +2,7 @@ namespace machine_bench
 
 /// The functions of the host that made-up contracts call: module, name, a letter for each argument
 /// and one for the result. The letters are those of the machine, and lower ones for numbers that mean something.
-const HOST: [(str, str, str, str); 103] = [
+const HOST: [(str, str, str, str); 122] = [
   ("x", "_", "nnvn", "V"),
   ("x", "0", "VV", "R"),
   ("x", "1", ";V", "V"),
@@ -78,8 +78,18 @@ const HOST: [(str, str, str, str); 103] = [
   ("l", "0", "qp", "V"),
   ("l", "1", "qp", "V"),
   ("l", "2", "qp", "V"),
+  ("l", "6", "8", "V"),
   ("l", "7", "qptt", "V"),
   ("l", "8", "tt", "V"),
+  ("l", "9", "=tt", "V"),
+  ("l", "c", "=tt", "V"),
+  ("l", "d", "=tt", "V"),
+  ("l", "f", "qpttt", "V"),
+  ("l", "g", "=pttt", "V"),
+  ("l", "h", "9", "?"),
+  ("l", "j", "=?", "V"),
+  ("d", "_", "=S;", "V"),
+  ("d", "0", "=S;", "V"),
   ("b", "_", "V", "8"),
   ("b", "0", "8", "V"),
   ("b", "1", "8nmn", "V"),
@@ -106,4 +116,13 @@ const HOST: [(str, str, str, str); 103] = [
   ("b", "m", "Skn", "U"),
   ("b", "n", "9", "8"),
   ("b", "o", "8", "9"),
+  ("a", "_", "=;", "V"),
+  ("a", "0", "=", "V"),
+  ("a", "3", ";", "V"),
+  ("a", "4", ">", "="),
+  ("a", "5", ">", "W"),
+  ("a", "6", "=", "V"),
+  ("a", "9", "", ";"),
+  ("a", "a", "=", "V"),
+  ("t", "_", "", "V"),
 ]

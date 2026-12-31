@@ -154,3 +154,33 @@ fn steps_of_pairs(pairs: Option<Vec<stellar.xdr.ScMapEntry>>) -> u64 {
 
 /// Fails if a key of a footprint is too deep.
 fn need_short(keys: Vec<stellar.xdr.LedgerKey>) fails { Fault } { for key in keys { if key is .ContractData(data) { need(MOST_STEPS - 5, steps_of(data.key))? } } }
+
+/// How many steps it takes to get to the end of a permission.
+fn steps_of_permission(v: stellar.xdr.SorobanAuthorizationEntry) -> u64 {
+  let proof = match v.credentials {
+    .SourceAccount => 4,
+    .Address(c) | .AddressV2(c) => 3 + steps_of(c.signature),
+    .AddressWithDelegates(c) => std.num.max(4 + steps_of(c.address_credentials.signature), 3 + steps_of_signers(c.delegates)),
+  }
+  std.num.max(proof, 1 + steps_of_invocation(v.root_invocation))
+}
+
+fn steps_of_signers(list: Vec<stellar.xdr.SorobanDelegateSignature>) -> u64 {
+  let most: u64 = 1
+  for s in list {
+    most = std.num.max(most, 1 + std.num.max(STEPS_OF_ADDRESS, std.num.max(steps_of(s.signature), steps_of_signers(s.nested_delegates))))
+  }
+  1 + most
+}
+
+fn steps_of_invocation(v: stellar.xdr.SorobanAuthorizedInvocation) -> u64 {
+  let most: u64 = 8
+  let args = match v.function {
+    .ContractFn(f) => f.args.clone(),
+    .CreateContractHostFn(_) => [],
+    .CreateContractV2HostFn(c) => c.constructor_args.clone(),
+  }
+  for arg in args { most = std.num.max(most, 4 + steps_of(arg)) }
+  for below in v.sub_invocations { most = std.num.max(most, 2 + steps_of_invocation(below)) }
+  most
+}

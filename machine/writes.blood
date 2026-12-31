@@ -54,16 +54,20 @@ fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal, left: u64) fails { Fa
       b.write_address(address)?
     },
     .ContractInstance(instance) => {
-      match instance.executable {
-        .Wasm(_) => b.write_hash()?,
-        .StellarAsset => b.write(NUMBER)?,
-        .ExternalRef(other) => {
-          b.write(NUMBER)?
-          b.write_address(other.executable_owner)?
-          b.write_bytes(other.tag.len())?
-        },
-      }
+      b.write_code(instance.executable)?
       b.write_pairs(instance.storage, left - 2)?
+    },
+  }
+}
+
+fn Budget.write_code(mut b: Budget, code: stellar.xdr.ContractExecutable) fails { Fault } {
+  match code {
+    .Wasm(_) => b.write_hash()?,
+    .StellarAsset => b.write(NUMBER)?,
+    .ExternalRef(other) => {
+      b.write(NUMBER)?
+      b.write_address(other.executable_owner)?
+      b.write_bytes(other.tag.len())?
     },
   }
 }
@@ -124,6 +128,16 @@ fn Budget.write_asset(mut b: Budget, asset: stellar.xdr.TrustLineAsset) fails { 
     },
     .PoolShare(_) => b.write(HASH)?,
   }
+}
+
+/// An asset is written like that of a trust line, but it is never a share of a pool.
+fn Budget.write_plain_asset(mut b: Budget, asset: stellar.xdr.Asset) fails { Fault } {
+  let same: stellar.xdr.TrustLineAsset = match asset {
+    .Native => .Native,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+  }
+  b.write_asset(same)?
 }
 
 fn Budget.write_entry(mut b: Budget, entry: stellar.xdr.LedgerEntry) fails { Fault } {

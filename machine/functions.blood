@@ -106,17 +106,40 @@ enum Import {
   SymbolIndexInLinearMemory
   StringToBytes
   BytesToString
+  UpdateCurrentContractWasm
+  ExtendContractInstanceAndCodeTtl
+  ExtendContractInstanceTtl
+  ExtendContractCodeTtl
+  ExtendContractDataTtlV2
+  ExtendContractInstanceAndCodeTtlV2
+  CreateExecutableTag
+  UpdateCurrentContractExecutableRef
+  Call
+  TryCall
+  RequireAuthForArgs
+  RequireAuth
+  AuthorizeAsCurrContract
+  GetAddressFromMuxedAddress
+  GetIdFromMuxedAddress
+  GetAddressExecutable
+  GetDelegatedSignersForCurrentAuthCheck
+  DelegateAccountAuth
+  Dummy0
+  ProtocolGatedDummy
 }
 
 @derive(Copy)
-enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes }
+enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Calls, Auth, Code }
 
 /// A function of the host by the names that contracts know it by. `takes` has a letter for each
 /// argument: R for a plain number, V for any value, and what else there is in `fits_letter`. Contracts
 /// that were made for a version before `since` cannot call it.
 struct Function { module: str, part: Part, name: str, since: u32, takes: str, gives_raw: bool, import: Import }
 
-const FUNCTIONS: [Function; 103] = [
+// for what was only there for a while, before the first version that is here
+const NEVER: u32 = std.u32.MAX
+
+const FUNCTIONS: [Function; 123] = [
   Function { module: "x", part: .Context, name: "_", since: 0, takes: "UUUU", gives_raw: false, import: .LogFromLinearMemory },
   Function { module: "x", part: .Context, name: "0", since: 0, takes: "VV", gives_raw: true, import: .ObjCmp },
   Function { module: "x", part: .Context, name: "1", since: 0, takes: ";V", gives_raw: false, import: .ContractEvent },
@@ -220,6 +243,26 @@ const FUNCTIONS: [Function; 103] = [
   Function { module: "b", part: .Bytes, name: "m", since: 0, takes: "SUU", gives_raw: false, import: .SymbolIndexInLinearMemory },
   Function { module: "b", part: .Bytes, name: "n", since: 23, takes: "9", gives_raw: false, import: .StringToBytes },
   Function { module: "b", part: .Bytes, name: "o", since: 23, takes: "8", gives_raw: false, import: .BytesToString },
+  Function { module: "l", part: .Code, name: "6", since: 0, takes: "8", gives_raw: false, import: .UpdateCurrentContractWasm },
+  Function { module: "l", part: .Ledger, name: "9", since: 0, takes: "=UU", gives_raw: false, import: .ExtendContractInstanceAndCodeTtl },
+  Function { module: "l", part: .Ledger, name: "c", since: 21, takes: "=UU", gives_raw: false, import: .ExtendContractInstanceTtl },
+  Function { module: "l", part: .Ledger, name: "d", since: 21, takes: "=UU", gives_raw: false, import: .ExtendContractCodeTtl },
+  Function { module: "l", part: .Ledger, name: "f", since: 26, takes: "VRUUU", gives_raw: false, import: .ExtendContractDataTtlV2 },
+  Function { module: "l", part: .Ledger, name: "g", since: 26, takes: "=RUUU", gives_raw: false, import: .ExtendContractInstanceAndCodeTtlV2 },
+  Function { module: "l", part: .Code, name: "h", since: 28, takes: "9", gives_raw: false, import: .CreateExecutableTag },
+  Function { module: "l", part: .Code, name: "j", since: 28, takes: "=?", gives_raw: false, import: .UpdateCurrentContractExecutableRef },
+  Function { module: "d", part: .Calls, name: "_", since: 0, takes: "=S;", gives_raw: false, import: .Call },
+  Function { module: "d", part: .Calls, name: "0", since: 0, takes: "=S;", gives_raw: false, import: .TryCall },
+  Function { module: "a", part: .Auth, name: "_", since: 0, takes: "=;", gives_raw: false, import: .RequireAuthForArgs },
+  Function { module: "a", part: .Auth, name: "0", since: 0, takes: "=", gives_raw: false, import: .RequireAuth },
+  Function { module: "a", part: .Auth, name: "3", since: 0, takes: ";", gives_raw: false, import: .AuthorizeAsCurrContract },
+  Function { module: "a", part: .Code, name: "4", since: 23, takes: ">", gives_raw: false, import: .GetAddressFromMuxedAddress },
+  Function { module: "a", part: .Code, name: "5", since: 23, takes: ">", gives_raw: false, import: .GetIdFromMuxedAddress },
+  Function { module: "a", part: .Code, name: "6", since: 23, takes: "=", gives_raw: false, import: .GetAddressExecutable },
+  Function { module: "a", part: .Auth, name: "9", since: 27, takes: "", gives_raw: false, import: .GetDelegatedSignersForCurrentAuthCheck },
+  Function { module: "a", part: .Auth, name: "a", since: 27, takes: "=", gives_raw: false, import: .DelegateAccountAuth },
+  Function { module: "t", part: .Code, name: "_", since: 0, takes: "", gives_raw: false, import: .Dummy0 },
+  Function { module: "t", part: .Code, name: "0", since: NEVER, takes: "", gives_raw: false, import: .ProtocolGatedDummy },
 ]
 
 /// Where a function is in the list.

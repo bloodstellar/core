@@ -55,8 +55,7 @@ pub fn call(
   let .V1(data) = tx.body.ext else { return .Done(broken("the call has no resources")) }
   let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Done(broken("the transaction calls no contract")) }
   let .InvokeContract(ask) = op.host_function else { return .Unable("contracts can only be called yet, not made") }
-  if !op.auth.is_empty() { return .Unable("calls that someone has to allow are not built yet") }
-  let sizes = sizes_of(data.resources, op.host_function) catch { e => return .Done(broken("the call has no wire form: $e")) }
+  let sizes = sizes_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
   let budget = Budget.new(terms, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
   let job = Job {
     b: move budget,
@@ -71,7 +70,7 @@ pub fn call(
       temporary: terms.settings.archival.temp_rent_rate_denominator,
     },
   }
-  let yield = job.run(shop, sizes, data.resources.footprint, ask, scene) catch {
+  let yield = job.run(shop, sizes, data.resources.footprint, ask, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
     fault => match fault {
       .Unable(gap) => return .Unable(gap.show()),
       .Of(error) => {
@@ -83,18 +82,31 @@ pub fn call(
   .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak })
 }
 
+fn key_of_account(account: stellar.xdr.MuxedAccount) -> [u8; 32] {
+  match account {
+    .Ed25519(key) => key,
+    .MuxedEd25519(m) => m.ed25519,
+  }
+}
+
 fn broken(move why: str) -> stellar.apply.Ran { stellar.apply.Ran { end: .Broken(why), instructions: 0, memory: 0 } }
 
 /// How long the parts of a call are in their wire form.
-@derive(Copy)
-struct Sizes { resources: u64, function: u64 }
+struct Sizes { resources: u64, function: u64, permissions: Vec<u64> }
 
-fn sizes_of(resources: stellar.xdr.SorobanResources, function: stellar.xdr.HostFunction) -> Sizes fails { stellar.xdr.Error } {
+fn sizes_of(resources: stellar.xdr.SorobanResources, function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> Sizes fails { stellar.xdr.Error } {
   let out: Vec<u8> = []
   stellar.xdr.SorobanResources.write(resources, mut out)?
   let first = out.len()
   stellar.xdr.HostFunction.write(function, mut out)?
-  Sizes { resources: first, function: out.len() - first }
+  let second = out.len()
+  let permissions: Vec<u64> = Vec.with_capacity(auth.len())
+  for entry in auth {
+    let before = out.len()
+    stellar.xdr.SorobanAuthorizationEntry.write(entry, mut out)?
+    permissions.push(out.len() - before)
+  }
+  Sizes { resources: first, function: second - first, permissions }
 }
 
 /// One call from its beginning to its end.
@@ -122,6 +134,8 @@ fn Job.run(
   sizes: Sizes,
   footprint: stellar.xdr.LedgerFootprint,
   ask: stellar.xdr.InvokeContractArgs,
+  auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
+  source: [u8; 32],
   scene: stellar.apply.Scene,
 ) -> stellar.apply.Yield fails { Fault } {
   j.b.pay(READ, sizes.resources)?
@@ -145,25 +159,29 @@ fn Job.run(
   for i in 0..first { store.bring(mut j.b, footprint.read_only[i], scene.held[i], j.sequence)? }
   for i in 0..footprint.read_write.len() { store.bring(mut j.b, footprint.read_write[i], scene.held[first + i], j.sequence)? }
   store.pay_copy(mut j.b)?
-  j.b.pay_list(OUTCOME_LIST, PERMISSION, 0)?
+  j.b.pay_list(OUTCOME_LIST, PERMISSION, auth.len())?
+  for i in 0..auth.len() {
+    j.b.pay(READ, sizes.permissions[i])?
+    if sizes.permissions[i] > SHORT_WIRE { need(MOST_STEPS, steps_of_permission(auth[i]))? }
+  }
   j.b.pay(READ, sizes.function)?
   if sizes.function > SHORT_WIRE { for arg in ask.args { need(MOST_STEPS - 3, steps_of(arg))? } }
   j.b.pay(READ, SOURCE_SIZE)?
-  j.b.pay_list(LIST, 1, 0)?
-  j.b.pay_for(SHA256, 2, SEED_SIZE)?
-  let contract: [u8; 32] = if ask.contract_address is .Contract(id) { id } else { [0; 32] }
   // the budget goes with the host while the contract runs, and comes back in any case
   let empty = Budget { work_prices: [], memory_prices: [], most_work: 0, most_memory: 0 }
   let h = Host {
     vs: Values { b: std.mem.replace(mut j.b, move empty), things: [] },
     store: move store,
-    contract,
+    auth: Auth {},
     now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl },
     temporary_until: j.until(j.archival.min_temporary_ttl),
     persistent_until,
   }
-  let value = try { h.invoke(shop, ask)? }
-  h.free()
+  let value = try {
+    h.learn_permissions(auth, source)?
+    h.vs.b.pay_for(SHA256, 2, SEED_SIZE)?
+    h.invoke(shop, ask)?
+  }
   let events = try { h.tell()? }
   std.mem.swap(mut j.b, mut h.vs.b)
   let events = events?

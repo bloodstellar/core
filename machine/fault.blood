@@ -10,13 +10,12 @@ enum Fault {
 }
 
 @derive(Copy)
-enum Gap { Import, Asset, Reference }
+enum Gap { Import, Asset }
 
 fn Gap.show(gap: Gap) -> str {
   match gap {
     .Import => "the contract uses a function of the host that is not built yet",
     .Asset => "contracts of assets are not built yet",
-    .Reference => "contracts that take their code from another one are not built yet",
   }
 }
 

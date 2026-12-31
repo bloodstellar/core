@@ -1,0 +1,628 @@
+namespace machine_bench
+
+// Contracts that call each other in a way that is known before, so that those who have to allow
+// something can do so.
+
+/// A contract that does what it was written to do. All values that it needs are in one list.
+struct Act {
+  id: [u8; 32]
+  p: Probe
+  values: Vec<stellar.xdr.ScVal> = []
+  scripts: Vec<Script> = []
+  // who it asks when it has to allow something
+  helpers: Vec<stellar.xdr.ScAddress> = []
+  // whose code it runs, by a name, if it is not its own
+  tag: Option<Vec<u8>> = .None
+}
+
+struct Script { name: str, takes: u64, body: Vec<u8> }
+
+struct Holder { seed: [u8; 32], key: [u8; 32], others: Vec<([u8; 32], u32)>, thresholds: [u8; 4], is_there: bool }
+
+/// A call as it will happen, with everyone who has to allow it.
+struct Deed { place: u64, name: str, args: Vec<stellar.xdr.ScVal>, needs: Vec<Need>, below: Vec<u64> = [] }
+
+struct Need { address: stellar.xdr.ScAddress, args: Vec<stellar.xdr.ScVal> }
+
+struct Used { place: u64, key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability }
+
+struct Play { acts: Vec<Act>, holders: Vec<Holder>, deeds: Vec<Deed> = [], used: Vec<Used> = [], steps: Vec<str> = [] }
+
+const MOST_WORK: u32 = 60_000_000
+const PLAY_AT: u64 = 1_024
+const CHECK: str = "__check_auth"
+const SOURCE: [u8; 32] = [9; 32]
+
+fn same_address(x: stellar.xdr.ScAddress, y: stellar.xdr.ScAddress) -> bool { stellar.values.order(.Address(x), .Address(y)) is .Equal }
+
+fn sym(name: str) -> stellar.xdr.ScVal { .Symbol(std.bytes.of_str(name)) }
+
+fn list(items: Vec<stellar.xdr.ScVal>) -> stellar.xdr.ScVal { .Vec(.Some(items.clone())) }
+
+fn table(pairs: Vec<(str, stellar.xdr.ScVal)>) -> stellar.xdr.ScVal {
+  let entries: Vec<stellar.xdr.ScMapEntry> = []
+  for (name, val) in pairs { entries.push(stellar.xdr.ScMapEntry { key: sym(name), val: val.clone() }) }
+  .Map(.Some(entries))
+}
+
+fn Act.address(a: Act) -> stellar.xdr.ScAddress { .Contract(a.id) }
+
+/// Puts one of the values of a contract on the stack. `takes` is how many arguments the function has.
+fn Act.value(mut a: Act, mut body: Vec<u8>, takes: u64, v: stellar.xdr.ScVal) {
+  a.values.push(v.clone())
+  body.push(0x20)
+  leb(mut body, takes)
+  put(mut body, number(a.values.len() - 1 << 32 | 4))
+  a.host(mut body, "v", "1")
+}
+
+fn Act.host(mut a: Act, mut body: Vec<u8>, module: str, name: str) {
+  body.push(0x10)
+  leb(mut body, a.p.import(find_host(module, name)))
+}
+
+fn Dice.who(mut d: Dice, play: Play) -> stellar.xdr.ScAddress {
+  if d.slips(40) { return d.address() }
+  if d.often(45) { return play.acts[d.below(play.acts.len())].address() }
+  let i = d.below(play.holders.len() + 1)
+  if i == play.holders.len() { .Account(.PublicKeyTypeEd25519(SOURCE)) } else { .Account(.PublicKeyTypeEd25519(play.holders[i].key)) }
+}
+
+fn Dice.few(mut d: Dice, play: Play) -> Vec<stellar.xdr.ScVal> {
+  let out: Vec<stellar.xdr.ScVal> = []
+  for _ in 0..d.below(4) { out.push(if d.often(30) { .Address(d.who(play)) } else { d.value(1) }) }
+  out
+}
+
+/// Writes a function of a contract and all that it calls. Gives its place among the deeds.
+fn Dice.write(mut d: Dice, mut play: Play, place: u64, trail: Vec<u64>, depth: u64) -> u64 {
+  let args = d.few(play)
+  let takes = args.len()
+  let at = play.deeds.len()
+  let name = if d.often(70) { "f$at" } else { "a_function_numbered_$at" }
+  play.deeds.push(Deed { place, name: name.clone(), args, needs: [] })
+  let body: Vec<u8> = []
+  let inner = trail.clone()
+  inner.push(place)
+  for _ in 0..1 + d.below(4) {
+    match d.below(10) {
+      0 | 1 | 2 => d.require(mut play, mut body, at),
+      3 | 4 | 5 | 6 => {
+        let other = d.below(play.acts.len())
+        if depth == 0 || inner.contains(other) && !d.slips(40) { continue }
+        let below = d.write(mut play, other, inner, depth - 1)
+        play.deeds[at].below.push(below)
+        if d.often(70) { d.grant(mut play, mut body, at, below) }
+        let is_try = d.often(35)
+        let (asked, given) = (play.deeds[below].name.clone(), play.deeds[below].args.clone())
+        let address = play.acts[other].address()
+        play.act(place, mut body, takes, .Address(address))
+        play.act(place, mut body, takes, sym(asked))
+        play.act(place, mut body, takes, list(given))
+        play.acts[place].host(mut body, "d", if is_try { "0" } else { "_" })
+        play.steps.push("$name ${if is_try { "tries" } else { "calls" }} $asked")
+        body.push(0x1A)
+      },
+      _ => d.touch(mut play, mut body, place, takes),
+    }
+  }
+  match d.below(12) {
+    0 if !d.is_calm => if d.often(30) { body.push(0) } else { put(mut body, number(d.below(9) << 32 | 3)) },
+    1 => put(mut body, number(if d.often(80) { d.below(3) << 32 | 3 } else { 2 << 32 | 1 << 8 | 3 })),
+    2 | 3 | 4 => {
+      let v = d.value(1)
+      play.act(place, mut body, takes, v)
+    },
+    _ => put(mut body, [0x42, 2]),
+  }
+  play.acts[place].scripts.push(Script { name, takes, body })
+  at
+}
+
+fn Play.act(mut play: Play, place: u64, mut body: Vec<u8>, takes: u64, v: stellar.xdr.ScVal) { play.acts[place].value(mut body, takes, v) }
+
+/// Every contract calls the next one, about as deep as the network lets them.
+fn Dice.chain(mut d: Dice, mut play: Play) -> u64 {
+  let n = play.acts.len()
+  let (tries, asks) = (d.below(3), d.below(3) * 40)
+  for i in 0..n { play.deeds.push(Deed { place: i, name: "f$i", args: [], needs: [], below: if i + 1 < n { [i + 1] } else { [] } }) }
+  for i in 0..n {
+    let body: Vec<u8> = []
+    if d.often(asks) { d.require(mut play, mut body, i) }
+    if i + 1 < n {
+      let address = play.acts[i + 1].address()
+      play.act(i, mut body, 0, .Address(address))
+      play.act(i, mut body, 0, sym("f${i + 1}"))
+      play.act(i, mut body, 0, list([]))
+      play.acts[i].host(mut body, "d", if d.below(40) < tries { "0" } else { "_" })
+      body.push(0x1A)
+    }
+    put(mut body, [0x42, 2])
+    play.acts[i].scripts.push(Script { name: "f$i", takes: 0, body })
+  }
+  0
+}
+
+/// Lets a function ask for the permission of someone.
+fn Dice.require(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64) {
+  let (place, takes) = (play.deeds[at].place, play.deeds[at].args.len())
+  let address = d.who(play)
+  for need in play.deeds[at].needs { if same_address(need.address, address) && !d.slips(20) { return } }
+  play.act(place, mut body, takes, .Address(address))
+  let args = play.deeds[at].args.clone()
+  if d.often(40) {
+    args = d.few(play)
+    play.act(place, mut body, takes, list(args))
+    play.acts[place].host(mut body, "a", "_")
+  } else {
+    play.acts[place].host(mut body, "a", "0")
+  }
+  body.push(0x1A)
+  play.steps.push("${play.deeds[at].name} needs ${stellar.values.show(.Address(address))}")
+  play.deeds[at].needs.push(Need { address, args })
+}
+
+/// Lets a contract allow what those that it calls ask of it.
+fn Dice.grant(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64, below: u64) {
+  let (place, takes) = (play.deeds[at].place, play.deeds[at].args.len())
+  let own = play.acts[place].address()
+  let trees: Vec<stellar.xdr.SorobanAuthorizedInvocation> = []
+  for i in play.deeds[below].below { play.trees(i, own, mut trees) }
+  if trees.is_empty() && !d.slips(12) { return }
+  let items: Vec<stellar.xdr.ScVal> = [d.grant_of(tree) for tree in trees]
+  if d.slips(12) { items.push(d.odd_grant()) }
+  play.act(place, mut body, takes, list(items))
+  play.acts[place].host(mut body, "a", "3")
+  body.push(0x1A)
+  play.steps.push("${play.deeds[at].name} grants ${items.len()}")
+}
+
+/// What someone has to allow of a deed, as trees.
+fn Play.trees(play: Play, at: u64, address: stellar.xdr.ScAddress, mut out: Vec<stellar.xdr.SorobanAuthorizedInvocation>) {
+  let deed = play.deeds[at]
+  let inside: Vec<stellar.xdr.SorobanAuthorizedInvocation> = []
+  for below in deed.below { play.trees(below, address, mut inside) }
+  for need in deed.needs {
+    if !same_address(need.address, address) { continue }
+    let ask = stellar.xdr.InvokeContractArgs {
+      contract_address: play.acts[deed.place].address(),
+      function_name: std.bytes.of_str(deed.name),
+      args: need.args.clone(),
+    }
+    out.push(stellar.xdr.SorobanAuthorizedInvocation { function: .ContractFn(ask), sub_invocations: inside.clone() })
+    return
+  }
+  for tree in inside { out.push(tree.clone()) }
+}
+
+fn Dice.grant_of(mut d: Dice, tree: stellar.xdr.SorobanAuthorizedInvocation) -> stellar.xdr.ScVal {
+  let .ContractFn(ask) = tree.function else { return .Void }
+  let below: Vec<stellar.xdr.ScVal> = [d.grant_of(t) for t in tree.sub_invocations]
+  if d.slips(30) { below.push(d.odd_grant()) }
+  let context: Vec<(str, stellar.xdr.ScVal)> = [("args", list(ask.args)), ("contract", .Address(ask.contract_address)), ("fn_name", .Symbol(ask.function_name.clone()))]
+  let pairs: Vec<(str, stellar.xdr.ScVal)> = [("context", table(context)), ("sub_invocations", list(below))]
+  let grant: Vec<stellar.xdr.ScVal> = [sym("Contract"), table(pairs)]
+  list(grant)
+}
+
+/// A permission to make a contract, or something that only looks like one.
+fn Dice.odd_grant(mut d: Dice) -> stellar.xdr.ScVal {
+  if d.below(8) == 0 { return d.value(2) }
+  let code: Vec<stellar.xdr.ScVal> = match d.below(10) {
+    0 => [sym("StellarAsset")],
+    1 | 2 | 3 => {
+      let tag = d.bytes(d.below(20))
+      let pairs: Vec<(str, stellar.xdr.ScVal)> = [("owner", .Address(d.address())), ("tag", .String(tag))]
+      [sym("ExternalRef"), table(pairs)]
+    },
+    _ => {
+      let hash = d.bytes(if d.slips(10) { 31 } else { 32 })
+      [sym(if d.slips(30) { "Wasn" } else { "Wasm" }), .Bytes(hash)]
+    },
+  }
+  let salt = d.bytes(if d.slips(10) { 33 } else { 32 })
+  let grant: Vec<stellar.xdr.ScVal> = if d.often(50) {
+    let pairs: Vec<(str, stellar.xdr.ScVal)> = [("executable", list(code)), ("salt", .Bytes(salt))]
+    [sym("CreateContractHostFn"), table(pairs)]
+  } else {
+    let args: Vec<stellar.xdr.ScVal> = [d.value(1) for _ in 0..d.below(3)]
+    let pairs: Vec<(str, stellar.xdr.ScVal)> = [("constructor_args", list(args)), ("executable", list(code)), ("salt", .Bytes(salt))]
+    [sym("CreateContractWithCtorHostFn"), table(pairs)]
+  }
+  if d.slips(20) { grant.push(.Void) }
+  list(grant)
+}
+
+const TAGS: [str; 3] = ["", "v1", "the_newest_one"]
+
+/// Lets a function do something with the ledger.
+fn Dice.touch(mut d: Dice, mut play: Play, mut body: Vec<u8>, place: u64, takes: u64) {
+  let times: [u64; 5] = [0, 5, 500, 5_000, 4_000_000]
+  let (module, name): (str, str) = match d.below(16) {
+    0 | 1 | 2 => {
+      // the same few names again and again, so that calls find what others have left
+      let key: stellar.xdr.ScVal = .U32(d.below(3).to_u32())
+      let kind = d.below(3)
+      if kind < 2 { play.used.push(Used { place, key: key.clone(), durability: if kind == 0 { .Temporary } else { .Persistent } }) }
+      play.act(place, mut body, takes, key)
+      let act = d.below(6)
+      if act < 3 {
+        let v = d.value(1)
+        play.act(place, mut body, takes, v)
+      }
+      put(mut body, number(kind))
+      if act == 5 && kind < 2 {
+        let (low, high) = (times[d.below(3)], times[1 + d.below(4)])
+        put(mut body, number(low << 32 | 4))
+        put(mut body, number(high << 32 | 4))
+        ("l", "7")
+      } else {
+        ("l", if act < 3 { "_" } else if act == 3 { "0" } else { "2" })
+      }
+    },
+    3 | 4 => {
+      let topics: Vec<stellar.xdr.ScVal> = [sym("said"), .U32(d.below(9).to_u32())]
+      play.act(place, mut body, takes, list(topics))
+      let v = d.value(1)
+      play.act(place, mut body, takes, v)
+      ("x", "1")
+    },
+    5 | 6 => {
+      let address = d.who(play)
+      play.act(place, mut body, takes, .Address(address))
+      ("a", "6")
+    },
+    7 | 8 => {
+      let address = d.who(play)
+      play.act(place, mut body, takes, .Address(address))
+      for _ in 0..2 { put(mut body, number(times[d.below(5)] << 32 | 4)) }
+      ("l", ["9", "c", "d"][d.below(3)].clone())
+    },
+    9 | 10 => {
+      let address = d.who(play)
+      play.act(place, mut body, takes, .Address(address))
+      put(mut body, number(d.below(3)))
+      put(mut body, number(times[1 + d.below(4)] << 32 | 4))
+      put(mut body, number(times[d.below(3)] << 32 | 4))
+      put(mut body, number(times[1 + d.below(4)] << 32 | 4))
+      ("l", "g")
+    },
+    11 => {
+      // the code of someone who is here, which only has its hash when everything is written
+      play.act(place, mut body, takes, .Address(play.acts[d.below(play.acts.len())].address()))
+      play.acts[place].host(mut body, "a", "6")
+      put(mut body, number(1 << 32 | 4))
+      play.acts[place].host(mut body, "v", "1")
+      ("l", "6")
+    },
+    12 | 13 => {
+      let owner = d.below(play.acts.len())
+      let tag = TAGS[d.below(3)].clone()
+      if d.often(80) { play.used.push(Used { place: owner, key: .ExecutableTag(std.bytes.of_str(tag)), durability: .Persistent }) }
+      play.act(place, mut body, takes, .Address(play.acts[owner].address()))
+      play.act(place, mut body, takes, .String(std.bytes.of_str(tag)))
+      play.acts[place].host(mut body, "l", "h")
+      ("l", "j")
+    },
+    14 => {
+      let tag = TAGS[d.below(3)].clone()
+      play.used.push(Used { place, key: .ExecutableTag(std.bytes.of_str(tag)), durability: .Persistent })
+      play.act(place, mut body, takes, .String(std.bytes.of_str(tag)))
+      play.acts[place].host(mut body, "l", "h")
+      play.act(place, mut body, takes, .Address(play.acts[d.below(play.acts.len())].address()))
+      play.acts[place].host(mut body, "a", "6")
+      put(mut body, number(1 << 32 | 4))
+      play.acts[place].host(mut body, "v", "1")
+      put(mut body, number(1))
+      ("l", "_")
+    },
+    _ => {
+      let address: stellar.xdr.ScAddress = if d.often(50) {
+        .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: d.number(), ed25519: d.hash() })
+      } else {
+        .MuxedContract(stellar.xdr.MuxedContract { id: d.number(), contract_id: d.hash() })
+      }
+      play.act(place, mut body, takes, .Address(address))
+      ("a", if d.often(50) { "4" } else { "5" })
+    },
+  }
+  play.acts[place].host(mut body, module, name)
+  body.push(0x1A)
+  play.steps.push("$place $module.$name")
+}
+
+/// Writes how a contract finds out whether it allows something.
+fn Dice.write_check(mut d: Dice, mut play: Play, place: u64) {
+  let body: Vec<u8> = []
+  let takes: u64 = 3
+  if d.often(60) {
+    let topics: Vec<stellar.xdr.ScVal> = [sym("asked")]
+    play.act(place, mut body, takes, list(topics))
+    put(mut body, [0x20, d.below(3).to_u8()])
+    play.acts[place].host(mut body, "x", "1")
+    body.push(0x1A)
+  }
+  if d.often(20) { d.touch(mut play, mut body, place, takes) }
+  if d.often(if play.acts[place].helpers.is_empty() { 10 } else { 60 }) {
+    let topics: Vec<stellar.xdr.ScVal> = [sym("helpers")]
+    play.act(place, mut body, takes, list(topics))
+    play.acts[place].host(mut body, "a", "9")
+    play.acts[place].host(mut body, "x", "1")
+    body.push(0x1A)
+  }
+  let helpers = play.acts[place].helpers.clone()
+  for helper in helpers {
+    for _ in 0..if d.slips(30) { 2u64 } else { 1 } {
+      play.act(place, mut body, takes, .Address(helper))
+      play.acts[place].host(mut body, "a", "a")
+      body.push(0x1A)
+    }
+  }
+  if d.slips(15) {
+    let address = d.who(play)
+    play.act(place, mut body, takes, .Address(address))
+    play.acts[place].host(mut body, "a", "0")
+    body.push(0x1A)
+  }
+  match d.below(25) {
+    0 => body.push(0),
+    1 => put(mut body, number(7 << 32 | 3)),
+    2 => put(mut body, number(1)),
+    _ => put(mut body, [0x42, 2]),
+  }
+  play.acts[place].scripts.push(Script { name: CHECK, takes, body })
+}
+
+/// Makes the code of a contract.
+fn Dice.code(mut d: Dice, a: Act) -> Vec<u8> fails { stellar.xdr.Error } {
+  let p = a.p.clone()
+  let wire: Vec<u8> = []
+  stellar.xdr.ScVal.write(list(a.values), mut wire)?
+  let first: Vec<u8> = row([number(PLAY_AT << 32 | 4), number(wire.len() << 32 | 4)])
+  for name in ["3", "0"] {
+    first.push(0x10)
+    leb(mut first, p.import(find_host("b", name)))
+  }
+  for script in a.scripts {
+    let body = first.clone()
+    body.push(0x21)
+    leb(mut body, script.takes)
+    put(mut body, script.body)
+    p.add_with(script.name, type_with(script.takes), body, 1)
+  }
+  if d.often(20) { p.add("more", NONE, number(d.below(4))) }
+  let start: Vec<u8> = Vec.filled(PLAY_AT, 0)
+  put(mut start, wire)
+  d.file(p, start, 30)
+}
+
+fn Dice.holder(mut d: Dice) -> Holder {
+  let seed = d.hash()
+  let others: Vec<([u8; 32], u32)> = []
+  for _ in 0..d.below(3) { others.push((d.hash(), [1u32, 1, 2, 300, 0][d.below(5)])) }
+  Holder {
+    seed,
+    key: std.crypto.ed25519_public(seed),
+    others,
+    thresholds: [[1u8, 1, 1, 0, 255][d.below(5)], 0, if d.is_calm { 1 } else { [0u8, 0, 1, 1, 2, 3][d.below(6)] }, d.below(4).to_u8()],
+    is_there: !d.slips(30),
+  }
+}
+
+/// The signatures of an account under something.
+fn Dice.sign(mut d: Dice, h: Holder, payload: [u8; 32]) -> stellar.xdr.ScVal {
+  let seeds: Vec<[u8; 32]> = []
+  if d.is_calm || d.often(85) { seeds.push(h.seed) }
+  for (seed, _) in h.others { if d.often(70) { seeds.push(seed) } }
+  if d.slips(20) { seeds.push(d.hash()) }
+  let pairs: Vec<([u8; 32], [u8; 32])> = [(std.crypto.ed25519_public(seed), seed) for seed in seeds]
+  if !d.slips(20) { pairs.sort_by(|a, b| a.0.cmp(b.0)) }
+  let items: Vec<stellar.xdr.ScVal> = []
+  for (key, seed) in pairs {
+    let signature = std.crypto.ed25519_sign_bytes(seed, payload).to_vec()
+    if d.slips(50) { signature[d.below(64)] ^= 1 }
+    if d.slips(80) { let _ = try signature.pop() }
+    let pairs: Vec<(str, stellar.xdr.ScVal)> = [("public_key", .Bytes(key.to_vec())), ("signature", .Bytes(signature))]
+    items.push(table(pairs))
+  }
+  if d.slips(60) { items.push(d.value(1)) }
+  if d.slips(60) { return d.value(2) }
+  if d.slips(100) { return .Vec(.Some(Vec.filled(21, .Void))) }
+  list(items)
+}
+
+fn Play.holder_of(play: Play, address: stellar.xdr.ScAddress) -> Option<Holder> {
+  let .Account(.PublicKeyTypeEd25519(key)) = address else { return .None }
+  for h in play.holders { if h.key == key { return .Some(h.clone()) } }
+  .None
+}
+
+fn Play.helpers_of(play: Play, address: stellar.xdr.ScAddress) -> Vec<stellar.xdr.ScAddress> {
+  for a in play.acts { if same_address(a.address(), address) { return a.helpers.clone() } }
+  []
+}
+
+/// Those who sign for a contract, and for those contracts among them again others.
+fn Dice.signers(mut d: Dice, play: Play, address: stellar.xdr.ScAddress, payload: [u8; 32], depth: u64) -> Vec<stellar.xdr.SorobanDelegateSignature> {
+  let who = play.helpers_of(address)
+  if d.slips(10) { who.push(d.who(play)) }
+  if d.slips(30) { let _ = try who.pop() }
+  if !d.slips(40) { who.sort_by(|a, b| stellar.values.order(.Address(a), .Address(b))) }
+  let out: Vec<stellar.xdr.SorobanDelegateSignature> = []
+  for helper in who {
+    let signature: stellar.xdr.ScVal = if play.holder_of(helper) is .Some(h) { d.sign(h, payload) } else { d.value(1) }
+    let nested = if depth > 0 { d.signers(play, helper, payload, depth - 1) } else { [] }
+    out.push(stellar.xdr.SorobanDelegateSignature { address: helper, signature, nested_delegates: nested })
+  }
+  out
+}
+
+/// A permission for a tree of calls, with a signature if there is one to give.
+fn Dice.permit(mut d: Dice, play: Play, address: stellar.xdr.ScAddress, move tree: stellar.xdr.SorobanAuthorizedInvocation) -> stellar.xdr.SorobanAuthorizationEntry fails { stellar.xdr.Error } {
+  if address is .Account(.PublicKeyTypeEd25519(key)) && key == SOURCE && d.often(95) {
+    return stellar.xdr.SorobanAuthorizationEntry { credentials: .SourceAccount, root_invocation: tree }
+  }
+  let nonce = d.number().to_i64()
+  let signature_expiration_ledger = [1_000u32, 1_001, 1_500, 2_000, 999, 100_000_000][if d.often(90) { d.below(4) } else { d.below(6) }]
+  let is_shared = if play.helpers_of(address).is_empty() { d.often(15) } else { d.is_calm || d.often(92) }
+  let is_plain = !is_shared && d.often(50)
+  let network_id: [u8; 32] = [7; 32]
+  let signed = tree.clone()
+  if d.slips(60) { signed.sub_invocations.push(tree.clone()) }
+  let preimage: stellar.xdr.HashIdPreimage = if is_plain {
+    .SorobanAuthorization(stellar.xdr.HashIdPreimageSorobanAuthorization { network_id, nonce, signature_expiration_ledger, invocation: signed })
+  } else {
+    .SorobanAuthorizationWithAddress(stellar.xdr.HashIdPreimageSorobanAuthorizationWithAddress { network_id, nonce, signature_expiration_ledger, address, invocation: signed })
+  }
+  let wire: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(preimage, mut wire)?
+  let payload = std.crypto.sha256(wire)
+  let signature: stellar.xdr.ScVal = if play.holder_of(address) is .Some(h) { d.sign(h, payload) } else { d.value(1) }
+  let c = stellar.xdr.SorobanAddressCredentials { address, nonce, signature_expiration_ledger, signature }
+  let credentials: stellar.xdr.SorobanCredentials = if is_shared {
+    .AddressWithDelegates(stellar.xdr.SorobanAddressCredentialsWithDelegates { address_credentials: c, delegates: d.signers(play, address, payload, 2) })
+  } else if is_plain {
+    .Address(c)
+  } else {
+    .AddressV2(c)
+  }
+  stellar.xdr.SorobanAuthorizationEntry { credentials, root_invocation: tree }
+}
+
+/// A tree to make a contract, that nobody asks for.
+fn Dice.odd_tree(mut d: Dice) -> stellar.xdr.SorobanAuthorizedInvocation {
+  let preimage: stellar.xdr.ContractIdPreimage = if d.often(80) { .Address(stellar.xdr.ContractIdPreimageFromAddress { address: d.address(), salt: d.hash() }) } else { .Asset(.Native) }
+  let executable: stellar.xdr.ContractExecutable = match d.below(5) {
+    0 => .StellarAsset,
+    1 => .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: d.address(), tag: d.bytes(d.below(20)) }),
+    _ => .Wasm(d.hash()),
+  }
+  let function: stellar.xdr.SorobanAuthorizedFunction = if d.often(40) {
+    .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: preimage, executable })
+  } else {
+    let constructor_args: Vec<stellar.xdr.ScVal> = [d.value(1) for _ in 0..d.below(3)]
+    .CreateContractV2HostFn(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: preimage, executable, constructor_args })
+  }
+  stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations: [] }
+}
+
+fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
+  let is_deep = d.below(300) == 0
+  d.is_calm = is_deep || d.often(50)
+  let play = Play { acts: [Act { id: d.hash(), p: Probe { imports: [] } } for _ in 0..if is_deep { 96 + d.below(8) } else { 1 + d.below(5) }], holders: [d.holder() for _ in 0..1 + d.below(3)] }
+  // the code of the first contract has a list of values as all others
+  for i in 0..play.acts.len() {
+    if !is_deep && d.often(40) {
+      let helpers: Vec<stellar.xdr.ScAddress> = []
+      for _ in 0..1 + d.below(2) {
+        let address = d.who(play)
+        if !same_address(address, play.acts[i].address()) || d.slips(30) { helpers.push(address) }
+      }
+      play.acts[i].helpers = helpers
+    }
+    let _ = play.acts[i].p.import(find_host("v", "1"))
+  }
+  let first = if is_deep { d.chain(mut play) } else { d.write(mut play, 0, [], 3) }
+  for i in 0..play.acts.len() { if d.is_calm || d.often(92) { d.write_check(mut play, i) } }
+
+  let auth: Vec<stellar.xdr.SorobanAuthorizationEntry> = []
+  let who: Vec<stellar.xdr.ScAddress> = []
+  for a in play.acts { who.push(a.address()) }
+  for h in play.holders { who.push(.Account(.PublicKeyTypeEd25519(h.key))) }
+  who.push(.Account(.PublicKeyTypeEd25519(SOURCE)))
+  for address in who {
+    let trees: Vec<stellar.xdr.SorobanAuthorizedInvocation> = []
+    play.trees(first, address, mut trees)
+    for tree in trees {
+      if d.slips(40) { continue }
+      let given = tree.clone()
+      if d.slips(15) { given.sub_invocations.push(d.odd_tree()) }
+      auth.push(d.permit(play, address, move given)?)
+      if d.slips(30) { auth.push(auth[auth.len() - 1].clone()) }
+    }
+  }
+  if d.slips(20) {
+    let (address, tree) = (d.who(play), d.odd_tree())
+    auth.push(d.permit(play, address, tree)?)
+  }
+
+  let entries: Vec<Entry> = []
+  let codes: Vec<Vec<u8>> = [d.code(a)? for a in play.acts]
+  let used = play.used.clone()
+  for i in 0..play.acts.len() {
+    let contract = play.acts[i].address()
+    let hash = std.crypto.sha256(codes[i])
+    let executable: stellar.xdr.ContractExecutable = if d.often(12) {
+      let owner = play.acts[d.below(play.acts.len())].address()
+      let tag: Vec<u8> = ['n', i.to_u8()]
+      let val: Option<stellar.xdr.ScVal> = .Some(if d.slips(20) { d.value(0) } else { .Bytes(hash.to_vec()) })
+      if d.slips(20) { val = .None }
+      if !d.slips(20) { entries.push(d.data(owner, .ExecutableTag(tag.clone()), .Persistent, move val, d.often(20))) }
+      .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: owner, tag })
+    } else {
+      .Wasm(hash)
+    }
+    let storage: Option<Vec<stellar.xdr.ScMapEntry>> = if d.often(50) { .Some([stellar.xdr.ScMapEntry { key: .U32(1), val: d.value(1) }]) } else { .None }
+    if !d.slips(60) {
+      entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable, storage })), d.often(90)))
+    }
+    if !d.slips(60) {
+      let ext: stellar.xdr.ContractCodeEntryExt = if d.often(80) { .V1(stellar.xdr.ContractCodeEntryV1 { ext: .V0, cost_inputs: d.inputs() }) } else { .V0 }
+      entries.push(Entry {
+        key: .ContractCode(stellar.xdr.LedgerKeyContractCode { hash }),
+        data: .Some(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code: codes[i].clone() })),
+        is_writable: d.often(10),
+      })
+    }
+  }
+  for u in used {
+    let contract = play.acts[u.place].address()
+    if is_twice(entries, contract, u.key, u.durability) || d.slips(25) { continue }
+    let val: Option<stellar.xdr.ScVal> = .None
+    if d.often(50) { val = .Some(if u.key is .ExecutableTag(_) { .Bytes(std.crypto.sha256(codes[d.below(codes.len())]).to_vec()) } else { d.value(1) }) }
+    entries.push(d.data(contract, u.key, u.durability, move val, d.often(95)))
+  }
+  for entry in auth {
+    let c = match entry.credentials {
+      .SourceAccount => { continue },
+      .Address(c) | .AddressV2(c) => c.clone(),
+      .AddressWithDelegates(c) => c.address_credentials.clone(),
+    }
+    let key: stellar.xdr.ScVal = .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: c.nonce })
+    if is_twice(entries, c.address, key, .Temporary) || d.slips(50) { continue }
+    let val: Option<stellar.xdr.ScVal> = if d.slips(40) { .Some(.Void) } else { .None }
+    entries.push(d.data(c.address, key, .Temporary, move val, !d.slips(60)))
+  }
+  for h in play.holders { entries.push(d.account(h)) }
+
+  let deed = play.deeds[first]
+  let ask = stellar.xdr.InvokeContractArgs { contract_address: play.acts[0].address(), function_name: std.bytes.of_str(deed.name), args: deed.args.clone() }
+  let c = d.finish(net, move entries, ask, auth, codes, play.steps, if is_deep { std.u32.MAX } else { MOST_WORK })?
+  c.tx.body.source_account = .Ed25519(SOURCE)
+  if is_deep { c.terms.settings.compute.tx_memory_limit = std.u32.MAX }
+  c.scene.source = .PublicKeyTypeEd25519(SOURCE)
+  c
+}
+
+fn Dice.account(mut d: Dice, h: Holder) -> Entry {
+  let id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(h.key)
+  let signers: Vec<stellar.xdr.Signer> = [stellar.xdr.Signer { key: .Ed25519(std.crypto.ed25519_public(seed)), weight } for (seed, weight) in h.others]
+  if d.often(30) { signers.push(stellar.xdr.Signer { key: d.signer(), weight: 1 }) }
+  let entry = stellar.xdr.AccountEntry {
+    account_id: id,
+    balance: 5,
+    seq_num: 6,
+    num_sub_entries: 2,
+    inflation_dest: d.owner(),
+    flags: 1,
+    home_domain: d.bytes(d.below(30)),
+    thresholds: h.thresholds,
+    signers,
+    ext: d.account_ext(),
+  }
+  Entry { key: .Account(stellar.xdr.LedgerKeyAccount { account_id: id }), data: if h.is_there { .Some(.Account(entry)) } else { .None }, is_writable: d.often(20) }
+}
+
+/// If something goes wrong here on purpose, once in `n` times. In calm plays nothing does, so
+/// that long ones also come to a good end.
+fn Dice.slips(mut d: Dice, n: u64) -> bool { d.below(n) == 0 && !d.is_calm }

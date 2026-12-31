@@ -2,7 +2,11 @@ namespace stellar.machine
 
 /// Something that a contract has said. It is only written down when the call is over.
 @derive(Copy)
-struct Event { contract: u64, topics: u64, data: u64 }
+struct Event { contract: [u8; 32], topics: u64, data: u64, speaker: Speaker, is_undone: bool = false }
+
+/// Who says something: a contract, or the network about it.
+@derive(Copy, Eq)
+enum Speaker { Contract, System }
 
 const EVENT: u64 = 49
 const HOST_EVENT: u64 = 168
@@ -30,10 +34,7 @@ fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault }
       match order { .Less => std.u64.MAX, .Equal => 0, .Greater => 1 }
     },
     .ContractEvent => {
-      h.vs.b.pay(COPY, HASH)?
-      let contract = h.vs.copy_bytes(h.contract.to_vec())?
-      h.vs.b.pay_list(LIST, EVENT, 1)?
-      h.events.push(Event { contract, topics: a[0], data: a[1] })
+      h.record(a[0], a[1], .Contract)?
       VOID
     },
     .GetLedgerVersion => number(VERSION.to_u64()),
@@ -46,10 +47,17 @@ fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault }
     .GetLedgerNetworkId => h.vs.copy_bytes(h.now.network.to_vec())?,
     .GetCurrentContractAddress => {
       h.vs.b.pay(COPY, HASH)?
-      h.vs.add(ADDRESS_OBJECT, .One(.Address(.Contract(h.contract))))?
+      h.vs.add(ADDRESS_OBJECT, .One(.Address(.Contract(h.contract()))))?
     },
     _ => number(h.now.last_ledger()?.to_u64()),
   }
+}
+
+fn Host.record(mut h: Host, topics: u64, data: u64, speaker: Speaker) fails { Fault } {
+  h.vs.b.pay(COPY, HASH)?
+  let _ = h.vs.copy_bytes(h.contract().to_vec())?
+  h.vs.b.pay_list(LIST, EVENT, 1)?
+  h.events.push(Event { contract: h.contract(), topics, data, speaker })
 }
 
 fn turned(order: Ordering) -> Ordering { match order { .Less => .Greater, .Equal => .Equal, .Greater => .Less } }
@@ -65,22 +73,22 @@ fn Now.last_ledger(now: Now) -> u32 fails { Fault } {
   last.to_u32()
 }
 
-/// Writes down all events. The network does so even if the call has failed.
+/// Writes down all events. The network does so even if the call has failed, and also with those that
+/// do not count because of that.
 fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
   h.vs.b.depth = 0
   let out: Vec<stellar.xdr.ContractEvent> = Vec.with_capacity(h.events.len())
-  let contract_id = h.contract
   for event in h.events {
     h.vs.b.visit(1)?
     let list = h.vs.list(event.topics)?.to_owned()
-    h.vs.b.pay_list(OUTCOME_LIST, VALUE + 16, list.len())?
-    let topics: Vec<stellar.xdr.ScVal> = Vec.with_capacity(list.len())
-    for v in list { topics.push(h.vs.give_out(v, .Other)?) }
+    let topics = h.vs.give_out_all(list)?
     let data = h.vs.give_out(event.data, .Other)?
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, HASH)?
     h.vs.b.pay_list(LIST, HOST_EVENT, 1)?
-    out.push(stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(contract_id), type_: .Contract, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) })
+    if event.is_undone { continue }
+    let type_: stellar.xdr.ContractEventType = if event.speaker == .System { .System } else { .Contract }
+    out.push(stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(event.contract), type_, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) })
   }
   out
 }

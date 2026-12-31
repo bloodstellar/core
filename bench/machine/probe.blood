@@ -60,6 +60,17 @@ const FOUR: u8 = 7
 const MOST_LONGS: u64 = 10
 const TYPES: [u8; 35] = [14, 0x60, 3, 0x7E, 0x7E, 0x7E, 1, 0x7E, 0x60, 2, 0x7E, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7E, 0x60, 1, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7F, 0x60, 0, 0, 0x60, 1, 0x7F, 1, 0x7E]
 
+/// The type of a function that takes so many numbers of 64 bits.
+fn type_with(n: u64) -> u8 {
+  match n {
+    0 => NONE,
+    1 => ONE,
+    2 => TWO,
+    3 => THREE,
+    _ => FOUR + (n - 4).to_u8(),
+  }
+}
+
 /// The place of a function of the host among the functions of the contract.
 fn Probe.import(mut p: Probe, f: u64) -> u64 {
   for i in 0..p.imports.len() { if p.imports[i] == f { return i } }
@@ -75,13 +86,7 @@ fn Probe.import_section(p: Probe) -> Vec<u8> {
     put_text(mut out, module)
     put_text(mut out, name)
     out.push(0)
-    out.push(match takes.len() {
-      0 => NONE,
-      1 => ONE,
-      2 => TWO,
-      3 => THREE,
-      n => FOUR + (n - 4).to_u8(),
-    })
+    out.push(type_with(takes.len()))
   }
   out
 }
@@ -191,6 +196,12 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   p.add("a-odd", ONE, [0x20, 0])
   p.add("__hidden", ONE, [0x20, 0])
 
+  let start = d.memory(wire)
+  (d.file(p, start, if d.often(97) { 30 } else { 20 + d.below(11) }), p.steps.clone())
+}
+
+/// Puts a contract together, with what is in its memory at the start.
+fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
   let types = TYPES.to_vec()
   for n in 4..MOST_LONGS + 1 {
@@ -211,13 +222,12 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
   let data: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
-  let start = d.memory(wire)
   leb(mut data, start.len())
   put(mut data, start)
   section(mut file, 11, data)
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")
-  put(mut about, [0, 0, 0, 0, 0, 0, 0, (if d.often(97) { 30 } else { 20 + d.below(11) }).to_u8(), 0, 0, 0, 0])
+  put(mut about, [0, 0, 0, 0, 0, 0, 0, version.to_u8(), 0, 0, 0, 0])
   section(mut file, 0, about)
-  (file, p.steps.clone())
+  file
 }

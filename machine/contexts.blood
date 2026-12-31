@@ -1,0 +1,344 @@
+namespace stellar.machine
+
+// Permissions as values that contracts can look at, and the other way round.
+
+/// Makes a list of values, all of which the network looks at.
+fn Values.new_list(mut vs: Values, move list: Vec<u64>) -> u64 fails { Fault } {
+  vs.b.pay_list(LIST, HANDLE, list.len())?
+  for v in list { if is_object(v) { vs.b.visit(1)? } }
+  vs.add(VEC_OBJECT, .List(move list))?
+}
+
+fn Host.name(mut h: Host, name: str) -> u64 fails { Fault } { h.take_in_name(std.bytes.of_str(name))? }
+
+fn Host.new_table(mut h: Host, pairs: Vec<(str, u64)>) -> u64 fails { Fault } {
+  h.vs.b.pay_list(LIST, HANDLE_PAIR, pairs.len())?
+  let table: Vec<Pair> = Vec.with_capacity(pairs.len())
+  for (name, val) in pairs {
+    let key = h.name(name)?
+    if is_object(val) { h.vs.b.visit(1)? }
+    table.push(Pair { key, val })
+  }
+  h.vs.check_table(table)?
+  h.vs.add(MAP_OBJECT, .Table(move table))?
+}
+
+/// Where the code of a contract comes from, by values.
+@derive(Copy)
+enum CodeParts {
+  Wasm(u64)
+  Asset
+  Named { owner: u64, tag: u64 }
+}
+
+fn Host.parts_of_code(mut h: Host, code: stellar.xdr.ContractExecutable) -> CodeParts fails { Fault } {
+  match code {
+    .Wasm(hash) => .Wasm(h.vs.copy_bytes(hash.to_vec())?),
+    .StellarAsset => .Asset,
+    .ExternalRef(other) => {
+      let owner = h.vs.add_address(other.executable_owner)?
+      h.vs.b.pay_list(LIST, 1, other.tag.len())?
+      .Named { owner, tag: h.vs.add(STRING_OBJECT, .One(.String(other.tag.clone())))? }
+    },
+  }
+}
+
+fn Host.value_of_code(mut h: Host, code: CodeParts) -> u64 fails { Fault } {
+  let list: Vec<u64> = match code {
+    .Wasm(hash) => [h.name("Wasm")?, hash],
+    .Asset => [h.name("StellarAsset")?],
+    .Named { owner, tag } => {
+      let name = h.name("ExternalRef")?
+      let pairs: Vec<(str, u64)> = [("owner", owner), ("tag", tag)]
+      [name, h.new_table(pairs)?]
+    },
+  }
+  h.vs.new_list(move list)?
+}
+
+/// All that a permission allows, as the list that a contract gets to see.
+fn Host.contexts_of(mut h: Host, permission: u64) -> u64 fails { Fault } {
+  let all = h.vs.add(VEC_OBJECT, .List([]))?
+  h.vs.b.visit(1)?
+  let list: Vec<u64> = []
+  for i in 0..h.auth.permissions[permission].tree.nodes.len() {
+    let asked = h.auth.permissions[permission].tree.nodes[i].asked.clone()
+    let context = h.context_of(asked)?
+    h.vs.b.visit(3)?
+    list.push(context)
+    all = h.vs.add_list(list.clone())?
+    h.vs.b.visit(1)?
+  }
+  all
+}
+
+fn Host.context_of(mut h: Host, asked: Asked) -> u64 fails { Fault } {
+  let pair: Vec<u64> = match asked {
+    .Call { address, name, args } => {
+      let args = h.vs.new_list(args.clone())?
+      let pairs: Vec<(str, u64)> = [("args", args), ("contract", address), ("fn_name", name)]
+      [h.name("Contract")?, h.new_table(pairs)?]
+    },
+    .Make(c) => {
+      if c.executable is .StellarAsset { fail BAD_PERMISSION }
+      let code = h.parts_of_code(c.executable)?
+      let .Address(from) = c.contract_id_preimage else { fail BAD_PERMISSION }
+      let salt = h.vs.copy_bytes(from.salt.to_vec())?
+      if c.constructor_args.is_empty() {
+        let name = h.name("CreateContractHostFn")?
+        let pairs: Vec<(str, u64)> = [("executable", h.value_of_code(code)?), ("salt", salt)]
+        [name, h.new_table(pairs)?]
+      } else {
+        let args = h.vs.take_in_all(c.constructor_args)?
+        let args = h.vs.new_list(move args)?
+        let name = h.name("CreateContractWithCtorHostFn")?
+        let pairs: Vec<(str, u64)> = [("constructor_args", args), ("executable", h.value_of_code(code)?), ("salt", salt)]
+        [name, h.new_table(pairs)?]
+      }
+    },
+  }
+  h.vs.new_list(move pair)?
+}
+
+/// The values of a table that has to have exactly these names, which are in order.
+fn Values.fields(mut vs: Values, v: u64, names: [str]) -> Vec<u64> fails { Fault } {
+  if type_of(v) != MAP_OBJECT { fail BAD_TYPE }
+  vs.b.visit(1)?
+  let table = vs.table(v)?.to_owned()
+  if table.len() != names.len() { fail OTHER_SIZE }
+  vs.b.pay(COPY, HANDLE * names.len())?
+  vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  let values: Vec<u64> = Vec.with_capacity(names.len())
+  for i in 0..names.len() {
+    if i > 0 { let _ = vs.b.order_bytes(std.bytes.of_str(names[i - 1]), std.bytes.of_str(names[i]))? }
+    if !fits_letter(table[i].key, 'S') { fail BAD_TYPE }
+    if !(vs.order_name(table[i].key, std.bytes.of_str(names[i]))? is .Equal) { fail OUT_OF_ORDER }
+    values.push(table[i].val)
+  }
+  values
+}
+
+/// An item of a list, the way that contracts get it.
+fn Values.item_of(mut vs: Values, v: u64, i: u64) -> u64 fails { Fault } {
+  vs.b.visit(2)?
+  if i >= vs.list(v)?.len() { fail NO_INDEX }
+  vs.b.pay(COPY, HANDLE)?
+  let item = vs.item(index_of(v), i)
+  if is_object(item) { vs.b.visit(1)? }
+  item
+}
+
+/// Which of some names a list begins with.
+fn Values.case_of(mut vs: Values, v: u64, names: [str]) -> u64 fails { Fault } {
+  if type_of(v) != VEC_OBJECT { fail BAD_TYPE }
+  let first = vs.item_of(v, 0)?
+  if !fits_letter(first, 'S') { fail BAD_TYPE }
+  let found: Option<u64> = .None
+  for i in 0..names.len() { if vs.order_name(first, std.bytes.of_str(names[i]))? is .Equal && found.is_none() { found = .Some(i) } }
+  let .Some(at) = found else { fail BAD_VALUE }
+  at
+}
+
+fn need_type(v: u64, type: u64) fails { Fault } { if type_of(v) != type { fail BAD_TYPE } }
+
+/// Makes sure that a value is so many bytes.
+fn Values.need_bytes(mut vs: Values, v: u64, n: u64) fails { Fault } {
+  need_type(v, BYTES_OBJECT)?
+  vs.b.visit(2)?
+  if vs.bytes(v)?.len() != n { fail .Of(.Value(.UnexpectedSize)) }
+}
+
+/// What a contract lets others do, as it says it.
+@derive(Copy)
+enum Granted {
+  Call { args: u64, contract: u64, name: u64, below: u64 }
+  Make { code: CodeParts, salt: u64, args: Option<u64> }
+}
+
+fn Host.read_grant(mut h: Host, v: u64) -> Granted fails { Fault } {
+  let case = h.vs.case_of(v, ["Contract", "CreateContractHostFn", "CreateContractWithCtorHostFn"])?
+  let inside = h.vs.item_of(v, 1)?
+  match case {
+    0 => {
+      let outer = h.vs.fields(inside, ["context", "sub_invocations"])?
+      let f = h.vs.fields(outer[0], ["args", "contract", "fn_name"])?
+      need_type(f[0], VEC_OBJECT)?
+      need_type(f[1], ADDRESS_OBJECT)?
+      if !fits_letter(f[2], 'S') { fail BAD_TYPE }
+      need_type(outer[1], VEC_OBJECT)?
+      .Call { args: f[0], contract: f[1], name: f[2], below: outer[1] }
+    },
+    1 => {
+      let f = h.vs.fields(inside, ["executable", "salt"])?
+      let code = h.read_code(f[0])?
+      h.vs.need_bytes(f[1], HASH)?
+      .Make { code, salt: f[1], args: .None }
+    },
+    _ => {
+      let f = h.vs.fields(inside, ["constructor_args", "executable", "salt"])?
+      need_type(f[0], VEC_OBJECT)?
+      let code = h.read_code(f[1])?
+      h.vs.need_bytes(f[2], HASH)?
+      .Make { code, salt: f[2], args: .Some(f[0]) }
+    },
+  }
+}
+
+fn Host.read_code(mut h: Host, v: u64) -> CodeParts fails { Fault } {
+  match h.vs.case_of(v, ["Wasm", "StellarAsset", "ExternalRef"])? {
+    0 => {
+      let hash = h.vs.item_of(v, 1)?
+      h.vs.need_bytes(hash, HASH)?
+      .Wasm(hash)
+    },
+    1 => .Asset,
+    _ => {
+      let f = h.vs.fields(h.vs.item_of(v, 1)?, ["owner", "tag"])?
+      need_type(f[0], ADDRESS_OBJECT)?
+      need_type(f[1], STRING_OBJECT)?
+      .Named { owner: f[0], tag: f[1] }
+    },
+  }
+}
+
+const GRANTED_ITEM: u64 = 208
+
+fn Host.grant_tree(mut h: Host, mut nodes: Vec<Node>, giver: stellar.xdr.ScAddress, granted: Granted) -> u64 fails { Fault } {
+  h.vs.b.enter()?
+  let at = nodes.len()
+  match granted {
+    .Call { args, contract, name, below } => {
+      let args = h.vs.copy_list(args)?
+      nodes.push(Node { asked: .Call { address: contract, name, args }, below: [] })
+      h.vs.b.visit(1)?
+      let list = h.vs.list(below)?.to_owned()
+      h.vs.b.pay_list(LIST, GRANTED_ITEM, list.len())?
+      for v in list {
+        let read = h.read_grant(v)?
+        let place = h.grant_tree(mut nodes, giver, read)?
+        nodes[at].below.push(place)
+      }
+    },
+    .Make { code, salt, args } => {
+      let executable: stellar.xdr.ContractExecutable = match code {
+        .Asset => { fail BAD_PERMISSION },
+        .Wasm(hash) => .Wasm(h.hash_of(hash)?),
+        .Named { owner, tag } => {
+          let executable_owner = h.address_of(owner)?
+          h.vs.b.visit(1)?
+          let tag = h.vs.bytes(tag)?.to_vec()
+          h.vs.b.pay_list(LIST, 1, tag.len())?
+          .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag })
+        },
+      }
+      h.vs.b.pay(COPY, ADDRESS)?
+      let salt = h.hash_of(salt)?
+      let constructor_args: Vec<stellar.xdr.ScVal> = []
+      if args is .Some(args) {
+        h.vs.b.visit(1)?
+        let list = h.vs.list(args)?.to_owned()
+        constructor_args = h.vs.give_out_all(list)?
+      }
+      let contract_id_preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address: giver, salt })
+      nodes.push(Node { asked: .Make(stellar.xdr.CreateContractArgsV2 { contract_id_preimage, executable, constructor_args }), below: [] })
+    },
+  }
+  h.vs.b.depth -= 1
+  at
+}
+
+fn Values.give_out_all(mut vs: Values, list: Vec<u64>) -> Vec<stellar.xdr.ScVal> fails { Fault } {
+  vs.b.pay_list(OUTCOME_LIST, VALUE + 16, list.len())?
+  let values: Vec<stellar.xdr.ScVal> = Vec.with_capacity(list.len())
+  for v in list { values.push(vs.give_out(v, .Other)?) }
+  values
+}
+
+const CONTRACT_ARGS: u64 = 176
+const ALLOWED_ITEM: u64 = 216
+
+/// What an account has to sign for a permission.
+fn Host.payload(mut h: Host, permission: u64) -> [u8; 32] fails { Fault } {
+  h.vs.b.pay(COPY, HASH)?
+  let invocation = h.wire_of_tree(permission, 0)?
+  let p = h.auth.permissions[permission]
+  let (nonce, signature_expiration_ledger, network_id) = (p.nonce, p.until, h.now.network)
+  let preimage: stellar.xdr.HashIdPreimage = if p.proof == .Plain {
+    .SorobanAuthorization(stellar.xdr.HashIdPreimageSorobanAuthorization { network_id, nonce, signature_expiration_ledger, invocation })
+  } else {
+    let address = h.address_of(h.auth.permissions[permission].address)?
+    .SorobanAuthorizationWithAddress(stellar.xdr.HashIdPreimageSorobanAuthorizationWithAddress { network_id, nonce, signature_expiration_ledger, address, invocation })
+  }
+  h.vs.b.write(NUMBER)?
+  h.vs.b.write(HASH)?
+  h.vs.b.write(LONG)?
+  h.vs.b.write(NUMBER)?
+  match preimage {
+    .SorobanAuthorization(plain) => h.vs.b.write_invocation(plain.invocation, MOST_STEPS - 2)?,
+    .SorobanAuthorizationWithAddress(bound) => {
+      h.vs.b.write_address(bound.address)?
+      h.vs.b.write_invocation(bound.invocation, MOST_STEPS - 2)?
+    },
+    _ => {},
+  }
+  let wire: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(preimage, mut wire) catch { _ => fail OVER }
+  h.vs.b.pay(SHA256, wire.len())?
+  std.crypto.sha256(wire)
+}
+
+fn Host.wire_of_tree(mut h: Host, permission: u64, at: u64) -> stellar.xdr.SorobanAuthorizedInvocation fails { Fault } {
+  let asked = h.auth.permissions[permission].tree.nodes[at].asked.clone()
+  let below = h.auth.permissions[permission].tree.nodes[at].below.clone()
+  let function: stellar.xdr.SorobanAuthorizedFunction = match asked {
+    .Call { address, name, args } => {
+      if is_object(name) {
+        h.vs.b.visit(1)?
+        h.vs.b.pay_list(LIST, 1, h.vs.bytes(name)?.len())?
+      }
+      let function_name = h.vs.name_text(name)?
+      let contract_address = h.address_of(address)?
+      .ContractFn(stellar.xdr.InvokeContractArgs { contract_address, function_name, args: h.vs.give_out_all(args)? })
+    },
+    .Make(c) => {
+      h.vs.b.pay(COPY, CONTRACT_ARGS)?
+      if c.executable is .ExternalRef(other) { h.vs.b.pay_items(1, other.tag.len())? }
+      h.vs.b.pay_items(VALUE, c.constructor_args.len())?
+      for arg in c.constructor_args { h.vs.b.pay_inside(arg)? }
+      .CreateContractV2HostFn(c.clone())
+    },
+  }
+  h.vs.b.pay_list(OUTCOME_LIST, ALLOWED_ITEM, below.len())?
+  let sub_invocations: Vec<stellar.xdr.SorobanAuthorizedInvocation> = Vec.with_capacity(below.len())
+  for place in below { sub_invocations.push(h.wire_of_tree(permission, place)?) }
+  stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations }
+}
+
+fn Budget.write_invocation(mut b: Budget, v: stellar.xdr.SorobanAuthorizedInvocation, left: u64) fails { Fault } {
+  if left < 5 { fail OVER }
+  b.write(NUMBER)?
+  let args = match v.function {
+    .ContractFn(f) => {
+      b.write_address(f.contract_address)?
+      b.write_bytes(f.function_name.len())?
+      f.args.clone()
+    },
+    .CreateContractHostFn(_) => [],
+    .CreateContractV2HostFn(c) => {
+      b.write(NUMBER)?
+      match c.contract_id_preimage {
+        .Address(from) => {
+          b.write_address(from.address)?
+          b.write(HASH)?
+        },
+        .Asset(asset) => b.write_plain_asset(asset)?,
+      }
+      b.write_code(c.executable)?
+      c.constructor_args.clone()
+    },
+  }
+  b.write(NUMBER)?
+  for arg in args { b.write_value(arg, left - 4)? }
+  b.write(NUMBER)?
+  for below in v.sub_invocations { b.write_invocation(below, left - 2)? }
+}

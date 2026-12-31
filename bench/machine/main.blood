@@ -55,23 +55,27 @@ const TRIES: u64 = 6
 fn try_case(mut t: Tally, room: u64, net: Network, seed: u64) needs { stellar.apply.Contracts, std.sys.Stdio } {
   let d = Dice { state: seed }
   // a value that is too deep has no wire form
-  let .Some(c) = (try d.case(net)).ok() else { return }
+  let is_play = seed % 2 == 0
+  let .Some(c) = (if is_play { try d.play(net) } else { try d.case(net) }).ok() else { return }
   let shop = stellar.machine.Shop.new()
   stellar.apply.Contracts.start(room, stellar.machine.VERSION)
   if c.is_ready {
-    stellar.apply.Contracts.learn(room, c.code)
-    shop.learn(c.code)
+    for code in c.codes {
+      stellar.apply.Contracts.learn(room, code)
+      shop.learn(code)
+    }
   }
   let .Some(free) = compare(mut t, room, shop, c, "$seed") else {
     blame(room, shop, c)
     return
   }
+  let memory = c.terms.settings.compute.tx_memory_limit
   for i in 0..TRIES {
     if free.instructions == 0 { return }
     if i % 2 == 0 { c.allow(std.num.min(d.below(free.instructions), std.u32.MAX.to_u64()).to_u32()) } else { c.terms.settings.compute.tx_memory_limit = std.num.min(d.below(free.memory.saturating_add(1)), std.u32.MAX.to_u64()).to_u32() }
     if compare(mut t, room, shop, c, "$seed with less, try $i, memory ${c.terms.settings.compute.tx_memory_limit}").is_none() { return }
-    c.allow(8_000_000)
-    c.terms.settings.compute.tx_memory_limit = net.terms.settings.compute.tx_memory_limit
+    c.allow(c.most)
+    c.terms.settings.compute.tx_memory_limit = memory
   }
 }
 
@@ -150,6 +154,15 @@ fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.C
   if c.tx.body.operations[0].body is .InvokeHostFunction(op) && op.host_function is .InvokeContract(ask) {
     std.sys.Stdio.eprintln("  ${std.text.from_utf8_lossy(ask.function_name)}, ready ${c.is_ready}, restored ${c.scene.restored}")
     std.sys.Stdio.eprintln("  ${c.steps}")
+    for entry in op.auth {
+      let (address, signature, extra) = match entry.credentials {
+        .SourceAccount => ("source", "", ""),
+        .Address(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "plain"),
+        .AddressV2(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "bound"),
+        .AddressWithDelegates(a) => (stellar.values.show(.Address(a.address_credentials.address)), stellar.values.show(a.address_credentials.signature), "shared by ${[(stellar.values.show(.Address(x.address)), stellar.values.show(x.signature), x.nested_delegates.len()) for x in a.delegates]}"),
+      }
+      std.sys.Stdio.eprintln("    permission of $address, $extra, signature $signature")
+    }
     for arg in ask.args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
   }
 }

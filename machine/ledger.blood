@@ -12,9 +12,31 @@ fn Host.on_ledger(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } 
       let key = h.key(a[0], place)?
       h.extend(key, extension(a[2], a[3]))?
     },
-    _ => {
+    .ExtendContractDataTtlV2 => {
+      let place = place_of(a[1])?
+      if place == .Own { fail .Of(.Storage(.InvalidAction)) }
+      let key = h.key(a[0], place)?
+      h.extend(key, extension_by(a[2], a[3], a[4]))?
+    },
+    .ExtendCurrentContractInstanceAndCodeTtl => {
       h.vs.b.pay(COPY, HASH)?
-      h.extend_contract(h.contract, extension(a[0], a[1]))?
+      let key = h.instance_key(h.contract())?
+      h.extend_instance(key, extension(a[0], a[1]))?
+      h.extend_code(key, extension(a[0], a[1]))?
+    },
+    .ExtendContractInstanceAndCodeTtlV2 => {
+      if a[1] > 2 { fail BAD_VALUE }
+      let contract = h.contract_of(a[0])?
+      let key = h.instance_key(contract)?
+      let more = extension_by(a[2], a[3], a[4])
+      if a[1] != 1 { h.extend_code(key, more)? }
+      if a[1] != 2 { h.extend(key, more)? }
+    },
+    _ => {
+      let contract = h.contract_of(a[0])?
+      let key = h.instance_key(contract)?
+      if import != .ExtendContractCodeTtl { h.extend_instance(key, extension(a[1], a[2]))? }
+      if import != .ExtendContractInstanceTtl { h.extend_code(key, extension(a[1], a[2]))? }
     },
   }
   VOID
@@ -25,9 +47,9 @@ fn Host.delete(mut h: Host, k: u64, place: Place) fails { Fault } {
   if type_of(k) == TAG_OBJECT { fail .Of(.Storage(.InvalidAction)) }
   if place == .Own {
     let table = h.open_own()?
-    h.own_changed = true
+    h.frame.own_changed = true
     let _ = h.vs.drop_pair(mut table, k)?
-    h.own = .Some(move table)
+    h.frame.own = .Some(move table)
     return
   }
   let key = h.key(k, place)?
@@ -39,36 +61,44 @@ fn Host.delete(mut h: Host, k: u64, place: Place) fails { Fault } {
 enum Extension {
   /// Until `to` ledgers from now, if it has no more than `threshold` left.
   To { threshold: u32, to: u32 }
+  /// The same, but by no less than `least` ledgers and no more than `most`.
+  By { to: u32, least: u32, most: u32 }
 }
 
 fn extension(threshold: u64, to: u64) -> Extension { .To { threshold: index(threshold).to_u32(), to: index(to).to_u32() } }
 
-/// Makes a contract last longer, and the code that it runs.
-fn Host.extend_contract(mut h: Host, contract: [u8; 32], more: Extension) fails { Fault } {
-  let key = h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)?
+fn extension_by(to: u64, least: u64, most: u64) -> Extension { .By { to: index(to).to_u32(), least: index(least).to_u32(), most: index(most).to_u32() } }
+
+fn Host.instance_key(mut h: Host, contract: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } { h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)? }
+
+fn Host.extend_instance(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails { Fault } {
   h.vs.b.pay(COPY, SHARED)?
   h.extend(key, more)?
-  h.extend_code(key, more)?
 }
 
 fn Host.extend_code(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails { Fault } {
-  let at = h.store.get(mut h.vs.b, key)?
-  let .ContractInstance(instance) = h.store.data(at)?.val else { fail HOST_FAILED }
-  h.vs.b.pay(COPY, INSTANCE)?
-  h.vs.b.pay_inside_instance(instance)?
-  match instance.executable {
+  match h.instance(key)?.executable {
     .Wasm(hash) => {
       let code = h.vs.b.code_key(hash)?
       h.extend(code, more)?
     },
     .StellarAsset => {},
-    .ExternalRef(_) => { fail .Unable(.Reference) },
+    .ExternalRef(other) => {
+      let name = h.vs.b.tag_key(other)?
+      h.extend(name, more)?
+      let hash = h.follow(other)?
+      let code = h.vs.b.code_key(hash)?
+      h.extend(code, more)?
+    },
   }
 }
 
 fn Host.extend(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails { Fault } {
-  let .To { threshold, to } = more
-  if threshold > to { fail .Of(.Storage(.InvalidInput)) }
+  let (to, is_wrong) = match more {
+    .To { threshold, to } => (to, threshold > to),
+    .By { to, least, most } => (to, most < least),
+  }
+  if is_wrong { fail .Of(.Storage(.InvalidInput)) }
   let .Some(at) = h.store.reach_for(mut h.vs.b, key)? else { fail NOT_THERE }
   let sequence = h.now.sequence
   let .Some(old) = h.store.lifetime(at) else { fail HOST_FAILED }
@@ -76,6 +106,12 @@ fn Host.extend(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails {
   let last = h.now.last_ledger()?
   // what is temporary has to end exactly when a contract says so
   if key is .ContractData(data) && data.durability is .Temporary && to > last - sequence { fail .Of(.Storage(.InvalidAction)) }
-  let new = std.num.min(sequence.saturating_add(to), last)
-  if old - sequence <= threshold && new > old { h.store.prolong(mut h.vs.b, key, new)? }
+  let new = match more {
+    .To { threshold, .. } => if old - sequence <= threshold { std.num.min(sequence.saturating_add(to), last) } else { old },
+    .By { least, most, .. } => {
+      let by = std.num.min(std.num.min(to.saturating_sub(old - sequence), most), last.saturating_sub(old))
+      if by < least { old } else { old + by }
+    },
+  }
+  if new > old { h.store.prolong(mut h.vs.b, key, new)? }
 }
