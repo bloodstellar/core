@@ -1,0 +1,167 @@
+namespace machine_bench
+
+fn leb(mut out: Vec<u8>, number: u64) {
+  let n = number
+  while n >= 0x80 {
+    out.push((n & 0x7F | 0x80).to_u8())
+    n >>= 7
+  }
+  out.push(n.to_u8())
+}
+
+fn sleb(mut out: Vec<u8>, number: i64) {
+  let x = number
+  loop {
+    let b = (x & 0x7F).to_u8()
+    x >>= 7
+    if (x == 0 && b & 0x40 == 0) || (x == -1 && b & 0x40 != 0) {
+      out.push(b)
+      return ()
+    }
+    out.push(b | 0x80)
+  }
+}
+
+fn put(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+fn put_text(mut out: Vec<u8>, s: str) {
+  leb(mut out, s.len())
+  put(mut out, std.bytes.of_str(s))
+}
+
+fn section(mut file: Vec<u8>, id: u8, body: [u8]) {
+  file.push(id)
+  leb(mut file, body.len())
+  put(mut file, body)
+}
+
+/// A contract that hands what it is given to the host, and one that is made of odd numbers.
+struct Probe {
+  functions: Vec<u8> = []
+  code: Vec<u8> = []
+  exports: Vec<u8> = []
+  count: u64 = 0
+}
+
+// the types of its functions, by their arguments
+const THREE: u8 = 0
+const TWO: u8 = 1
+const NONE: u8 = 2
+const ONE: u8 = 3
+const NARROW: u8 = 4
+const SILENT: u8 = 5
+const SLIM: u8 = 6
+const TYPES: [u8; 35] = [7, 0x60, 3, 0x7E, 0x7E, 0x7E, 1, 0x7E, 0x60, 2, 0x7E, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7E, 0x60, 1, 0x7E, 1, 0x7E, 0x60, 0, 1, 0x7F, 0x60, 0, 0, 0x60, 1, 0x7F, 1, 0x7E]
+const IMPORTS: [u8; 19] = [3, 1, 'l', 1, '_', 0, THREE, 1, 'l', 1, '0', 0, TWO, 1, 'l', 1, '1', 0, TWO]
+const IMPORTED: u64 = 3
+
+fn Probe.add(mut p: Probe, name: str, type: u8, body: [u8]) {
+  p.functions.push(type)
+  leb(mut p.code, body.len() + 2)
+  p.code.push(0)
+  put(mut p.code, body)
+  p.code.push(0x0B)
+  put_text(mut p.exports, name)
+  p.exports.push(0)
+  leb(mut p.exports, IMPORTED + p.count)
+  p.count += 1
+}
+
+/// The place that an argument names, as the host wants it.
+fn place(argument: u8) -> [u8; 5] { [0x20, argument, 0x42, 32, 0x88] }
+
+fn row(parts: [Vec<u8>]) -> Vec<u8> {
+  let out: Vec<u8> = []
+  for p in parts { put(mut out, p) }
+  out
+}
+
+const PUT: [u8; 2] = [0x10, 0]
+const HAS: [u8; 2] = [0x10, 1]
+const GET: [u8; 2] = [0x10, 2]
+const DROP: [u8; 1] = [0x1A]
+
+fn number(x: u64) -> Vec<u8> {
+  let out: Vec<u8> = [0x42]
+  sleb(mut out, x.to_i64())
+  out
+}
+
+/// A number that a contract could take for a value.
+fn Dice.odd_value(mut d: Dice) -> u64 {
+  let type = match d.below(5) {
+    0 => 64 + d.below(17),
+    1 => d.below(256),
+    _ => d.below(16),
+  }
+  match d.below(5) {
+    0 => type,
+    1 => d.below(6) << 32 | type,
+    2 => d.below(12) << 32 | d.below(12) << 8 | type,
+    3 => d.next() << 8 | type,
+    _ => d.next() >> d.below(20) << 8 | type,
+  }
+}
+
+fn Dice.probe(mut d: Dice) -> Vec<u8> {
+  let p = Probe {}
+  let hand: Vec<u8> = row([[0x20u8, 0, 0x20, 1].to_vec(), place(2).to_vec(), PUT.to_vec()])
+  let drop = DROP.to_vec()
+  p.add("put", THREE, hand)
+  p.add("has", TWO, row([[0x20u8, 0].to_vec(), place(1).to_vec(), HAS.to_vec()]))
+  p.add("get", TWO, row([[0x20u8, 0].to_vec(), place(1).to_vec(), GET.to_vec()]))
+  p.add("cycle", THREE, row([hand.clone(), drop.clone(), [0x20u8, 0].to_vec(), place(2).to_vec(), GET.to_vec()]))
+  p.add("swap", THREE, row([
+    hand.clone(),
+    drop.clone(),
+    [0x20u8, 1, 0x20, 0].to_vec(),
+    place(2).to_vec(),
+    PUT.to_vec(),
+    drop.clone(),
+    [0x20u8, 0, 0x20, 0].to_vec(),
+    place(2).to_vec(),
+    PUT.to_vec(),
+    drop.clone(),
+    [0x20u8, 1].to_vec(),
+    place(2).to_vec(),
+    HAS.to_vec(),
+  ]))
+  p.add("echo", ONE, [0x20, 0])
+  p.add("odd_put", NONE, row([number(d.odd_value()), number(d.odd_value()), number(d.below(4)), PUT.to_vec()]))
+  p.add("odd_get", ONE, row([number(d.odd_value()), number(d.below(3)), HAS.to_vec()]))
+  p.add("give", NONE, number(d.odd_value()))
+  p.add("give_one", ONE, number(64 + d.below(16) | d.below(4) << 32))
+  p.add("narrow", NARROW, [0x41, 5])
+  p.add("nothing", SILENT, [])
+  p.add("slim", SLIM, number(2))
+  p.add("stop", NONE, [0])
+  p.add("divide", NONE, [0x42, 1, 0x42, 0, 0x7F])
+  p.add("beyond", NONE, [0x41, 0x7F, 0x29, 3, 0])
+  p.add("forever", NONE, [0x03, 0x40, 0x0C, 0, 0x0B, 0x42, 2])
+  let deep: Vec<u8> = [0x10]
+  leb(mut deep, IMPORTED + p.count)
+  p.add("deep", NONE, deep)
+  let grow: Vec<u8> = [0x41, d.below(5).to_u8(), 0x40, 0, 0x1A]
+  p.add("grow", THREE, row([grow.clone(), hand.clone(), drop.clone(), grow.clone(), hand.clone()]))
+  p.add("null", NONE, [0x41, 0, 0x11, NONE, 0])
+  p.add("a_name_longer_than_nine", ONE, [0x20, 0])
+  p.add("a-odd", ONE, [0x20, 0])
+  p.add("__hidden", ONE, [0x20, 0])
+
+  let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  section(mut file, 1, TYPES)
+  section(mut file, 2, IMPORTS)
+  section(mut file, 3, row([[p.count.to_u8()].to_vec(), p.functions.clone()]))
+  section(mut file, 4, [1, 0x70, 0, 1])
+  let most = 1 + d.below(12).to_u8()
+  section(mut file, 5, if d.often(50) { [1u8, 1, 1, most].to_vec() } else { [1u8, 0, 1].to_vec() })
+  section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
+  section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), [1u8, 'm', 2, 0, 1, 'g', 3, 0].to_vec()]))
+  section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
+  section(mut file, 11, [1, 0, 0x41, 0, 0x0B, 3, 7, 8, 9])
+  let about: Vec<u8> = []
+  put_text(mut about, "contractenvmetav0")
+  put(mut about, [0, 0, 0, 0, 0, 0, 0, 20 + d.below(11).to_u8(), 0, 0, 0, 0])
+  section(mut file, 0, about)
+  file
+}

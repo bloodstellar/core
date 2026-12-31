@@ -1,0 +1,199 @@
+namespace stellar.machine
+
+// Contracts know a value as one number: its low byte is its type, and what is above it
+// is the value itself if it is small, or a handle to an object.
+
+const FALSE: u64 = 0
+const TRUE: u64 = 1
+const VOID: u64 = 2
+const ERROR: u64 = 3
+const U32: u64 = 4
+const I32: u64 = 5
+const U64_SMALL: u64 = 6
+const I64_SMALL: u64 = 7
+const TIMEPOINT_SMALL: u64 = 8
+const DURATION_SMALL: u64 = 9
+const U128_SMALL: u64 = 10
+const I128_SMALL: u64 = 11
+const U256_SMALL: u64 = 12
+const I256_SMALL: u64 = 13
+const SYMBOL_SMALL: u64 = 14
+const U64_OBJECT: u64 = 64
+const I64_OBJECT: u64 = 65
+const TIMEPOINT_OBJECT: u64 = 66
+const DURATION_OBJECT: u64 = 67
+const U128_OBJECT: u64 = 68
+const I128_OBJECT: u64 = 69
+const U256_OBJECT: u64 = 70
+const I256_OBJECT: u64 = 71
+const BYTES_OBJECT: u64 = 72
+const STRING_OBJECT: u64 = 73
+const SYMBOL_OBJECT: u64 = 74
+const VEC_OBJECT: u64 = 75
+const MAP_OBJECT: u64 = 76
+const ADDRESS_OBJECT: u64 = 77
+const MUXED_OBJECT: u64 = 78
+const TAG_OBJECT: u64 = 79
+
+const TYPE_BITS: u64 = 8
+const HALF: u64 = 32
+const MOST_SMALL: u64 = 0xff_ffff_ffff_ffff
+const LETTERS: u64 = 9
+const LETTER_BITS: u64 = 6
+const MOST_LETTERS: u64 = 32
+const ERROR_TYPES: u64 = 10
+const ERROR_CODES: u64 = 10
+
+fn type_of(v: u64) -> u64 { v & 0xff }
+
+fn body(v: u64) -> u64 { v >> TYPE_BITS }
+
+fn signed_body(v: u64) -> i64 { v.to_i64() >> 8 }
+
+/// The bits between the type and the upper half, which are 0 in most values.
+fn middle(v: u64) -> u64 { v >> TYPE_BITS & 0xff_ffff }
+
+fn is_object(v: u64) -> bool { type_of(v) >= U64_OBJECT && type_of(v) <= TAG_OBJECT }
+
+fn small(type: u64, body: u64) -> u64 { body << TYPE_BITS | type }
+
+fn fits(x: u64) -> bool { x <= MOST_SMALL }
+
+fn fits_signed(x: i64) -> bool { x << 8 >> 8 == x }
+
+/// If a value is written the way it has to be.
+fn is_good(v: u64) -> bool {
+  let type = type_of(v)
+  if type <= VOID { return body(v) == 0 }
+  if type == ERROR { return read_error(v).is_some() }
+  if type == U32 || type == I32 { return middle(v) == 0 }
+  if type == SYMBOL_SMALL { return body(v) >> LETTERS * LETTER_BITS == 0 }
+  if type < SYMBOL_SMALL { return true }
+  is_object(v) && middle(v) == 0
+}
+
+fn read_error(v: u64) -> Option<stellar.xdr.ScError> {
+  let (type, number) = (middle(v), v >> HALF)
+  if type == 0 { return .Some(.Contract(number.to_u32())) }
+  if type >= ERROR_TYPES || number >= ERROR_CODES { return .None }
+  let code = (try stellar.xdr.ScErrorCode.of(number.to_i32())).ok() ?? .InternalError
+  .Some(match type {
+    1 => .WasmVm(code),
+    2 => .Context(code),
+    3 => .Storage(code),
+    4 => .Object(code),
+    5 => .Crypto(code),
+    6 => .Events(code),
+    7 => .Budget(code),
+    8 => .Value(code),
+    _ => .Auth(code),
+  })
+}
+
+fn write_error(error: stellar.xdr.ScError) -> u64 {
+  let (type, number): (u64, u64) = match error {
+    .Contract(n) => (0, n.to_u64()),
+    .WasmVm(code) => (1, code.code().to_u64()),
+    .Context(code) => (2, code.code().to_u64()),
+    .Storage(code) => (3, code.code().to_u64()),
+    .Object(code) => (4, code.code().to_u64()),
+    .Crypto(code) => (5, code.code().to_u64()),
+    .Events(code) => (6, code.code().to_u64()),
+    .Budget(code) => (7, code.code().to_u64()),
+    .Value(code) => (8, code.code().to_u64()),
+    .Auth(code) => (9, code.code().to_u64()),
+  }
+  number << HALF | type << TYPE_BITS | ERROR
+}
+
+fn letter(byte: u8) -> Option<u64> {
+  let x = byte.to_u64()
+  if byte == '_' { return .Some(1) }
+  if byte >= '0' && byte <= '9' { return .Some(x - 48 + 2) }
+  if byte >= 'A' && byte <= 'Z' { return .Some(x - 65 + 12) }
+  if byte >= 'a' && byte <= 'z' { return .Some(x - 97 + 38) }
+  .None
+}
+
+fn is_name(text: [u8]) -> bool {
+  for byte in text { if letter(byte).is_none() { return false } }
+  true
+}
+
+/// A name that is short enough to need no object.
+fn small_symbol(text: [u8]) -> Option<u64> {
+  if text.len() > LETTERS { return .None }
+  let bits: u64 = 0
+  for byte in text {
+    let .Some(x) = letter(byte) else { return .None }
+    bits = bits << LETTER_BITS | x
+  }
+  .Some(small(SYMBOL_SMALL, bits))
+}
+
+fn symbol_text(v: u64) -> Vec<u8> {
+  let text: Vec<u8> = Vec.with_capacity(LETTERS)
+  for i in 0..LETTERS {
+    let x = body(v) >> (LETTERS - 1 - i) * LETTER_BITS & 63
+    // letters that are not there leave a gap, and it may be anywhere
+    if x == 0 { continue }
+    text.push((if x == 1 { 95 } else if x < 12 { x - 2 + 48 } else if x < 38 { x - 12 + 65 } else { x - 38 + 97 }).to_u8())
+  }
+  text
+}
+
+/// What a small value says. Fails if there is no such value.
+fn read_small(v: u64) -> stellar.xdr.ScVal fails { Fault } {
+  let (low, extended) = (body(v), signed_body(v))
+  // the upper parts of a negative number are all ones
+  let sign = extended >> 63
+  match type_of(v) {
+    FALSE => .Bool(false),
+    TRUE => .Bool(true),
+    VOID => .Void,
+    ERROR => {
+      let .Some(error) = read_error(v) else { fail BAD_VALUE }
+      .SError(error)
+    },
+    U32 => .U32((v >> HALF).to_u32()),
+    I32 => .I32((v >> HALF).to_i32()),
+    U64_SMALL => .U64(low),
+    I64_SMALL => .I64(extended),
+    TIMEPOINT_SMALL => .Timepoint(low),
+    DURATION_SMALL => .Duration(low),
+    U128_SMALL => .U128(stellar.xdr.UInt128Parts { hi: 0, lo: low }),
+    I128_SMALL => .I128(stellar.xdr.Int128Parts { hi: sign, lo: extended.to_u64() }),
+    U256_SMALL => .U256(stellar.xdr.UInt256Parts { hi_hi: 0, hi_lo: 0, lo_hi: 0, lo_lo: low }),
+    I256_SMALL => .I256(stellar.xdr.Int256Parts { hi_hi: sign, hi_lo: sign.to_u64(), lo_hi: sign.to_u64(), lo_lo: extended.to_u64() }),
+    SYMBOL_SMALL => .Symbol(symbol_text(v)),
+    _ => { fail BAD_TYPE },
+  }
+}
+
+/// A value as one number, if it needs no object.
+fn write_small(v: stellar.xdr.ScVal) -> Option<u64> {
+  match v {
+    .Bool(x) => .Some(if x { TRUE } else { FALSE }),
+    .Void => .Some(VOID),
+    .SError(error) => .Some(write_error(error)),
+    .U32(x) => .Some(x.to_u64() << HALF | U32),
+    .I32(x) => .Some(x.to_u32().to_u64() << HALF | I32),
+    .U64(x) if fits(x) => .Some(small(U64_SMALL, x)),
+    .I64(x) if fits_signed(x) => .Some(small(I64_SMALL, x.to_u64())),
+    .Timepoint(x) if fits(x) => .Some(small(TIMEPOINT_SMALL, x)),
+    .Duration(x) if fits(x) => .Some(small(DURATION_SMALL, x)),
+    .U128(x) if x.hi == 0 && fits(x.lo) => .Some(small(U128_SMALL, x.lo)),
+    .I128(x) if is_short_128(x) => .Some(small(I128_SMALL, x.lo)),
+    .U256(x) if x.hi_hi == 0 && x.hi_lo == 0 && x.lo_hi == 0 && fits(x.lo_lo) => .Some(small(U256_SMALL, x.lo_lo)),
+    .I256(x) if is_short_256(x) => .Some(small(I256_SMALL, x.lo_lo)),
+    .Symbol(text) => small_symbol(text),
+    _ => .None,
+  }
+}
+
+fn is_short_128(x: stellar.xdr.Int128Parts) -> bool { x.hi == x.lo.to_i64() >> 63 && fits_signed(x.lo.to_i64()) }
+
+fn is_short_256(x: stellar.xdr.Int256Parts) -> bool {
+  let sign = x.lo_lo.to_i64() >> 63
+  x.hi_hi == sign && x.hi_lo == sign.to_u64() && x.lo_hi == sign.to_u64() && fits_signed(x.lo_lo.to_i64())
+}

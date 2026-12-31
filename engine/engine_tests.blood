@@ -1,0 +1,73 @@
+namespace stellar.engine
+
+struct Nobody {}
+
+impl Env for Nobody {
+  fn call(mut _host: Nobody, _function: u64, _args: [u64], mut _memory: [u8], mut _fuel: u64) -> u64 fails { Trap } { fail .Host }
+  fn grow(mut _host: Nobody, _from: u64, _to: u64, _most: u64) -> Growth { .Allowed }
+}
+
+/// A file with one function "f" of the type `(i64) -> i64`, a memory of one page, and no more.
+fn one(body: [u8]) -> Vec<u8> {
+  let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  file.append_copy([1, 6, 1, 0x60, 1, 0x7E, 1, 0x7E, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 5, 1, 1, 0x66, 0, 0])
+  file.append_copy([10, (body.len() + 2).to_u8(), 1, body.len().to_u8()])
+  file.append_copy(body.to_vec())
+  file
+}
+
+fn answer(body: [u8], n: u64, mut fuel: u64) -> Result<u64, Trap> fails { Refused } {
+  let m = load(one(body))?
+  let host = Nobody {}
+  let s = Instance.new(m, mut host)?
+  try s.call(m, mut host, 0, [n], mut fuel)
+}
+
+test "a loop adds numbers and pays for each round" {
+  let fuel: u64 = 1_000
+  let body: [u8] = [1, 1, 0x7E, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x7C, 0x21, 1, 0x20, 0, 0x42, 1, 0x7D, 0x22, 0, 0x50, 0x45, 0x0D, 0, 0x0B, 0x20, 1, 0x0B]
+  assert answer(body, 10, mut fuel)? is .Ok(55)
+  // 3 for the function, 12 for each round
+  assert fuel == 1_000 - 3 - 120
+}
+
+test "a function that needs more than it has stops before it does anything" {
+  let fuel: u64 = 2
+  assert answer([0, 0x20, 0, 0x0B], 7, mut fuel)? is .Err(.OutOfFuel)
+  assert fuel == 2
+}
+
+test "numbers that cannot be divided" {
+  let fuel: u64 = 1_000
+  assert answer([0, 0x42, 1, 0x20, 0, 0x7F, 0x0B], 0, mut fuel)? is .Err(.DivisionByZero)
+  assert answer([0, 0x42, 1, 0x42, 63, 0x86, 0x20, 0, 0x7F, 0x0B], std.u64.MAX, mut fuel)? is .Err(.IntegerOverflow)
+  assert answer([0, 0x42, 1, 0x42, 63, 0x86, 0x20, 0, 0x81, 0x0B], std.u64.MAX, mut fuel)? is .Ok(0)
+}
+
+test "memory ends where it ends" {
+  let load: [u8] = [0, 0x20, 0, 0xA7, 0x29, 3, 0, 0x0B]
+  let fuel: u64 = 1_000
+  assert answer(load, 65_528, mut fuel)? is .Ok(0)
+  assert answer(load, 65_529, mut fuel)? is .Err(.MemoryOutOfBounds)
+  assert answer(load, 0xFFFFFFFF, mut fuel)? is .Err(.MemoryOutOfBounds)
+}
+
+test "a function that never stops calling itself" {
+  let fuel: u64 = 1_000_000
+  assert answer([0, 0x20, 0, 0x10, 0, 0x0B], 1, mut fuel)? is .Err(.StackOverflow)
+}
+
+test "files that are refused" {
+  let good = one([0, 0x20, 0, 0x0B])
+  assert load(good)?.exports()[0].name == "f"
+  assert (try load(good[..good.len() - 1])).is_err()
+  // a floating point number, a value too many, a value too few
+  assert (try load(one([0, 0x43, 0, 0, 0, 0, 0x1A, 0x20, 0, 0x0B]))).is_err()
+  assert (try load(one([0, 0x20, 0, 0x20, 0, 0x0B]))).is_err()
+  assert (try load(one([0, 0x0B]))).is_err()
+}
+
+test "what a file is charged for" {
+  let counts = load(one([0, 0x20, 0, 0x0B]))?.counts()
+  assert counts == Counts { instructions: 2, functions: 1, types: 1, exports: 1 }
+}

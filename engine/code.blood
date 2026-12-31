@@ -1,0 +1,112 @@
+namespace stellar.engine
+
+/// One instruction of the engine. It works on numbered places: first the variables of the
+/// function, then the values that WebAssembly would have on its stack. What `d`, `a` and `b`
+/// are depends on the code, most often where the result goes and where the inputs are. Codes
+/// that end in `N` have a number in `b` in place of a second input.
+///
+/// A value of 32 bits always has zeros above it, so many codes serve both sizes.
+@derive(Copy)
+struct Op { code: Code, d: u32, a: u32, b: u32 }
+
+@derive(Copy, Eq, Show)
+enum Code {
+  // pays `d` for everything up to the next of its kind
+  Fuel
+  Unreachable
+  Jump
+  // jumps by the number in `a`, to one of the `b` jumps that follow
+  Table
+  Return
+  ReturnValue
+  // the arguments start at `d`, the result goes there
+  Call
+  CallHost
+  CallIndirect
+  Copy
+  // the number is in `a` and `b`
+  Const
+  // the condition is in `a` of the instruction behind it
+  Select
+  More
+  GlobalGet
+  GlobalSet
+  Load8, Load16, Load32, Load64
+  Load8S32, Load16S32, Load8S64, Load16S64, Load32S64
+  Store8, Store16, Store32, Store64
+  MemorySize, MemoryGrow, MemoryFill, MemoryCopy, MemoryInit, DataDrop
+  TableCopy, TableInit, ElemDrop
+  Eq, Ne, LtU, LeU, LtS32, LeS32, LtS64, LeS64
+  EqN, NeN, LtUN, LeUN, GtUN, GeUN
+  LtS32N, LeS32N, GtS32N, GeS32N, LtS64N, LeS64N, GtS64N, GeS64N
+  JumpEq, JumpNe, JumpLtU, JumpLeU, JumpLtS32, JumpLeS32, JumpLtS64, JumpLeS64
+  JumpEqN, JumpNeN, JumpLtUN, JumpLeUN, JumpGtUN, JumpGeUN
+  JumpLtS32N, JumpLeS32N, JumpGtS32N, JumpGeS32N, JumpLtS64N, JumpLeS64N, JumpGtS64N, JumpGeS64N
+  Clz32, Ctz32, Clz64, Ctz64, Popcnt
+  Low32, Extend8S32, Extend16S32, Extend8S64, Extend16S64, Extend32S64
+  Add32, Sub32, Mul32, Add64, Sub64, Mul64
+  DivS32, DivS64, DivU, RemS32, RemS64, RemU
+  And, Or, Xor
+  Shl32, ShrS32, ShrU32, Rotl32, Rotr32, Shl64, ShrS64, ShrU64, Rotl64, Rotr64
+  Add32N, Mul32N, Add64N, Mul64N, AndN, OrN, XorN
+  Shl32N, ShrS32N, Shl64N, ShrS64N, ShrUN
+}
+
+/// The jump that is taken when the comparison holds.
+fn jump_when(c: Code) -> Option<Code> {
+  match c {
+    .Eq => .Some(.JumpEq),
+    .Ne => .Some(.JumpNe),
+    .LtU => .Some(.JumpLtU),
+    .LeU => .Some(.JumpLeU),
+    .LtS32 => .Some(.JumpLtS32),
+    .LeS32 => .Some(.JumpLeS32),
+    .LtS64 => .Some(.JumpLtS64),
+    .LeS64 => .Some(.JumpLeS64),
+    .EqN => .Some(.JumpEqN),
+    .NeN => .Some(.JumpNeN),
+    .LtUN => .Some(.JumpLtUN),
+    .LeUN => .Some(.JumpLeUN),
+    .GtUN => .Some(.JumpGtUN),
+    .GeUN => .Some(.JumpGeUN),
+    .LtS32N => .Some(.JumpLtS32N),
+    .LeS32N => .Some(.JumpLeS32N),
+    .GtS32N => .Some(.JumpGtS32N),
+    .GeS32N => .Some(.JumpGeS32N),
+    .LtS64N => .Some(.JumpLtS64N),
+    .LeS64N => .Some(.JumpLeS64N),
+    .GtS64N => .Some(.JumpGtS64N),
+    .GeS64N => .Some(.JumpGeS64N),
+    _ => .None,
+  }
+}
+
+/// The comparison that holds when this one does not, `None` if this is no comparison.
+fn opposite(op: Op) -> Option<Op> {
+  let swapped = Op { code: op.code, d: op.d, a: op.b, b: op.a }
+  match op.code {
+    .Eq => .Some(Op { code: .Ne, ..op }),
+    .Ne => .Some(Op { code: .Eq, ..op }),
+    .LtU => .Some(Op { code: .LeU, ..swapped }),
+    .LeU => .Some(Op { code: .LtU, ..swapped }),
+    .LtS32 => .Some(Op { code: .LeS32, ..swapped }),
+    .LeS32 => .Some(Op { code: .LtS32, ..swapped }),
+    .LtS64 => .Some(Op { code: .LeS64, ..swapped }),
+    .LeS64 => .Some(Op { code: .LtS64, ..swapped }),
+    .EqN => .Some(Op { code: .NeN, ..op }),
+    .NeN => .Some(Op { code: .EqN, ..op }),
+    .LtUN => .Some(Op { code: .GeUN, ..op }),
+    .GeUN => .Some(Op { code: .LtUN, ..op }),
+    .LeUN => .Some(Op { code: .GtUN, ..op }),
+    .GtUN => .Some(Op { code: .LeUN, ..op }),
+    .LtS32N => .Some(Op { code: .GeS32N, ..op }),
+    .GeS32N => .Some(Op { code: .LtS32N, ..op }),
+    .LeS32N => .Some(Op { code: .GtS32N, ..op }),
+    .GtS32N => .Some(Op { code: .LeS32N, ..op }),
+    .LtS64N => .Some(Op { code: .GeS64N, ..op }),
+    .GeS64N => .Some(Op { code: .LtS64N, ..op }),
+    .LeS64N => .Some(Op { code: .GtS64N, ..op }),
+    .GtS64N => .Some(Op { code: .LeS64N, ..op }),
+    _ => .None,
+  }
+}

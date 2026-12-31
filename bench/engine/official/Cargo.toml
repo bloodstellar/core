@@ -1,0 +1,17 @@
+[package]
+name = "stellar_wasmi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+# The engine that the hosts of protocol 29 and 30 use.
+[dependencies]
+wasmi = { package = "soroban-wasmi", version = "=29.0.0" }
+
+[profile.release]
+lto = true
+codegen-units = 1

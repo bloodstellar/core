@@ -1,0 +1,271 @@
+namespace stellar.engine
+
+/// Why a function stopped before its end.
+@derive(Copy, Eq, Show)
+pub enum Trap {
+  Unreachable
+  MemoryOutOfBounds
+  TableOutOfBounds
+  CallToNull
+  BadSignature
+  DivisionByZero
+  IntegerOverflow
+  StackOverflow
+  OutOfFuel
+  GrowthLimited
+  /// A function of the host failed, the host knows why.
+  Host
+}
+
+@derive(Copy, Eq, Show)
+pub enum Growth { Allowed, Denied, Limited }
+
+/// What a module gets from outside.
+pub trait Env {
+  /// Runs an imported function. What it gives back does not
+  /// matter if the function has no result, and is cut to the size of the result if it has one.
+  fn call(mut host: Self, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Trap }
+  /// Asks for a memory of `to` bytes in place of `from`, where the module itself wants at most `most`.
+  fn grow(mut host: Self, from: u64, to: u64, most: u64) -> Growth
+}
+
+/// The state of a module that can run.
+pub struct Instance {
+  memory: Vec<u8>
+  most: u64
+  globals: Vec<u64>
+  // a function and 1, or 0 where there is none
+  table: Vec<u32>
+  // segments that are used up
+  data_gone: Vec<bool>
+  elements_gone: Vec<bool>
+  values: Vec<u64>
+}
+
+// what a chain of calls may use, the same as on the network
+const VALUE_LIMIT: u64 = 131_072
+const CALL_LIMIT: u64 = 1_024
+const BYTES_PER_COST: u64 = 64
+const ITEMS_PER_COST: u64 = 8
+
+/// Makes the state of a module. Fails if its memory is not allowed or its segments do not fit.
+pub fn Instance.new<H: Env>(m: Module, mut host: H) -> Instance fails { Refused } {
+  need(m.start.is_none(), "a module may not start by itself")?
+  need(m.hosts == m.imports.len(), "an import is no function")?
+  let s = Instance { memory: [], most: 0, globals: [], table: [], data_gone: [], elements_gone: [], values: [] }
+  if m.memory() is .Some(size) {
+    s.most = (size.most ?? PAGE) * PAGE
+    need(host.grow(0, size.least * PAGE, s.most) == .Allowed, "the memory is too large")?
+    s.memory = Vec.filled(size.least * PAGE, 0)
+  }
+  if !m.tables.is_empty() { s.table = Vec.filled(m.tables[0].least, 0) }
+  for g in m.globals { s.globals.push(known(s, g.start)) }
+  for e in m.elements {
+    if e.at is .Some(start) {
+      let at = known(s, start)
+      need(at + e.functions.len() <= s.table.len(), "an element segment does not fit")?
+      for i in 0..e.functions.len() { s.table[at + i] = e.functions[i] + 1 }
+    }
+    s.elements_gone.push(e.at.is_some())
+  }
+  for d in m.data {
+    if d.at is .Some(start) {
+      let at = known(s, start)
+      need(at + d.bytes.len() <= s.memory.len(), "a data segment does not fit")?
+      let _ = std.slice.copy_from(mut s.memory.slice_mut(at, at + d.bytes.len()), d.bytes)
+    }
+    s.data_gone.push(d.at.is_some())
+  }
+  s
+}
+
+fn known(s: Instance, start: Start) -> u64 {
+  match start {
+    .Number(x) => x,
+    .Global(i) => s.globals[i],
+    .Imported => 0,
+  }
+}
+
+pub fn Instance.memory(s: Instance) -> [u8] { s.memory }
+
+@derive(Copy)
+struct Caller { at: u64, base: u64 }
+
+/// Runs a function of a module. `fuel` is what it may use, and then what is left.
+pub fn Instance.call<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args: [u64], mut fuel: u64) -> u64 fails { Trap } {
+  if function < m.hosts {
+    // called from outside, a function of the host does not see a memory
+    let none: Vec<u8> = []
+    let result = host.call(function, args, mut none.view_of_mut(), mut fuel)?
+    return cut(m, function, result)
+  }
+  // a host function may call the same module again, that call gets its own values
+  let values = std.mem.take(mut s.values)
+  let end = try { execute(mut s, m, mut host, function, args, mut fuel, mut values)? }
+  s.values = move values
+  end?
+}
+
+fn execute<H: Env>(mut s: Instance, m: Module, mut host: H, function: u64, args: [u64], mut fuel: u64, mut values: Vec<u64>) -> u64 fails { Trap } {
+  values.clear()
+  for x in args { values.push(x) }
+  let callers: Vec<Caller> = []
+  let base: u64 = 0
+  let at = begin(m, function - m.hosts, base, mut values)?
+  loop {
+    let stop = steps(m.ops, mut at, mut values.slice_mut(base, values.len()), mut s.memory.view_of_mut(), mut s.globals.view_of_mut(), mut fuel)
+    let op = m.ops[at - 1]
+    match stop {
+      .Trap(t) => { fail t },
+      .Return => {
+        let .Some(back) = last(callers) else { return values[base] }
+        callers.truncate(callers.len() - 1)
+        at = back.at
+        base = back.base
+      },
+      .Call => {
+        enter_call(mut callers, at, base)?
+        base += op.d.to_u64()
+        at = begin(m, op.a.to_u64(), base, mut values)?
+      },
+      .CallHost => {
+        enter_call(mut callers, at, base)?
+        call_host(m, mut s, mut host, op.a.to_u64(), base + op.d.to_u64(), mut fuel, mut values)?
+        callers.truncate(callers.len() - 1)
+      },
+      .CallIndirect => {
+        let i = values[base + op.a.to_u64()]
+        if i >= s.table.len() { fail .TableOutOfBounds }
+        if s.table[i] == 0 { fail .CallToNull }
+        let f = s.table[i].to_u64() - 1
+        if m.same[m.functions[f].to_u64()] != op.b { fail .BadSignature }
+        enter_call(mut callers, at, base)?
+        if f < m.hosts {
+          call_host(m, mut s, mut host, f, base + op.d.to_u64(), mut fuel, mut values)?
+          callers.truncate(callers.len() - 1)
+        } else {
+          base += op.d.to_u64()
+          at = begin(m, f - m.hosts, base, mut values)?
+        }
+      },
+      .Grow => {
+        let pages = values[base + op.a.to_u64()]
+        values[base + op.d.to_u64()] = grow_memory(mut s, mut host, pages, mut fuel)?
+      },
+      .Many => {
+        let to = values[base + op.d.to_u64()]
+        let from = values[base + op.a.to_u64()]
+        let n = values[base + op.b.to_u64()]
+        many(m, mut s, op.code, m.ops[at].a.to_u64(), to, from, n, mut fuel)?
+        at += 1
+      },
+      .Drop => {
+        if op.code == .DataDrop { s.data_gone[op.a.to_u64()] = true } else { s.elements_gone[op.a.to_u64()] = true }
+      },
+    }
+  }
+}
+
+fn last(callers: [Caller]) -> Option<Caller> {
+  if callers.is_empty() { .None } else { .Some(callers[callers.len() - 1]) }
+}
+
+fn enter_call(mut callers: Vec<Caller>, at: u64, base: u64) fails { Trap } {
+  if callers.len() == CALL_LIMIT { fail .StackOverflow }
+  callers.push(Caller { at, base })
+}
+
+/// Makes room for the variables and values of a function whose arguments are in place.
+fn begin(m: Module, body: u64, base: u64, mut values: Vec<u64>) -> u64 fails { Trap } {
+  let f = m.bodies[body]
+  let params = base + f.params.to_u64()
+  let locals = base + f.locals.to_u64()
+  let end = locals + f.height.to_u64()
+  if end > VALUE_LIMIT { fail .StackOverflow }
+  // the place of the result, which can be missing in a function without variables
+  let size = std.num.max(end, base + 1)
+  if size > values.len() {
+    values.reserve(size - values.len())
+    while values.len() < size { values.push(0) }
+  }
+  for i in params..locals { values[i] = 0 }
+  f.at.to_u64()
+}
+
+fn call_host<H: Env>(m: Module, mut s: Instance, mut host: H, function: u64, base: u64, mut fuel: u64, mut values: Vec<u64>) fails { Trap } {
+  let n = m.takes(function)
+  let gives = m.gives(function)
+  if base + n + std.num.max(n, if gives { 1u64 } else { 0u64 }) > VALUE_LIMIT { fail .StackOverflow }
+  let result = host.call(function, values.view_of()[base..base + n], mut s.memory.view_of_mut(), mut fuel)?
+  if gives { values[base] = cut(m, function, result) }
+}
+
+/// A result of 32 bits has nothing above it.
+fn cut(m: Module, function: u64, result: u64) -> u64 {
+  if m.types[m.functions[function].to_u64()].result == I32 { result & 0xFFFFFFFF } else { result }
+}
+
+fn pay(mut fuel: u64, n: u64) fails { Trap } {
+  if n > fuel { fail .OutOfFuel }
+  fuel -= n
+}
+
+const NOT_GROWN: u64 = 0xFFFFFFFF
+
+fn grow_memory<H: Env>(mut s: Instance, mut host: H, pages: u64, mut fuel: u64) -> u64 fails { Trap } {
+  if pages > PAGE { return NOT_GROWN }
+  pay(mut fuel, pages * PAGE / BYTES_PER_COST)?
+  let from = s.memory.len()
+  if pages == 0 { return from / PAGE }
+  // more than there can be is asked for as the largest memory there is
+  let to = std.num.min(from + pages * PAGE, PAGE * PAGE)
+  match host.grow(from, to, s.most) {
+    .Allowed => {},
+    .Denied => { return NOT_GROWN },
+    .Limited => { fail .GrowthLimited },
+  }
+  if from + pages * PAGE > s.most { return NOT_GROWN }
+  s.memory.resize_u8(to, 0)
+  from / PAGE
+}
+
+/// A place or a length in memory. The engine of the network reads it as a signed number, so one
+/// from the upper half is far outside of any memory.
+fn wide(x: u64) -> u64 { x.to_u32().cast_signed().to_i64().cast_unsigned() }
+
+fn inside(at: u64, n: u64, size: u64) -> bool { n <= size && at <= size - n }
+
+fn many(m: Module, mut s: Instance, code: Code, segment: u64, to: u64, from: u64, n: u64, mut fuel: u64) fails { Trap } {
+  if code is .TableCopy | .TableInit {
+    pay(mut fuel, n / ITEMS_PER_COST)?
+    if !inside(to, n, s.table.len()) { fail .TableOutOfBounds }
+    if code == .TableCopy {
+      if !inside(from, n, s.table.len()) { fail .TableOutOfBounds }
+      std.slice.copy_within(mut s.table.view_of_mut(), to, from, n)
+      return ()
+    }
+    let have = if s.elements_gone[segment] { 0 } else { m.elements[segment].functions.len() }
+    if !inside(from, n, have) { fail .TableOutOfBounds }
+    for i in 0..n { s.table[to + i] = m.elements[segment].functions[from + i] + 1 }
+    return ()
+  }
+  let size = s.memory.len()
+  let bytes = wide(n)
+  let into = wide(to)
+  pay(mut fuel, bytes / BYTES_PER_COST)?
+  if code == .MemoryFill {
+    if !inside(into, bytes, size) { fail .MemoryOutOfBounds }
+    std.slice.fill(mut s.memory.slice_mut(into, into + bytes), from.to_u8())
+    return ()
+  }
+  let start = wide(from)
+  if code == .MemoryCopy {
+    if !inside(start, bytes, size) || !inside(into, bytes, size) { fail .MemoryOutOfBounds }
+    std.slice.copy_within(mut s.memory.view_of_mut(), into, start, bytes)
+    return ()
+  }
+  let have = if s.data_gone[segment] { 0 } else { m.data[segment].bytes.len() }
+  if !inside(into, bytes, size) || !inside(start, bytes, have) { fail .MemoryOutOfBounds }
+  let _ = std.slice.copy_from(mut s.memory.slice_mut(into, into + bytes), m.data[segment].bytes.view_of()[start..start + bytes])
+}

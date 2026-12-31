@@ -1,0 +1,126 @@
+namespace stellar.machine
+
+// kinds of work, by their place in the settings of the network
+const WASM: u64 = 0
+const ALLOC: u64 = 1
+const COPY: u64 = 2
+const COMPARE: u64 = 3
+const DISPATCH: u64 = 4
+const VISIT: u64 = 5
+const WRITE: u64 = 6
+const READ: u64 = 7
+const SHA256: u64 = 8
+const PARSE_OLD: u64 = 11
+const START_OLD: u64 = 12
+const INVOKE: u64 = 13
+const PARSE: u64 = 23
+const START: u64 = 33
+// those above are never used here
+const KINDS: u64 = 43
+
+/// How deep a call may go into itself or into a value.
+const MOST_DEPTH: u32 = 100
+// slopes are in parts of 128
+const SLOPE_BITS: u64 = 7
+
+@derive(Copy)
+struct Price { base: u64 = 0, slope: u64 = 0 }
+
+fn Price.of(p: Price, times: u64, size: u64) -> u64 {
+  let sum = p.base.saturating_mul(times)
+  if p.slope == 0 { return sum }
+  sum.saturating_add(p.slope.saturating_mul(size).saturating_mul(times) >> SLOPE_BITS)
+}
+
+/// What a call has used and may use.
+struct Budget {
+  work_prices: Vec<Price>
+  memory_prices: Vec<Price>
+  work: u64 = 0
+  most_work: u64
+  memory: u64 = 0
+  // memory can be given back, but what counts is the most that was in use
+  peak: u64 = 0
+  most_memory: u64
+  depth: u32 = 0
+}
+
+fn Budget.new(terms: stellar.apply.Terms, instructions: u32) -> Budget fails { stellar.xdr.Error } {
+  Budget {
+    work_prices: prices(terms.work)?,
+    memory_prices: prices(terms.memory)?,
+    most_work: instructions.to_u64(),
+    most_memory: terms.settings.compute.tx_memory_limit.to_u64(),
+  }
+}
+
+/// The prices of all kinds of work. A network that does not know a kind yet does it for nothing.
+fn prices(wire: [u8]) -> Vec<Price> fails { stellar.xdr.Error } {
+  let list: Vec<Price> = Vec.filled(KINDS, Price {})
+  let at: u64 = 0
+  let n = stellar.xdr.read_u32(wire, mut at)?.to_u64()
+  for i in 0..n {
+    let price = stellar.xdr.ContractCostParamEntry.read(wire, mut at)?
+    if price.const_term < 0 || price.linear_term < 0 { fail .Value }
+    if i < KINDS { list[i] = Price { base: price.const_term.to_u64(), slope: price.linear_term.to_u64() } }
+  }
+  list
+}
+
+/// Pays for `times` pieces of work of the same size. Fails if that is more than there is.
+fn Budget.pay_for(mut b: Budget, kind: u64, times: u64, size: u64) fails { Fault } {
+  b.work = b.work.saturating_add(b.work_prices[kind].of(times, size))
+  if b.work > b.most_work { fail OVER }
+  b.memory = b.memory.saturating_add(b.memory_prices[kind].of(times, size))
+  b.peak = std.num.max(b.peak, b.memory)
+  if b.memory > b.most_memory { fail OVER }
+}
+
+fn Budget.pay(mut b: Budget, kind: u64, size: u64) fails { Fault } { b.pay_for(kind, 1, size)? }
+
+/// Pays for looking at objects, one by one.
+fn Budget.visit(mut b: Budget, times: u64) fails { Fault } { for _ in 0..times { b.pay(VISIT, 0)? } }
+
+/// Pays for a new list of `n` items.
+fn Budget.pay_list(mut b: Budget, head: u64, item: u64, n: u64) fails { Fault } {
+  b.pay(COPY, head)?
+  b.pay_items(item, n)?
+}
+
+/// Pays for the items of a list, but not for the list itself.
+fn Budget.pay_items(mut b: Budget, item: u64, n: u64) fails { Fault } {
+  b.pay(ALLOC, item * n)?
+  b.pay(COPY, item * n)?
+}
+
+fn Budget.give_back(mut b: Budget, bytes: u64) { b.memory = b.memory.saturating_sub(bytes) }
+
+/// What a function may use before it has to ask again.
+fn Budget.fuel(b: Budget) -> u64 {
+  b.most_work.saturating_sub(b.work) / std.num.max(b.work_prices[WASM].base, 1)
+}
+
+/// What something costs in memory, without paying for it.
+fn Budget.memory_of(b: Budget, kind: u64, size: u64) -> u64 { b.memory_prices[kind].of(1, size) }
+
+fn Budget.enter(mut b: Budget) fails { Fault } {
+  if b.depth == MOST_DEPTH { fail TOO_DEEP }
+  b.depth += 1
+}
+
+// what the network says that things take in memory
+const LIST: u64 = 24
+const OUTCOME_LIST: u64 = 40
+const VALUE: u64 = 96
+const PAIR: u64 = 192
+const INSTANCE: u64 = 96
+const EXECUTABLE: u64 = 72
+const ADDRESS: u64 = 48
+const HASH: u64 = 32
+const KEY: u64 = 152
+const ENTRY: u64 = 288
+const HELD_ENTRY: u64 = 32
+const HANDLE: u64 = 8
+const HANDLE_PAIR: u64 = 24
+const OBJECT: u64 = 64
+const CONTEXT: u64 = 552

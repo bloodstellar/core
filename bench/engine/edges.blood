@@ -1,0 +1,229 @@
+namespace engine_bench
+
+/// The parts of a small file, each can be replaced by something odd.
+struct Parts {
+  types: Vec<u8> = [1, 0x60, 0, 0]
+  functions: Vec<u8> = [1, 0]
+  table: Vec<u8> = [1, 0x70, 0, 4]
+  memory: Vec<u8> = [1, 0, 1]
+  globals: Vec<u8> = [1, 0x7F, 1, 0x41, 0, 0x0B]
+  exports: Vec<u8> = [2, 1, 0x66, 0, 0, 6, 0x6D, 0x65, 0x6D, 0x6F, 0x72, 0x79, 2, 0]
+  elements: Vec<u8> = [1, 0, 0x41, 0, 0x0B, 1, 0]
+  data_count: Vec<u8> = [1]
+  // a function with its variables, without its size
+  body: Vec<u8> = [0, 0x0B]
+  data: Vec<u8> = [1, 0, 0x41, 0, 0x0B, 1, 7]
+}
+
+fn joined(p: Parts) -> Vec<u8> {
+  let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+  let code: Vec<u8> = [1]
+  leb(mut code, p.body.len())
+  put(mut code, p.body)
+  section(mut file, 1, p.types)
+  section(mut file, 3, p.functions)
+  section(mut file, 4, p.table)
+  section(mut file, 5, p.memory)
+  section(mut file, 6, p.globals)
+  section(mut file, 7, p.exports)
+  section(mut file, 9, p.elements)
+  section(mut file, 12, p.data_count)
+  section(mut file, 10, code)
+  section(mut file, 11, p.data)
+  file
+}
+
+fn row(parts: [Vec<u8>]) -> Vec<u8> {
+  let out: Vec<u8> = []
+  for p in parts { put(mut out, p) }
+  out
+}
+
+fn number_of(n: u64) -> Vec<u8> {
+  let out: Vec<u8> = []
+  leb(mut out, n)
+  out
+}
+
+/// A number written with as many bytes as asked for, and a last byte of choice.
+fn stretched(bytes: u64, last: u8) -> Vec<u8> {
+  let out: Vec<u8> = Vec.filled(bytes - 1, 0x80)
+  out.push(last)
+  out
+}
+
+/// `n` numbers on the stack.
+fn many_numbers(n: u64) -> Vec<u8> {
+  let out: Vec<u8> = []
+  for _ in 0..n { put(mut out, [0x41, 1]) }
+  out
+}
+
+/// Files at the edges of what is allowed.
+fn edges(mut t: Tally) needs { Official, std.sys.Stdio } {
+  numbers(mut t)
+  instructions(mut t)
+  sections(mut t)
+  heights(mut t)
+  depths(mut t)
+}
+
+fn edge(mut t: Tally, name: str, p: Parts) needs { Official, std.sys.Stdio } { compare(mut t, name, joined(p), 1, false) }
+
+fn numbers(mut t: Tally) needs { Official, std.sys.Stdio } {
+  for last in 0..256u64 {
+    let b = last.to_u8()
+    for n in 1..12u64 {
+      edge(mut t, "i32.const $n $last", Parts { body: row([[0, 0x41], stretched(n, b), [0x1A, 0x0B]]) })
+      edge(mut t, "i64.const $n $last", Parts { body: row([[0, 0x42], stretched(n, b), [0x1A, 0x0B]]) })
+      edge(mut t, "start of a global $n $last", Parts { globals: row([[1, 0x7E, 0, 0x42], stretched(n, b), [0x0B]]) })
+      edge(mut t, "minus $n $last", Parts { body: row([[0, 0x41], Vec.filled(n, 0xFF), [b, 0x1A, 0x0B]]) })
+    }
+    for n in 1..8u64 {
+      edge(mut t, "local $n $last", Parts { body: row([[1, 3, 0x7F, 0x20], stretched(n, b), [0x1A, 0x0B]]) })
+      edge(mut t, "count of types $n $last", Parts { types: row([stretched(n, b), [0x60, 0, 0]]) })
+      edge(mut t, "pages $n $last", Parts { memory: row([[1, 0], stretched(n, b)]) })
+    }
+    for op in [0x28u8, 0x29, 0x2D, 0x2F, 0x36, 0x3E] {
+      let value: Vec<u8> = if op == 0x3E { [0x42, 0] } else if op == 0x36 { [0x41, 0] } else { [] }
+      let end: Vec<u8> = if op < 0x36 { [0x1A, 0x0B] } else { [0x0B] }
+      edge(mut t, "alignment $op $last", Parts { body: row([[0, 0x41, 0], value.clone(), [op, b, 0], end.clone()]) })
+      edge(mut t, "long alignment $op $last", Parts { body: row([[0, 0x41, 0], value.clone(), [op, b | 0x80, 0, 0], end.clone()]) })
+    }
+  }
+}
+
+/// Every instruction, with and without values, in code that runs and in code that does not.
+fn instructions(mut t: Tally) needs { Official, std.sys.Stdio } {
+  let befores: [Vec<u8>] = [
+    [],
+    [0x41, 1],
+    [0x42, 1],
+    [0x41, 1, 0x41, 1],
+    [0x42, 1, 0x42, 1],
+    [0x41, 0, 0x42, 1],
+    [0x41, 1, 0x41, 1, 0x41, 1],
+    [0x42, 1, 0x42, 1, 0x41, 1],
+    [0x00],
+    [0x00, 0x41, 1],
+    [0x00, 0x42, 1],
+    [0x02, 0x7F, 0x00],
+    [0x02, 0x7F, 0x41, 1, 0x0C, 0],
+  ]
+  let afters: [Vec<u8>] = [[0x0B], [0x1A, 0x0B], [0, 0x0B], [0, 0, 0x0B], [0, 0, 0x1A, 0x0B], [0, 0x1A, 0x0B], [0x0B, 0x1A, 0x0B], [0x0B, 0x0B], [0, 0, 0, 0x0B], [0x40, 0x0B, 0x0B], [0x7F, 0x0B, 0x0B], [0x7F, 0x41, 1, 0x0B, 0x1A, 0x0B], [1, 0, 0, 0x0B], [0x00, 0x0B, 0x1A, 0x0B]]
+  for i in 0..befores.len() {
+    for k in 0..afters.len() {
+      for op in 0..256u64 {
+        edge(mut t, "op $op between $i and $k", Parts { body: row([[1, 1, 0x7F], befores[i].clone(), [op.to_u8()], afters[k].clone()]) })
+      }
+      for op in 0..32u8 {
+        edge(mut t, "long op $op between $i and $k", Parts { body: row([[1, 1, 0x7F], befores[i].clone(), [0xFC, op], afters[k].clone()]) })
+      }
+    }
+  }
+}
+
+fn sections(mut t: Tally) needs { Official, std.sys.Stdio } {
+  for flags in 0..10u8 {
+    for end in 0..4u8 {
+      edge(mut t, "data $flags $end", Parts { data: [1, flags, 0x41, end, 0x0B, 1, 7] })
+      edge(mut t, "data with a memory $flags $end", Parts { data: [1, flags, end, 0x41, 0, 0x0B, 1, 7] })
+      edge(mut t, "data alone $flags $end", Parts { data: row([[1, flags, end], Vec.filled(end.to_u64(), 5)]) })
+      for kind in [0u8, 1, 0x70, 0x6F] {
+        edge(mut t, "elements $flags $kind $end", Parts { elements: [1, flags, kind, end, 0, 0, 0] })
+        edge(mut t, "elements of a table $flags $kind $end", Parts { elements: [1, flags, 0, 0x41, end, 0x0B, kind, 1, 0] })
+        edge(mut t, "no elements $flags $kind $end", Parts { elements: [1, flags, 0, 0x41, end, 0x0B, kind, 0] })
+        edge(mut t, "elements at a place $flags $kind $end", Parts { elements: [1, flags, 0x41, end, 0x0B, kind] })
+        edge(mut t, "bare elements $flags $kind $end", Parts { elements: [1, flags, kind, 0] })
+        edge(mut t, "elements from numbers $flags $kind $end", Parts { elements: [1, flags, kind, 1, 0xD2, 0, 0x0B] })
+      }
+    }
+    edge(mut t, "memory $flags", Parts { memory: [1, flags, 1, 2] })
+    edge(mut t, "open memory $flags", Parts { memory: [1, flags, 1] })
+    edge(mut t, "table $flags", Parts { table: [1, 0x70, flags, 1, 2] })
+    edge(mut t, "open table $flags", Parts { table: [1, 0x70, flags, 1] })
+    edge(mut t, "global $flags", Parts { globals: [1, 0x7F, flags, 0x41, 0, 0x0B] })
+    edge(mut t, "data count $flags", Parts { data_count: [flags] })
+    edge(mut t, "export kind $flags", Parts { exports: [1, 1, 0x66, flags, 0] })
+    edge(mut t, "export index $flags", Parts { exports: [1, 1, 0x66, 0, flags] })
+    edge(mut t, "function type $flags", Parts { functions: [1, flags] })
+  }
+  for type in 0x60..0x80u8 {
+    edge(mut t, "param $type", Parts { types: [1, 0x60, 1, type, 0] })
+    edge(mut t, "result $type", Parts { types: [1, 0x60, 0, 1, type], body: [0, 0x00, 0x0B] })
+    edge(mut t, "variable $type", Parts { body: [1, 1, type, 0x0B] })
+    edge(mut t, "no variables $type", Parts { body: [1, 0, type, 0x0B] })
+    edge(mut t, "global $type", Parts { globals: [1, type, 0, 0x41, 0, 0x0B] })
+    edge(mut t, "table $type", Parts { table: [1, type, 0, 4] })
+    edge(mut t, "block $type", Parts { body: [0, 0x02, type, 0x00, 0x0B, 0x00, 0x0B] })
+  }
+  for n in [0u64, 1, 65_535, 65_536, 65_537, 9_999_999, 10_000_000, 10_000_001, 4_294_967_295] {
+    edge(mut t, "pages $n", Parts { memory: row([[1, 0], number_of(n)]) })
+    edge(mut t, "most pages $n", Parts { memory: row([[1, 1, 1], number_of(n)]) })
+    if n < 1_000_000 || n > 10_000_000 { edge(mut t, "table of $n", Parts { table: row([[1, 0x70, 0], number_of(n)]) }) }
+    edge(mut t, "most in a table $n", Parts { table: row([[1, 0x70, 1, 1], number_of(n)]) })
+  }
+  for n in [2u64, 999, 1000, 1001] {
+    edge(mut t, "$n params", Parts { types: row([[1, 0x60], number_of(n), Vec.filled(n, 0x7E), [0]]) })
+  }
+  for start in [[0x41u8, 0, 0x41, 0, 0x0B].to_vec(), [0x0B], [0x23, 0, 0x0B], [0x41, 0, 0x45, 0x0B], [0x01, 0x41, 0, 0x0B], [0x41, 0x05]] {
+    edge(mut t, "a global from ${start.len()}", Parts { globals: row([[1, 0x7F, 0], start.clone()]) })
+    edge(mut t, "a segment from ${start.len()}", Parts { data: row([[1, 0], start.clone(), [0]]) })
+  }
+  // names of functions of the host that are no text, and a file cut at every place
+  let whole = joined(Parts {})
+  for n in 0..whole.len() { compare(mut t, "cut at $n", whole.view_of()[..n], 1, false) }
+  for id in 0..20u8 {
+    let more = whole.clone()
+    put(mut more, [id, 0])
+    compare(mut t, "section $id at the end", more, 1, false)
+    let first: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0, id, 1, 0]
+    compare(mut t, "section $id alone", first, 1, false)
+    put(mut first, [id, 1, 0])
+    compare(mut t, "section $id twice", first, 1, false)
+  }
+}
+
+/// Functions with as many variables and values as there can be.
+fn heights(mut t: Tally) needs { Official, std.sys.Stdio } {
+  for n in [49_999u64, 50_000, 50_001] {
+    edge(mut t, "$n variables", Parts { body: row([[1], number_of(n), [0x7F, 0x0B]]) })
+    edge(mut t, "$n variables and one", Parts { body: row([[2], number_of(n - 1), [0x7F, 1, 0x7E, 0x0B]]) })
+    edge(mut t, "$n variables and a parameter", Parts {
+      types: [1, 0x60, 1, 0x7F, 0],
+      body: row([[1], number_of(n), [0x7F, 0x0B]]),
+    })
+  }
+  for variables in [0u64, 1, 40_000] {
+    for n in 65_533..65_539u64 {
+      let values = many_numbers(n - variables)
+      let head = row([[1], number_of(variables), [0x7F]])
+      edge(mut t, "return over $n", Parts { body: row([head.clone(), values.clone(), [0x0F, 0x0B]]) })
+      edge(mut t, "leave over $n", Parts { body: row([head.clone(), values.clone(), [0x0C, 0, 0x0B]]) })
+      edge(mut t, "leave if over $n", Parts { body: row([head.clone(), values.clone(), [0x41, 1, 0x0D, 0, 0x00, 0x0B]]) })
+      edge(mut t, "leave by table over $n", Parts { body: row([head.clone(), values.clone(), [0x41, 1, 0x0E, 1, 0, 0, 0x0B]]) })
+      edge(mut t, "leave a block over $n", Parts { body: row([head.clone(), [0x02, 0x40], values.clone(), [0x0C, 0, 0x0B, 0x0B]]) })
+      edge(mut t, "leave a block with a value over $n", Parts { body: row([head.clone(), [0x02, 0x7F], values.clone(), [0x0C, 0, 0x0B, 0x1A, 0x0B]]) })
+      edge(mut t, "leave a block if over $n", Parts { body: row([head.clone(), [0x02, 0x40], values.clone(), [0x41, 1, 0x0D, 0, 0x00, 0x0B, 0x0B]]) })
+      edge(mut t, "go on in a loop over $n", Parts { body: row([head.clone(), [0x03, 0x40], values.clone(), [0x0C, 0, 0x0B, 0x0B]]) })
+      edge(mut t, "give back over $n", Parts { types: [1, 0x60, 0, 1, 0x7F], body: row([head.clone(), values.clone(), [0x0F, 0x0B]]) })
+    }
+  }
+}
+
+/// Functions that call themselves until something runs out.
+fn depths(mut t: Tally) needs { Official, std.sys.Stdio } {
+  for variables in [0u64, 1, 7, 8, 100, 125, 126, 127, 128, 129, 130, 1_000, 10_000, 43_000, 43_689, 43_690, 43_691, 50_000] {
+    for held in [0u64, 1, 2, 3, 50] {
+      for dead in [0u64, 1, 40] {
+        // values from code that never runs count for the height too
+        let tail: Vec<u8> = [0x00]
+        for _ in 0..dead { put(mut tail, [0x02, 0x7F, 0x0B]) }
+        let p = Parts {
+          body: row([[1], number_of(variables), [0x7F], many_numbers(held), [0x10, 0, 0x02, 0x40], tail, [0x00, 0x0B, 0x00, 0x0B]]),
+        }
+        compare_with(mut t, "$variables variables, $held held, $dead dead", joined(p), 1, false, 20_000_000)
+      }
+    }
+  }
+}

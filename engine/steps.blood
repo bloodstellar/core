@@ -1,0 +1,242 @@
+namespace stellar.engine
+
+/// What the loop below leaves to its caller. `Many` goes on in the next instruction.
+@derive(Copy)
+enum Stop { Trap(Trap), Return, Call, CallHost, CallIndirect, Grow, Many, Drop }
+
+@inline(always)
+fn low(x: u64) -> u64 { x & 0xFFFFFFFF }
+
+@inline(always)
+fn signed32(x: u64) -> i32 { x.to_u32().cast_signed() }
+
+@inline(always)
+fn flag(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+@overflow(wrap)
+fn ones(x: u64) -> u64 {
+  let n = x - ((x >> 1) & 0x5555555555555555)
+  let n = (n & 0x3333333333333333) + ((n >> 2) & 0x3333333333333333)
+  (((n + (n >> 4)) & 0x0F0F0F0F0F0F0F0F) * 0x0101010101010101) >> 56
+}
+
+@cold
+fn out(mut at: u64, pc: u64, t: Trap) -> Stop {
+  at = pc
+  .Trap(t)
+}
+
+/// Runs instructions from `at` until one needs more than places, memory and globals. Then `at`
+/// is behind that one.
+@overflow(wrap)
+fn steps(ops: [Op], mut at: u64, mut regs: [u64], mut mem: [u8], mut globals: [u64], mut fuel: u64) -> Stop {
+  let pc = at
+  loop {
+    let op = ops[pc]
+    let d = op.d.to_u64()
+    let a = op.a.to_u64()
+    let b = op.b.to_u64()
+    pc += 1
+    match op.code {
+      .Fuel => {
+        if fuel < d { return out(mut at, pc, .OutOfFuel) }
+        fuel -= d
+      },
+      .Unreachable => { return out(mut at, pc, .Unreachable) },
+      .Jump => { pc = d },
+      .Table => {
+        let i = regs[a]
+        pc += if i < b { i } else { b - 1 }
+      },
+      .Return => {
+        at = pc
+        return .Return
+      },
+      .ReturnValue => {
+        regs[0] = regs[a]
+        at = pc
+        return .Return
+      },
+      .Call => {
+        at = pc
+        return .Call
+      },
+      .CallHost => {
+        at = pc
+        return .CallHost
+      },
+      .CallIndirect => {
+        at = pc
+        return .CallIndirect
+      },
+      .MemoryGrow => {
+        at = pc
+        return .Grow
+      },
+      .MemoryFill | .MemoryCopy | .MemoryInit | .TableCopy | .TableInit => {
+        at = pc
+        return .Many
+      },
+      .DataDrop | .ElemDrop => {
+        at = pc
+        return .Drop
+      },
+      .Copy => { regs[d] = regs[a] },
+      .Const => { regs[d] = a | (b << 32) },
+      .Select => {
+        regs[d] = if regs[ops[pc].a.to_u64()] != 0 { regs[a] } else { regs[b] }
+        pc += 1
+      },
+      // only ever read by the instruction before it
+      .More => {},
+      .GlobalGet => { regs[d] = globals[a] },
+      .GlobalSet => { globals[b] = regs[a] },
+      .MemorySize => { regs[d] = mem.len() / PAGE },
+      .Load8 => { let p = regs[a] + b
+        if p + 1 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = mem[p].to_u64() },
+      .Load16 => { let p = regs[a] + b
+        if p + 2 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = std.bytes.load_u16_le(mem, p).to_u64() },
+      .Load32 => { let p = regs[a] + b
+        if p + 4 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = std.bytes.load_u32_le(mem, p).to_u64() },
+      .Load64 => { let p = regs[a] + b
+        if p + 8 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = std.bytes.load_u64_le(mem, p) },
+      .Load8S32 => { let p = regs[a] + b
+        if p + 1 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = low(mem[p].to_i8().to_i64().cast_unsigned()) },
+      .Load16S32 => { let p = regs[a] + b
+        if p + 2 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = low(std.bytes.load_u16_le(mem, p).to_i16().to_i64().cast_unsigned()) },
+      .Load8S64 => { let p = regs[a] + b
+        if p + 1 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = mem[p].to_i8().to_i64().cast_unsigned() },
+      .Load16S64 => { let p = regs[a] + b
+        if p + 2 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = std.bytes.load_u16_le(mem, p).to_i16().to_i64().cast_unsigned() },
+      .Load32S64 => { let p = regs[a] + b
+        if p + 4 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        regs[d] = std.bytes.load_u32_le(mem, p).cast_signed().to_i64().cast_unsigned() },
+      .Store8 => { let p = regs[a] + b
+        if p + 1 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        mem[p] = regs[d].to_u8() },
+      .Store16 => { let p = regs[a] + b
+        if p + 2 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        std.bytes.store_u16_le_slice(mut mem, p, regs[d].to_u16()) },
+      .Store32 => { let p = regs[a] + b
+        if p + 4 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        std.bytes.store_u32_le_slice(mut mem, p, regs[d].to_u32()) },
+      .Store64 => { let p = regs[a] + b
+        if p + 8 > mem.len() { return out(mut at, pc, .MemoryOutOfBounds) }
+        std.bytes.store_u64_le_slice(mut mem, p, regs[d]) },
+      .Eq => { regs[d] = flag(regs[a] == regs[b]) },
+      .Ne => { regs[d] = flag(regs[a] != regs[b]) },
+      .LtU => { regs[d] = flag(regs[a] < regs[b]) },
+      .LeU => { regs[d] = flag(regs[a] <= regs[b]) },
+      .LtS32 => { regs[d] = flag(signed32(regs[a]) < signed32(regs[b])) },
+      .LeS32 => { regs[d] = flag(signed32(regs[a]) <= signed32(regs[b])) },
+      .LtS64 => { regs[d] = flag(regs[a].cast_signed() < regs[b].cast_signed()) },
+      .LeS64 => { regs[d] = flag(regs[a].cast_signed() <= regs[b].cast_signed()) },
+      .EqN => { regs[d] = flag(regs[a] == b) },
+      .NeN => { regs[d] = flag(regs[a] != b) },
+      .LtUN => { regs[d] = flag(regs[a] < b) },
+      .LeUN => { regs[d] = flag(regs[a] <= b) },
+      .GtUN => { regs[d] = flag(regs[a] > b) },
+      .GeUN => { regs[d] = flag(regs[a] >= b) },
+      .LtS32N => { regs[d] = flag(signed32(regs[a]) < op.b.cast_signed()) },
+      .LeS32N => { regs[d] = flag(signed32(regs[a]) <= op.b.cast_signed()) },
+      .GtS32N => { regs[d] = flag(signed32(regs[a]) > op.b.cast_signed()) },
+      .GeS32N => { regs[d] = flag(signed32(regs[a]) >= op.b.cast_signed()) },
+      .LtS64N => { regs[d] = flag(regs[a].cast_signed() < op.b.cast_signed().to_i64()) },
+      .LeS64N => { regs[d] = flag(regs[a].cast_signed() <= op.b.cast_signed().to_i64()) },
+      .GtS64N => { regs[d] = flag(regs[a].cast_signed() > op.b.cast_signed().to_i64()) },
+      .GeS64N => { regs[d] = flag(regs[a].cast_signed() >= op.b.cast_signed().to_i64()) },
+      .JumpEq => { if regs[a] == regs[b] { pc = d } },
+      .JumpNe => { if regs[a] != regs[b] { pc = d } },
+      .JumpLtU => { if regs[a] < regs[b] { pc = d } },
+      .JumpLeU => { if regs[a] <= regs[b] { pc = d } },
+      .JumpLtS32 => { if signed32(regs[a]) < signed32(regs[b]) { pc = d } },
+      .JumpLeS32 => { if signed32(regs[a]) <= signed32(regs[b]) { pc = d } },
+      .JumpLtS64 => { if regs[a].cast_signed() < regs[b].cast_signed() { pc = d } },
+      .JumpLeS64 => { if regs[a].cast_signed() <= regs[b].cast_signed() { pc = d } },
+      .JumpEqN => { if regs[a] == b { pc = d } },
+      .JumpNeN => { if regs[a] != b { pc = d } },
+      .JumpLtUN => { if regs[a] < b { pc = d } },
+      .JumpLeUN => { if regs[a] <= b { pc = d } },
+      .JumpGtUN => { if regs[a] > b { pc = d } },
+      .JumpGeUN => { if regs[a] >= b { pc = d } },
+      .JumpLtS32N => { if signed32(regs[a]) < op.b.cast_signed() { pc = d } },
+      .JumpLeS32N => { if signed32(regs[a]) <= op.b.cast_signed() { pc = d } },
+      .JumpGtS32N => { if signed32(regs[a]) > op.b.cast_signed() { pc = d } },
+      .JumpGeS32N => { if signed32(regs[a]) >= op.b.cast_signed() { pc = d } },
+      .JumpLtS64N => { if regs[a].cast_signed() < op.b.cast_signed().to_i64() { pc = d } },
+      .JumpLeS64N => { if regs[a].cast_signed() <= op.b.cast_signed().to_i64() { pc = d } },
+      .JumpGtS64N => { if regs[a].cast_signed() > op.b.cast_signed().to_i64() { pc = d } },
+      .JumpGeS64N => { if regs[a].cast_signed() >= op.b.cast_signed().to_i64() { pc = d } },
+      .Clz32 => { regs[d] = regs[a].to_u32().leading_zeros().to_u64() },
+      .Ctz32 => { regs[d] = regs[a].to_u32().trailing_zeros().to_u64() },
+      .Clz64 => { regs[d] = regs[a].leading_zeros() },
+      .Ctz64 => { regs[d] = regs[a].trailing_zeros() },
+      .Popcnt => { regs[d] = ones(regs[a]) },
+      .Low32 => { regs[d] = low(regs[a]) },
+      .Extend8S32 => { regs[d] = low(regs[a].to_i8().to_i64().cast_unsigned()) },
+      .Extend16S32 => { regs[d] = low(regs[a].to_i16().to_i64().cast_unsigned()) },
+      .Extend8S64 => { regs[d] = regs[a].to_i8().to_i64().cast_unsigned() },
+      .Extend16S64 => { regs[d] = regs[a].to_i16().to_i64().cast_unsigned() },
+      .Extend32S64 => { regs[d] = regs[a].to_u32().cast_signed().to_i64().cast_unsigned() },
+      .Add32 => { regs[d] = low(regs[a] + regs[b]) },
+      .Add64 => { regs[d] = regs[a] + regs[b] },
+      .Sub32 => { regs[d] = low(regs[a] - regs[b]) },
+      .Sub64 => { regs[d] = regs[a] - regs[b] },
+      .Mul32 => { regs[d] = low(regs[a] * regs[b]) },
+      .Mul64 => { regs[d] = regs[a] * regs[b] },
+      .DivS32 => { let x = signed32(regs[a])
+        let y = signed32(regs[b])
+        if y == 0 { return out(mut at, pc, .DivisionByZero) }
+        if y == -1 && x == std.i32.MIN { return out(mut at, pc, .IntegerOverflow) }
+        regs[d] = (x / y).cast_unsigned().to_u64() },
+      .DivS64 => { let x = regs[a].cast_signed()
+        let y = regs[b].cast_signed()
+        if y == 0 { return out(mut at, pc, .DivisionByZero) }
+        if y == -1 && x == std.i64.MIN { return out(mut at, pc, .IntegerOverflow) }
+        regs[d] = (x / y).cast_unsigned() },
+      .DivU => { if regs[b] == 0 { return out(mut at, pc, .DivisionByZero) }
+        regs[d] = regs[a] / regs[b] },
+      .RemS32 => { let y = signed32(regs[b])
+        if y == 0 { return out(mut at, pc, .DivisionByZero) }
+        regs[d] = if y == -1 { 0 } else { (signed32(regs[a]) % y).cast_unsigned().to_u64() } },
+      .RemS64 => { let y = regs[b].cast_signed()
+        if y == 0 { return out(mut at, pc, .DivisionByZero) }
+        regs[d] = if y == -1 { 0 } else { (regs[a].cast_signed() % y).cast_unsigned() } },
+      .RemU => { if regs[b] == 0 { return out(mut at, pc, .DivisionByZero) }
+        regs[d] = regs[a] % regs[b] },
+      .And => { regs[d] = regs[a] & regs[b] },
+      .Or => { regs[d] = regs[a] | regs[b] },
+      .Xor => { regs[d] = regs[a] ^ regs[b] },
+      .Shl32 => { regs[d] = low(regs[a] << (regs[b] & 31)) },
+      .ShrS32 => { regs[d] = (signed32(regs[a]) >> (regs[b] & 31).to_i32()).cast_unsigned().to_u64() },
+      .ShrU32 => { regs[d] = regs[a] >> (regs[b] & 31) },
+      .Rotl32 => { regs[d] = regs[a].to_u32().rotate_left(regs[b].to_u32() & 31).to_u64() },
+      .Rotr32 => { regs[d] = regs[a].to_u32().rotate_right(regs[b].to_u32() & 31).to_u64() },
+      .Shl64 => { regs[d] = regs[a] << (regs[b] & 63) },
+      .ShrS64 => { regs[d] = (regs[a].cast_signed() >> (regs[b] & 63).to_i64()).cast_unsigned() },
+      .ShrU64 => { regs[d] = regs[a] >> (regs[b] & 63) },
+      .Rotl64 => { regs[d] = regs[a].rotate_left(regs[b] & 63) },
+      .Rotr64 => { regs[d] = regs[a].rotate_right(regs[b] & 63) },
+      .Add32N => { regs[d] = low(regs[a] + b) },
+      .Mul32N => { regs[d] = low(regs[a] * b) },
+      .Add64N => { regs[d] = regs[a] + wide(b) },
+      .Mul64N => { regs[d] = regs[a] * wide(b) },
+      .AndN => { regs[d] = regs[a] & b },
+      .OrN => { regs[d] = regs[a] | b },
+      .XorN => { regs[d] = regs[a] ^ b },
+      .Shl32N => { regs[d] = low(regs[a] << b) },
+      .ShrS32N => { regs[d] = (signed32(regs[a]) >> op.b.cast_signed()).cast_unsigned().to_u64() },
+      .Shl64N => { regs[d] = regs[a] << b },
+      .ShrS64N => { regs[d] = (regs[a].cast_signed() >> op.b.to_i64()).cast_unsigned() },
+      .ShrUN => { regs[d] = regs[a] >> b },
+    }
+  }
+}

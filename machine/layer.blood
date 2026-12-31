@@ -1,0 +1,33 @@
+namespace stellar.machine
+
+/// Runs contracts with nothing but Blood. What is not built yet ends as broken, and says so.
+pub layer Machine: stellar.apply.Contracts {
+  let shops: std.sync.Mutex<Vec<Shop>> = std.sync.Mutex.new<Vec<Shop>>([])
+
+  fn room() -> u64 {
+    shops.with({ mut shops =>
+      shops.push(Shop.new())
+      shops.len()
+    })
+  }
+
+  // only one version is here, so there is nothing to choose
+  fn start(room: u64, _version: u32) { shops.with({ mut shops => shops[room - 1] = Shop.new() }) }
+
+  fn learn(room: u64, code: [u8]) { shops.with({ mut shops => shops[room - 1].learn(code) }) }
+
+  fn forget(room: u64, name: stellar.apply.Name) { shops.with({ mut shops => shops[room - 1].forget(name) }) }
+
+  fn call(
+    room: u64,
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+  ) -> stellar.apply.Ran {
+    match shops.with({ mut shops => call(shops[room - 1], terms, header, tx, scene) }) {
+      .Done(ran) => ran,
+      .Unable(why) => broken(why),
+    }
+  }
+}

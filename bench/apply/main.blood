@@ -9,7 +9,7 @@ struct Problem { text: str }
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
   let args = std.os.args()
-  try { provide { stellar.host.Native, stellar.host.Hosts } { run(args)? } } catch {
+  try { provide { stellar.host.Native, stellar.host.Hosts } { if !args.is_empty() && args[0] == "both" { on_both(args)? } else { run(args)? } } } catch {
     e => {
       std.sys.Stdio.eprintln(e.text)
       std.sys.Process.exit(1)
@@ -31,16 +31,17 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contract
 
 fn usage() -> Problem {
   let text = "usage:"
-  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
+  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE", "both FORM..."] {
     text.push("\n  apply-bench $form")
   }
   Problem { text }
 }
 
 /// Closes ledgers again, from the first one or from a state of the archive.
-/// Those of testnet and futurenet are in directories with these names.
+/// Those of testnet and futurenet are in directories with these names, and an archive says itself
+/// which network it is from.
 fn replay(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
-  let name = if args[1].contains("testnet") { TESTNET } else if args[1].contains("futurenet") { FUTURENET } else { MAINNET }
+  let name = if args[1].contains("testnet") { TESTNET } else if args[1].contains("futurenet") { FUTURENET } else { named_in(args[1]) ?? MAINNET.clone() }
   let network = std.crypto.sha256(std.bytes.of_str(name))
   let resumes = args[0] == "resume"
   if resumes && args.len() < 3 { fail usage() }
@@ -57,6 +58,12 @@ fn replay(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contr
 }
 
 fn number(text: str) -> u32 fails { Problem } { try { std.num.parse_u32(text)? } catch { _ => fail usage() } }
+
+fn named_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+  let .Some(raw) = (try std.sys.Fs.read("$dir/stellar-history.json")).ok() else { return .None }
+  let .Some(state) = (try std.json.Value.parse_bytes(raw)).ok() else { return .None }
+  (state.get("networkPassphrase") ?? .Null).as_str()
+}
 
 fn check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
   let desk = Desk.new(40)

@@ -1,0 +1,32 @@
+namespace engine_bench
+
+/// Numbers that look random and are the same for the same start.
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+  d.state += 0x9E3779B97F4A7C15
+  let x = d.state
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+  x ^ (x >> 31)
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+fn Dice.often(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+/// A number of the kind that programs trip over.
+@overflow(wrap)
+fn Dice.number(mut d: Dice) -> u64 {
+  match d.below(8) {
+    0 => d.below(4),
+    1 => 0 - d.below(4),
+    2 => 1 << d.below(64),
+    3 => (1 << d.below(64)) - 1,
+    4 => d.next(),
+    5 => d.next() & 0xFFFFFFFF,
+    6 => 0x8000000000000000 | d.below(2),
+    _ => d.below(70_000),
+  }
+}

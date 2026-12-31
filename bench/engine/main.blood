@@ -1,0 +1,203 @@
+namespace engine_bench
+
+/// The engine of the network, from the library in `official`.
+extern service Official {
+  fn open(wasm: [u8]) -> u64 = "stellar_wasmi_open"
+  fn call(place: u64, name: [u8], args: [u64], mut fuel: u64, mut result: u64) -> u32 = "stellar_wasmi_call"
+  fn memory(place: u64, mut out: [u8]) -> u64 = "stellar_wasmi_memory"
+  fn close(place: u64) = "stellar_wasmi_close"
+}
+
+/// The same made up host that the library has.
+struct Host { shared: bool }
+
+impl stellar.engine.Env for Host {
+  @overflow(wrap)
+  fn call(mut host: Host, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
+    let x = function
+    for a in args {
+      x = (x + a) * 0x9E3779B97F4A7C15
+      x ^= x >> 29
+    }
+    if x % 61 == 7 { fail .Host }
+    if x % 5 > fuel { fail .OutOfFuel }
+    fuel -= x % 5
+    if host.shared && memory.len() > 0 {
+      let at = x % memory.len()
+      memory[at] = memory[at] + 1
+    }
+    x
+  }
+
+  fn grow(mut _host: Host, from: u64, to: u64, most: u64) -> stellar.engine.Growth {
+    if from > 0 && to / 65_536 == 13 { return .Limited }
+    if to <= 64 * 65_536 && to <= most { .Allowed } else { .Denied }
+  }
+}
+
+fn code_of(t: stellar.engine.Trap) -> u32 {
+  match t {
+    .Unreachable => 1,
+    .MemoryOutOfBounds => 2,
+    .TableOutOfBounds => 3,
+    .CallToNull => 4,
+    .BadSignature => 5,
+    .DivisionByZero => 6,
+    .IntegerOverflow => 7,
+    .StackOverflow => 8,
+    .OutOfFuel => 9,
+    .GrowthLimited => 10,
+    .Host => 11,
+  }
+}
+
+/// What came out of the comparisons so far.
+struct Tally { files: u64, refused: u64, idle: u64, calls: u64, traps: Vec<u64>, wrong: u64 }
+
+fn main_usage() -> str { "usage: engine edges | engine speed | engine random SEED COUNT | engine files COUNT FILE.. | engine save SEED BROKEN FILE" }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+  provide { Official } {
+    let args = std.os.args()
+    if args.len() < 1 {
+      std.sys.Stdio.eprintln(main_usage())
+      return 2
+    }
+    let t = Tally { files: 0, refused: 0, idle: 0, calls: 0, traps: Vec.filled(12, 0), wrong: 0 }
+    match args[0] {
+      "random" => {
+        let seed = std.num.parse_u64(args[1])?
+        for i in 0..std.num.parse_u64(args[2])? {
+          let file = made_up(seed + i)
+          compare(mut t, "seed ${seed + i}", file, seed + i, true)
+          let dice = Dice { state: seed + i }
+          for k in 0..3 { compare(mut t, "seed ${seed + i} broken $k", broken(mut dice, file), seed + i, false) }
+        }
+      },
+      "files" => {
+        let count = std.num.parse_u64(args[1])?
+        for k in 2..args.len() {
+          let file = std.sys.Fs.read(args[k])?
+          compare(mut t, args[k], file, k, true)
+          let dice = Dice { state: k }
+          for i in 0..count { compare(mut t, "${args[k]} broken $i", broken(mut dice, file), i, false) }
+        }
+      },
+      "speed" => { speed() },
+      "edges" => { edges(mut t) },
+      // writes one of the random programs down, the one that was broken for the third time is 3
+      "save" => {
+        let seed = std.num.parse_u64(args[1])?
+        let file = made_up(seed)
+        let dice = Dice { state: seed }
+        let out = file.clone()
+        for _ in 0..std.num.parse_u64(args[2])? { out = broken(mut dice, file) }
+        std.sys.Fs.write(args[3], out)?
+      },
+      _ => {
+        std.sys.Stdio.eprintln(main_usage())
+        return 2
+      },
+    }
+    std.sys.Stdio.eprintln("${t.files} files: ${t.refused} refused, ${t.idle} cannot run here. ${t.calls} calls, ends ${t.traps}. ${t.wrong} differ")
+    if t.wrong == 0 { 0 } else { 1 }
+  }
+}
+
+/// A copy with a few bytes changed.
+fn broken(mut dice: Dice, file: [u8]) -> Vec<u8> {
+  let copy = file.to_vec()
+  for _ in 0..1 + dice.below(3) {
+    let at = dice.below(copy.len())
+    copy[at] = match dice.below(4) {
+      0 => dice.below(256).to_u8(),
+      1 => copy[at] ^ (1u8 << dice.below(8).to_u8()),
+      2 => dice.below(4).to_u8(),
+      _ => copy[dice.below(copy.len())],
+    }
+  }
+  copy
+}
+
+fn wrong(mut t: Tally, name: str, what: str) needs { std.sys.Stdio } {
+  t.wrong += 1
+  if t.wrong <= 20 { std.sys.Stdio.eprintln("$name: $what") }
+}
+
+fn compare(mut t: Tally, name: str, file: [u8], seed: u64, good: bool) needs { Official, std.sys.Stdio } {
+  compare_with(mut t, name, file, seed, good, 200_000)
+}
+
+/// Loads a file here and there, and calls all its functions with up to `most` fuel.
+fn compare_with(mut t: Tally, name: str, file: [u8], seed: u64, good: bool, most: u64) needs { Official, std.sys.Stdio } {
+  t.files += 1
+  let place = Official.open(file)
+  let m = stellar.engine.load(file) catch {
+    stellar.engine.Refused { reason } => {
+      t.refused += 1
+      if place != 0 { wrong(mut t, name, "only here refused: $reason") } else if good { wrong(mut t, name, "refused: $reason") }
+      if place > 1 { Official.close(place) }
+      return ()
+    },
+  }
+  if place == 0 { return wrong(mut t, name, "only here taken") }
+  let host = Host { shared: false }
+  for e in m.exports() { if e.name == "memory" && e.kind == .Memory { host.shared = true } }
+  let s = stellar.engine.Instance.new(m, mut host) catch {
+    stellar.engine.Refused { reason } => {
+      t.idle += 1
+      if place != 1 {
+        wrong(mut t, name, "only here cannot run: $reason")
+        Official.close(place)
+      }
+      return ()
+    },
+  }
+  if place == 1 {
+    t.idle += 1
+    return if !twice(m) { wrong(mut t, name, "only here can run") }
+  }
+  calls(mut t, name, m, mut s, mut host, place, seed, most)
+  Official.close(place)
+}
+
+/// The library takes only one function under a name.
+fn twice(m: stellar.engine.Module) -> bool {
+  let names: Vec<str> = []
+  for i in m.imports() { names.push("${i.module.len()} ${i.module}${i.name}") }
+  names.sort()
+  for i in 1..names.len() { if names[i] == names[i - 1] { return true } }
+  false
+}
+
+fn calls(mut t: Tally, name: str, m: stellar.engine.Module, mut s: stellar.engine.Instance, mut host: Host, place: u64, seed: u64, most: u64) needs { Official, std.sys.Stdio } {
+  let dice = Dice { state: seed ^ 0x5555 }
+  let memory: Vec<u8> = Vec.filled(64 * 65_536, 0)
+  for round in 0..3 {
+    for e in m.exports() {
+      if e.kind != .Function { continue }
+      let args: Vec<u64> = []
+      for _ in 0..m.takes(e.index) { args.push(dice.number()) }
+      let here_args = m.typed(e.index, args)
+      let budget = if dice.often(60) { most } else { dice.below(3_000) }
+      let theirs = budget
+      let value: u64 = 0
+      let code = Official.call(place, std.bytes.of_str(e.name), args, mut theirs, mut value)
+      let ours = budget
+      let end = try s.call(m, mut host, e.index, here_args, mut ours)
+      let (our_code, our_value) = match end {
+        .Ok(v) => (0u32, if m.gives(e.index) { v } else { 0u64 }),
+        .Err(trap) => (code_of(trap), 0u64),
+      }
+      t.calls += 1
+      if code < 12 { t.traps[code.to_u64()] += 1 }
+      if code != our_code || (code == 0 && value != our_value) || theirs != ours {
+        return wrong(mut t, name, "round $round ${e.name}(${args}): code $our_code in place of $code, value $our_value in place of $value, fuel left $ours in place of $theirs of $budget")
+      }
+    }
+    if host.shared {
+      let size = Official.memory(place, mut memory.view_of_mut())
+      if size != s.memory().len() || memory.view_of()[..size] != s.memory() { return wrong(mut t, name, "round $round: memory differs") }
+    }
+  }
+}

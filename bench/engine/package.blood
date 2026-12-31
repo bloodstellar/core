@@ -1,0 +1,11 @@
+Package {
+  name: "engine_bench"
+  version: "0.1.0"
+  entry: "engine_bench.main"
+  deps: [Dep { name: "stellar.engine" }]
+  caps: [.Clock, .Stdio, .Env, .Fs]
+  ffi: Ffi {
+    symbols: ["stellar_wasmi_*"]
+    common: Link { libs: ["stellar_wasmi"], lib_dirs: ["official/target/release"] }
+  }
+}

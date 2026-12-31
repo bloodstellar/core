@@ -1,0 +1,79 @@
+namespace stellar.engine
+
+/// Why a file was refused.
+@derive(Show)
+pub struct Refused { pub reason: str }
+
+fn refused(reason: str) -> Refused { Refused { reason: reason.clone() } }
+
+fn need(good: bool, reason: str) fails { Refused } {
+  if !good { fail refused(reason) }
+}
+
+fn byte(src: [u8], mut at: u64) -> u8 fails { Refused } {
+  if at >= src.len() { fail refused("unexpected end") }
+  at += 1
+  src[at - 1]
+}
+
+/// A number of at most 32 bits. Bits that have no place in it are refused, a longer way to
+/// write a small number is not.
+fn number(src: [u8], mut at: u64) -> u64 fails { Refused } {
+  let x: u64 = 0
+  for i in 0..5 {
+    let b = byte(src, mut at)?.to_u64()
+    x |= (b & 0x7F) << (7 * i)
+    if b < 0x80 {
+      need(x <= std.u32.MAX.to_u64(), "a number is too large")?
+      return x
+    }
+  }
+  fail refused("a number is too long")
+}
+
+/// A signed number of 32 or 64 bits, as the 64 bits that stand for it.
+fn signed(src: [u8], mut at: u64, bits: u64) -> u64 fails { Refused } {
+  let x: u64 = 0
+  let shift: u64 = 0
+  while shift < bits {
+    let b = byte(src, mut at)?.to_u64()
+    x |= (b & 0x7F) << shift
+    if shift + 7 > bits {
+      let spare = (b & 0x7F) >> (bits - shift - 1)
+      let all: u64 = 0x7F >> (bits - shift - 1)
+      need(b < 0x80, "a number is too long")?
+      need(spare == 0 || spare == all, "a number is too large")?
+    }
+    shift += 7
+    if b < 0x80 {
+      if b & 0x40 != 0 && shift < 64 { x |= std.u64.MAX << shift }
+      return x
+    }
+  }
+  fail refused("a number is too long")
+}
+
+fn part(src: [u8], mut at: u64) -> [u8] from { src } fails { Refused } {
+  let n = number(src, mut at)?
+  need(n <= src.len() - at, "unexpected end")?
+  at += n
+  src[at - n..at]
+}
+
+const NAME_LIMIT: u64 = 100_000
+
+fn text(src: [u8], mut at: u64) -> str fails { Refused } {
+  let from = at
+  let n = number(src, mut from)?
+  need(n <= NAME_LIMIT, "a name is too long")?
+  let bytes = part(src, mut at)?
+  std.bytes.to_str(bytes) ?? fail refused("a name is no text")
+}
+
+/// How many items a list has. The engine of the network refuses a list with more items than
+/// bytes before it looks at the first one.
+fn count(src: [u8], mut at: u64, most: u64) -> u64 fails { Refused } {
+  let n = number(src, mut at)?
+  need(n <= most, "a list is too long")?
+  n
+}

@@ -6,6 +6,7 @@ Package {
     Dep { name: "stellar.xdr" },
     Dep { name: "stellar.state" },
     Dep { name: "stellar.apply" },
+    Dep { name: "stellar.machine" },
     Dep { name: "stellar.tx" },
     Dep { name: "stellar.host", allow_ffi: true },
     Dep { name: "stellar.archive" },

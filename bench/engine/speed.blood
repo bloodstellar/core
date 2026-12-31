@@ -1,0 +1,40 @@
+namespace engine_bench
+
+const FIB: [u8; 28] = [0, 0x20, 0, 0x42, 2, 0x54, 0x04, 0x7E, 0x20, 0, 0x05, 0x20, 0, 0x42, 1, 0x7D, 0x10, 0, 0x20, 0, 0x42, 2, 0x7D, 0x10, 0, 0x7C, 0x0B, 0x0B]
+// x = ((x ^ x >> 13) * 0x5BD1E995 + i, i times
+const MIX: [u8; 41] = [1, 2, 0x7E, 0x03, 0x40, 0x20, 1, 0x20, 1, 0x42, 13, 0x88, 0x85, 0x42, 0x95, 0xD3, 0xC7, 0xDE, 0x05, 0x7E, 0x20, 2, 0x7C, 0x21, 1, 0x20, 2, 0x42, 1, 0x7C, 0x22, 2, 0x20, 0, 0x54, 0x0D, 0, 0x0B, 0x20, 1, 0x0B]
+// adds i to a number somewhere in the first 32 KiB of memory
+const TOUCH: [u8; 49] = [1, 2, 0x7E, 0x03, 0x40, 0x20, 1, 0x42, 7, 0x7E, 0x42, 0xFF, 0xFF, 1, 0x83, 0xA7, 0x20, 1, 0x42, 7, 0x7E, 0x42, 0xFF, 0xFF, 1, 0x83, 0xA7, 0x29, 3, 8, 0x20, 1, 0x7C, 0x37, 3, 8, 0x20, 1, 0x42, 1, 0x7C, 0x22, 1, 0x20, 0, 0x54, 0x0D, 0, 0x0B]
+
+/// How long both engines take for the same work.
+fn speed() needs { Official, std.sys.Stdio } {
+  let touch = TOUCH.to_vec()
+  put(mut touch, [0x20, 1, 0x0B])
+  time_one("calls", FIB.to_vec(), 32)
+  time_one("numbers", MIX.to_vec(), 30_000_000)
+  time_one("memory", move touch, 20_000_000)
+}
+
+fn time_one(name: str, move body: Vec<u8>, n: u64) needs { Official, std.sys.Stdio } {
+  let file = joined(Parts { types: [1, 0x60, 1, 0x7E, 1, 0x7E], body, elements: [0], table: [0] })
+  let m = stellar.engine.load(file) catch { stellar.engine.Refused { reason } => return std.sys.Stdio.eprintln(reason) }
+  let host = Host { shared: false }
+  let s = stellar.engine.Instance.new(m, mut host) catch { stellar.engine.Refused { reason } => return std.sys.Stdio.eprintln(reason) }
+  let place = Official.open(file)
+  let ours: u64 = std.u64.MAX
+  let theirs: u64 = std.u64.MAX
+  for _ in 0..5 {
+    let fuel: u64 = std.u64.MAX >> 1
+    let at = std.perf.now_ns()
+    let value = s.call(m, mut host, 0, [n], mut fuel) ?? 0
+    ours = std.num.min(ours, std.perf.now_ns() - at)
+    let fuel: u64 = std.u64.MAX >> 1
+    let other: u64 = 0
+    let at = std.perf.now_ns()
+    let _ = Official.call(place, std.bytes.of_str("f"), [n], mut fuel, mut other)
+    theirs = std.num.min(theirs, std.perf.now_ns() - at)
+    if value != other { std.sys.Stdio.eprintln("$name: $value in place of $other") }
+  }
+  std.sys.Stdio.eprintln("$name: ${ours / 1_000_000} ms here, ${theirs / 1_000_000} ms there")
+  Official.close(place)
+}
