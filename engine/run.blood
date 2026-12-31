@@ -28,6 +28,8 @@ pub trait Env<W> {
   fn call(mut host: Self, world: W, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { Trap }
   /// Asks for a memory of `to` bytes in place of `from`, where the module itself wants at most `most`.
   fn grow(mut host: Self, from: u64, to: u64, most: u64) -> Growth
+  /// If a module may have a table with so many items. It is asked before there is any memory.
+  fn has_room(host: Self, items: u64) -> bool
 }
 
 /// The state of a module that can run.
@@ -49,9 +51,6 @@ const CALL_LIMIT: u64 = 1_024
 const BYTES_PER_COST: u64 = 64
 const ITEMS_PER_COST: u64 = 8
 
-// the network allows no larger table
-const MOST_ITEMS: u64 = 1_000
-
 /// Why a module that is good cannot run.
 @derive(Copy, Eq, Show)
 pub enum Misfit {
@@ -70,7 +69,7 @@ pub enum Misfit {
 /// Makes the state of a module.
 pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance fails { Misfit } {
   if m.hosts != m.imports.len() { fail .Import }
-  if !m.tables.is_empty() && m.tables[0].least > MOST_ITEMS { fail .Size }
+  if !m.tables.is_empty() && !host.has_room(m.tables[0].least) { fail .Size }
   let s = Instance { memory: [], most: 0, globals: [], table: [], data_gone: [], elements_gone: [], values: [] }
   if m.memory() is .Some(size) {
     s.most = (size.most ?? PAGE) * PAGE

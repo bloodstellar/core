@@ -19,6 +19,9 @@ struct Host {
   source: Stream
 }
 
+// how many functions the table of a contract may have
+const MOST_ITEMS: u64 = 1_000
+
 impl stellar.engine.Env<Shop> for Host {
   fn call(mut host: Host, shop: Shop, function: u64, args: [u64], mut memory: [u8], mut fuel: u64) -> u64 fails { stellar.engine.Trap } {
     host.dispatch(shop, FUNCTIONS[host.frame.imports[function]], args, mut memory, mut fuel) catch {
@@ -38,6 +41,8 @@ impl stellar.engine.Env<Shop> for Host {
     host.frame.memory = host.frame.memory.saturating_add(host.vs.b.memory_of(ALLOC, more))
     .Allowed
   }
+
+  fn has_room(_host: Host, items: u64) -> bool { items <= MOST_ITEMS }
 }
 
 /// Pays for what a contract has used of what it was given.

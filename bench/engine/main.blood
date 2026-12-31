@@ -33,6 +33,8 @@ impl stellar.engine.Env<()> for Host {
     if from > 0 && to / 65_536 == 13 { return .Limited }
     if to <= 64 * 65_536 && to <= most { .Allowed } else { .Denied }
   }
+
+  fn has_room(_host: Host, items: u64) -> bool { items != 13 }
 }
 
 fn code_of(t: stellar.engine.Trap) -> u32 {
