@@ -29,7 +29,7 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.apply` | Applies transactions and upgrades, and closes ledgers |
 | `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own |
 | `stellar.engine` | Runs WebAssembly, and counts its work as the network does |
-| `stellar.machine` | Runs contracts without the official host. It is new: only calls of protocol 30, without contracts of assets, cryptography or making new contracts, and nothing uses it unless you ask for it |
+| `stellar.machine` | Runs contracts without the official host. It is new and does calls of protocol 30, with every function that contracts can ask for. Nothing uses it unless you ask for it |
 | `stellar.curves` | Points, pairings and scalars of BLS12-381 and BN254, to check public proofs and signatures |
 | `stellar.lattice` | Checks ML-DSA signatures |
 | `stellar.scp` | The Stellar Consensus Protocol |
@@ -69,7 +69,8 @@ Dep {
 | stellar-core 30.0.0 | 3,026 made-up networks that go through all versions, with 3,003,417 transactions | all the same |
 | Mainnet, single ledgers | 52,709 contract calls in versions 20 to 30: results, events and changes | the same, two of them but for rent. Another 8,390 cannot be judged, as what they read is not shown any more |
 | The consensus code of stellar-core | 600,000 recorded runs | all the same |
-| The official contract host of protocol 30 | 7,800,000 calls of made-up contracts in `stellar.machine`, half of them with contracts that call each other and accounts that sign: results, changes, rent, instructions and memory | all the same |
+| The official contract host of protocol 30 | 15,000,000 calls of made-up contracts in `stellar.machine`, half of them with contracts that call and make each other, assets and accounts that sign: results, changes, rent, instructions and memory | all the same |
+| The same host, on mainnet | 3,843 calls of 63 ledgers in protocol 30 | all the same |
 | The WebAssembly engine of the official host | 2,000,000 made-up files in `stellar.engine` | all the same |
 | stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
 

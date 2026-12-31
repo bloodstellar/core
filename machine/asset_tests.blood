@@ -1,0 +1,39 @@
+namespace stellar.machine
+
+fn parts(hi: i64, lo: u64) -> stellar.xdr.Int128Parts { stellar.xdr.Int128Parts { hi, lo } }
+
+test "amounts carry over and stop at their ends" {
+  let sum = raised(parts(0, std.u64.MAX), amount_of(1))
+  assert sum is .Some(a) && a.hi == 1 && a.lo == 0
+  let rest = lowered(parts(1, 0), amount_of(1))
+  assert rest is .Some(b) && b.hi == 0 && b.lo == std.u64.MAX
+  let below = lowered(amount_of(0), amount_of(1))
+  assert below is .Some(c) && c.hi == -1 && c.lo == std.u64.MAX
+  assert raised(parts(std.i64.MAX, std.u64.MAX), amount_of(1)).is_none()
+  assert lowered(parts(std.i64.MIN, 0), amount_of(1)).is_none()
+}
+
+test "only amounts of 64 bits fit into an account" {
+  assert short(amount_of(-5)) is .Some(-5)
+  assert short(parts(0, std.i64.MAX.to_u64())) is .Some(std.i64.MAX)
+  assert short(parts(0, 1 << 63)).is_none()
+  assert short(parts(-1, 0)).is_none()
+}
+
+test "the code of an asset has letters first and then nothing" {
+  assert is_good_code([85, 83, 68, 67])
+  assert is_good_code([65, 0, 0, 0])
+  assert !is_good_code([85, 0, 68, 67])
+  assert !is_good_code([0, 0, 0, 0])
+  assert !is_good_code([85, 95, 68, 67])
+  assert is_good_code([85, 83, 68, 67, 50, 0, 0, 0, 0, 0, 0, 0])
+  // this one belongs into four letters
+  assert !is_good_code([85, 83, 68, 67, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+test "looking beyond the end of bytes is a fault and nothing worse" {
+  let w = Wire { bytes: [0, 0, 0, 1, 85] }
+  assert (try w.peek(0)) is .Ok(1)
+  assert (try w.peek(4)).is_err()
+  assert (try w.peek(8)).is_err()
+}

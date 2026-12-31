@@ -734,6 +734,7 @@ fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
   let own = Holder { key: SOURCE, others: [], thresholds: [1, 1, 1, 1], is_there: true, ..d.holder() }
   if !play.coins.is_empty() { entries.push(d.account(own, play.reserve)) }
 
+  for a in play.acts { for f in a.p.imports { play.steps.push("${HOST[f].0}.${HOST[f].1}") } }
   let c = d.finish(net, move entries, ask, auth, codes, play.steps, if is_deep { std.u32.MAX } else { MOST_WORK })?
   c.tx.body.source_account = .Ed25519(SOURCE)
   if is_deep || d.often(90) { c.terms.settings.compute.tx_memory_limit = std.u32.MAX }
