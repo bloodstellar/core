@@ -28,6 +28,8 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.state`, `stellar.buckets` | The entries of the ledger, and the bucket list that sums them up |
 | `stellar.apply` | Applies transactions and upgrades, and closes ledgers |
 | `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own |
+| `stellar.engine` | Runs WebAssembly, and counts its work as the network does |
+| `stellar.machine` | Runs contracts without the official host. It is new: only calls of protocol 30 that need no more than storage, and nothing uses it unless you ask for it |
 | `stellar.scp` | The Stellar Consensus Protocol |
 | `stellar.overlay` | Handshake and messages between nodes |
 | `stellar.archive` | Checks files of the history archive |
@@ -65,6 +67,8 @@ Dep {
 | stellar-core 30.0.0 | 3,026 made-up networks that go through all versions, with 3,003,417 transactions | all the same |
 | Mainnet, single ledgers | 52,709 contract calls in versions 20 to 30: results, events and changes | the same, two of them but for rent. Another 8,390 cannot be judged, as what they read is not shown any more |
 | The consensus code of stellar-core | 600,000 recorded runs | all the same |
+| The official contract host of protocol 30 | 1,250,000 calls of made-up contracts in `stellar.machine`: results, changes, rent, instructions and memory | all the same |
+| The WebAssembly engine of the official host | 2,000,000 made-up files in `stellar.engine` | all the same |
 | stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
 
 [How it is checked](https://github.com/bloodstellar/docs/blob/main/core/verification.md) tells what each of these covers, what it does not, and how to repeat it. Measurements against Rust and Go are in [benchmarks](https://github.com/bloodstellar/docs/blob/main/core/benchmarks.md).

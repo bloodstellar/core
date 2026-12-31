@@ -1,0 +1,67 @@
+namespace stellar.machine
+
+/// Why a call stopped.
+@derive(Copy)
+enum Fault {
+  /// The answer that the whole network gives.
+  Of(stellar.xdr.ScError)
+  /// The call needs something that is not built yet.
+  Unable(Gap)
+}
+
+@derive(Copy)
+enum Gap { Import, Asset, Reference }
+
+fn Gap.show(gap: Gap) -> str {
+  match gap {
+    .Import => "the contract uses a function of the host that is not built yet",
+    .Asset => "contracts of assets are not built yet",
+    .Reference => "contracts that take their code from another one are not built yet",
+  }
+}
+
+const OVER: Fault = .Of(.Budget(.ExceededLimit))
+const TOO_DEEP: Fault = .Of(.Context(.ExceededLimit))
+const NOT_IN_REACH: Fault = .Of(.Storage(.ExceededLimit))
+const NOT_THERE: Fault = .Of(.Storage(.MissingValue))
+const HOST_FAILED: Fault = .Of(.Storage(.InternalError))
+const BAD_VALUE: Fault = .Of(.Value(.InvalidInput))
+const BAD_TYPE: Fault = .Of(.Value(.UnexpectedType))
+
+/// An error in the words of the official machine.
+fn words(error: stellar.xdr.ScError) -> str {
+  let (kind, code) = match error {
+    // the official machine takes the number for a signed one here
+    .Contract(n) => { return "Error(Contract, #${n.to_i32()})" },
+    .WasmVm(code) => ("WasmVm", code),
+    .Context(code) => ("Context", code),
+    .Storage(code) => ("Storage", code),
+    .Object(code) => ("Object", code),
+    .Crypto(code) => ("Crypto", code),
+    .Events(code) => ("Events", code),
+    .Budget(code) => ("Budget", code),
+    .Value(code) => ("Value", code),
+    .Auth(code) => ("Auth", code),
+  }
+  let what = match code {
+    .ArithDomain => "ArithDomain",
+    .IndexBounds => "IndexBounds",
+    .InvalidInput => "InvalidInput",
+    .MissingValue => "MissingValue",
+    .ExistingValue => "ExistingValue",
+    .ExceededLimit => "ExceededLimit",
+    .InvalidAction => "InvalidAction",
+    .InternalError => "InternalError",
+    .UnexpectedType => "UnexpectedType",
+    .UnexpectedSize => "UnexpectedSize",
+  }
+  "Error($kind, $what)"
+}
+
+/// If the fault is the machine's own and not that of the contract.
+fn is_internal(error: stellar.xdr.ScError) -> bool {
+  match error {
+    .Contract(_) => false,
+    .WasmVm(code) | .Context(code) | .Storage(code) | .Object(code) | .Crypto(code) | .Events(code) | .Budget(code) | .Value(code) | .Auth(code) => code is .InternalError,
+  }
+}

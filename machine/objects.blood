@@ -1,0 +1,280 @@
+namespace stellar.machine
+
+/// What a value that is not small points to.
+enum Thing {
+  // everything that holds no other values
+  One(stellar.xdr.ScVal)
+  List(Vec<u64>)
+  Table(Vec<Pair>)
+}
+
+@derive(Copy)
+struct Pair { key: u64, val: u64 }
+
+/// The values of a call, and the budget that everything done with them comes from.
+struct Values {
+  b: Budget
+  things: Vec<Thing>
+}
+
+fn handle(type: u64, index: u64) -> u64 { (index << 1 | 1) << HALF | type }
+
+fn index_of(v: u64) -> u64 { v >> HALF + 1 }
+
+fn Values.add(mut vs: Values, type: u64, move thing: Thing) -> u64 fails { Fault } {
+  vs.b.pay(ALLOC, OBJECT)?
+  vs.things.push(move thing)
+  handle(type, vs.things.len() - 1)
+}
+
+/// Makes a value of the ledger one that a contract can use.
+fn Values.take_in(mut vs: Values, v: stellar.xdr.ScVal) -> u64 fails { Fault } {
+  vs.b.enter()?
+  let made = match write_small(v) {
+    .Some(small) => small,
+    .None => vs.take_in_object(v)?,
+  }
+  vs.b.depth -= 1
+  made
+}
+
+fn Values.take_in_object(mut vs: Values, v: stellar.xdr.ScVal) -> u64 fails { Fault } {
+  let type = match v {
+    .Vec(.Some(items)) => {
+      vs.b.pay_list(LIST, HANDLE, items.len())?
+      let list: Vec<u64> = Vec.with_capacity(items.len())
+      for item in items { list.push(vs.take_in(item)?) }
+      return vs.add(VEC_OBJECT, .List(move list))?
+    },
+    .Map(.Some(entries)) => {
+      vs.b.pay_list(LIST, HANDLE_PAIR, entries.len())?
+      let table = vs.take_in_pairs(entries)?
+      return vs.add(MAP_OBJECT, .Table(move table))?
+    },
+    .U64(_) => vs.b.shallow(8, U64_OBJECT)?,
+    .I64(_) => vs.b.shallow(8, I64_OBJECT)?,
+    .Timepoint(_) => vs.b.shallow(8, TIMEPOINT_OBJECT)?,
+    .Duration(_) => vs.b.shallow(8, DURATION_OBJECT)?,
+    .U128(_) => vs.b.shallow(16, U128_OBJECT)?,
+    .I128(_) => vs.b.shallow(16, I128_OBJECT)?,
+    .U256(_) => vs.b.shallow(32, U256_OBJECT)?,
+    .I256(_) => vs.b.shallow(32, I256_OBJECT)?,
+    .Bytes(bytes) => vs.b.deep(bytes.len(), BYTES_OBJECT)?,
+    .String(bytes) => vs.b.deep(bytes.len(), STRING_OBJECT)?,
+    .ExecutableTag(bytes) => vs.b.deep(bytes.len(), TAG_OBJECT)?,
+    .Symbol(text) => {
+      // one that is short enough to be small is only here because of a wrong letter
+      if text.len() <= LETTERS { fail BAD_VALUE }
+      let type = vs.b.deep(text.len(), SYMBOL_OBJECT)?
+      if text.len() > MOST_LETTERS || !is_name(text) { fail BAD_VALUE }
+      type
+    },
+    .Address(.Account(_)) | .Address(.Contract(_)) => vs.b.shallow(ADDRESS, ADDRESS_OBJECT)?,
+    .Address(.MuxedAccount(_)) | .Address(.MuxedContract(_)) => vs.b.shallow(ADDRESS, MUXED_OBJECT)?,
+    .Address(_) => { fail .Of(.Object(.UnexpectedType)) },
+    _ => { fail BAD_TYPE },
+  }
+  vs.add(type, .One(v.clone()))?
+}
+
+/// Pays for a copy of something flat, or of something with bytes behind it, on the way to
+/// an object of a type.
+fn Budget.shallow(mut b: Budget, size: u64, type: u64) -> u64 fails { Fault } {
+  b.pay(COPY, size)?
+  type
+}
+
+fn Budget.deep(mut b: Budget, n: u64, type: u64) -> u64 fails { Fault } {
+  b.pay_list(LIST, 1, n)?
+  type
+}
+
+/// Makes the pairs of a map in the ledger pairs that a contract can use. They have to be in order.
+fn Values.take_in_pairs(mut vs: Values, entries: Vec<stellar.xdr.ScMapEntry>) -> Vec<Pair> fails { Fault } {
+  let table: Vec<Pair> = Vec.with_capacity(entries.len())
+  for entry in entries {
+    let key = vs.take_in(entry.key)?
+    table.push(Pair { key, val: vs.take_in(entry.val)? })
+  }
+  vs.check_table(table)?
+  table
+}
+
+fn Values.check_table(mut vs: Values, table: Vec<Pair>) fails { Fault } {
+  vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  for i in 1..std.num.max(table.len(), 1) {
+    if !(vs.order(table[i - 1].key, table[i].key)? is .Less) { fail .Of(.Object(.InvalidInput)) }
+  }
+}
+
+/// Where a value ends up.
+@derive(Copy, Eq)
+enum Use { Key, Other }
+
+/// Makes a value of a contract one for the ledger.
+fn Values.give_out(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal fails { Fault } {
+  vs.b.enter()?
+  let made = if is_object(v) { vs.give_out_object(v, use)? } else { read_small(v)? }
+  vs.b.depth -= 1
+  made
+}
+
+fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal fails { Fault } {
+  let at = index_of(v)
+  vs.b.visit(1)?
+  match vs.things[at] {
+    .List(list) => {
+      let n = list.len()
+      vs.b.pay_list(LIST, VALUE, n)?
+      let items: Vec<stellar.xdr.ScVal> = Vec.with_capacity(n)
+      for i in 0..n { items.push(vs.give_out(vs.item(at, i), use)?) }
+      .Vec(.Some(move items))
+    },
+    .Table(table) => {
+      let table = table.clone()
+      .Map(.Some(vs.give_out_pairs(table, use, use)?))
+    },
+    .One(value) => {
+      match value {
+        .U64(_) | .I64(_) | .Timepoint(_) | .Duration(_) => vs.b.pay(COPY, 8)?,
+        .U128(_) | .I128(_) => vs.b.pay(COPY, 16)?,
+        .U256(_) | .I256(_) => vs.b.pay(COPY, 32)?,
+        .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => vs.b.pay_list(LIST, 1, bytes.len())?,
+        _ => {
+          if type_of(v) == MUXED_OBJECT && use == .Key { fail .Of(.Storage(.InvalidInput)) }
+          vs.b.pay(COPY, ADDRESS)?
+        },
+      }
+      value.clone()
+    },
+  }
+}
+
+fn Values.item(vs: Values, at: u64, i: u64) -> u64 { if vs.things[at] is .List(list) { list[i] } else { VOID } }
+
+fn Values.give_out_pairs(mut vs: Values, table: Vec<Pair>, key: Use, val: Use) -> Vec<stellar.xdr.ScMapEntry> fails { Fault } {
+  vs.b.pay_list(LIST, PAIR, table.len())?
+  vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  let entries: Vec<stellar.xdr.ScMapEntry> = Vec.with_capacity(table.len())
+  for pair in table {
+    let name = vs.give_out(pair.key, key)?
+    entries.push(stellar.xdr.ScMapEntry { key: name, val: vs.give_out(pair.val, val)? })
+  }
+  entries
+}
+
+/// The order of two values of a contract, which is not the same as that of the ledger
+/// where their types differ.
+fn Values.order(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
+  if x == y { return .Equal }
+  match (is_object(x), is_object(y)) {
+    (true, true) => vs.order_objects(x, y)?,
+    (true, false) => vs.order_to_small(x, y)?,
+    (false, true) => match vs.order_to_small(y, x)? { .Less => .Greater, .Equal => .Equal, .Greater => .Less },
+    (false, false) => {
+      if type_of(x) == type_of(y) { stellar.values.order(read_small(x)?, read_small(y)?) } else { type_of(x).cmp(type_of(y)) }
+    },
+  }
+}
+
+fn Values.order_objects(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
+  // the network checks both before it looks at them
+  vs.b.visit(4)?
+  vs.b.enter()?
+  let (at, to) = (index_of(x), index_of(y))
+  let order = match (vs.things[at], vs.things[to]) {
+    (.List(p), .List(q)) => {
+      let n = std.num.min(p.len(), q.len())
+      let end = p.len().cmp(q.len())
+      vs.b.pay(COPY, HANDLE * n)?
+      vs.b.pay(COMPARE, HANDLE * n)?
+      loop (i: u64 = 0) {
+        if i == n { break end }
+        let order = vs.order(vs.item(at, i), vs.item(to, i))?
+        if !(order is .Equal) { break order }
+        continue(i + 1)
+      }
+    },
+    (.Table(p), .Table(q)) => {
+      let (p, q) = (p.clone(), q.clone())
+      vs.order_tables(p, q)?
+    },
+    (.One(p), .One(q)) if type_of(x) == type_of(y) => vs.b.order_flat(p, q)?,
+    _ => type_of(x).cmp(type_of(y)),
+  }
+  vs.b.depth -= 1
+  order
+}
+
+fn Values.order_tables(mut vs: Values, p: Vec<Pair>, q: Vec<Pair>) -> Ordering fails { Fault } {
+  let n = std.num.min(p.len(), q.len())
+  vs.b.pay(COPY, HANDLE_PAIR * n)?
+  for i in 0..n {
+    let order = vs.order(p[i].key, q[i].key)?
+    if !(order is .Equal) { return order }
+    let order = vs.order(p[i].val, q[i].val)?
+    if !(order is .Equal) { return order }
+  }
+  p.len().cmp(q.len())
+}
+
+/// The order of an object and a small value.
+fn Values.order_to_small(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault } {
+  vs.b.visit(2)?
+  let other = read_small(y)?
+  let place = match vs.things[index_of(x)] {
+    .List(_) => 16,
+    .Table(_) => 17,
+    .One(value) => {
+      if kind(value) == kind(other) { return vs.b.order_flat(value, other)? }
+      kind(value)
+    },
+  }
+  place.cmp(kind(other))
+}
+
+/// The order of two values of the same type that hold no others.
+fn Budget.order_flat(mut b: Budget, x: stellar.xdr.ScVal, y: stellar.xdr.ScVal) -> Ordering fails { Fault } {
+  match (x, y) {
+    (.Bytes(p), .Bytes(q)) | (.String(p), .String(q)) | (.Symbol(p), .Symbol(q)) | (.ExecutableTag(p), .ExecutableTag(q)) => b.order_bytes(p, q)?,
+    (.U128(_), _) | (.I128(_), _) => b.weigh(16, stellar.values.order(x, y))?,
+    (.U256(_), _) | (.I256(_), _) => b.weigh(32, stellar.values.order(x, y))?,
+    (.Address(_), _) => b.weigh(ADDRESS, stellar.values.order(x, y))?,
+    _ => b.weigh(8, stellar.values.order(x, y))?,
+  }
+}
+
+/// Where a key is in a table, if it is there.
+fn Values.seek(mut vs: Values, table: Vec<Pair>, key: u64) -> Result<u64, u64> fails { Fault } {
+  vs.b.pay(COPY, HANDLE_PAIR * probes(table.len()))?
+  let (left, right) = (0u64, table.len())
+  while left < right {
+    let middle = left + (right - left) / 2
+    match vs.order(table[middle].key, key)? {
+      .Less => { left = middle + 1 },
+      .Greater => { right = middle },
+      .Equal => { return .Ok(middle) },
+    }
+  }
+  .Err(left)
+}
+
+/// How many entries of a map the network counts for a search.
+fn probes(n: u64) -> u64 { 65 - n.leading_zeros() }
+
+/// Looks for a key and pays for having found it.
+fn Values.find(mut vs: Values, table: Vec<Pair>, key: u64) -> Option<u64> fails { Fault } {
+  let .Ok(at) = vs.seek(table, key)? else { return .None }
+  vs.b.pay(COPY, HANDLE_PAIR)?
+  .Some(at)
+}
+
+/// Makes a value usable that the ledger has kept. Only values that can be used are ever kept.
+fn Values.take_in_own(mut vs: Values, v: stellar.xdr.ScVal) -> u64 fails { Fault } {
+  vs.take_in(v) catch {
+    fault => match fault {
+      .Of(.Budget(_)) => fail fault,
+      _ => fail .Of(.Value(.InternalError)),
+    },
+  }
+}

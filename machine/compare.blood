@@ -1,0 +1,145 @@
+namespace stellar.machine
+
+// The order of the ledger, and what it costs to find it out. The cost depends on how
+// far one has to look, so both belong together.
+
+/// Pays for a look at `size` bytes.
+fn Budget.weigh(mut b: Budget, size: u64, order: Ordering) -> Ordering fails { Fault } {
+  b.pay(COMPARE, size)?
+  order
+}
+
+fn Budget.order_bytes(mut b: Budget, x: [u8], y: [u8]) -> Ordering fails { Fault } { b.weigh(std.num.min(x.len(), y.len()), x.cmp(y))? }
+
+fn Budget.order_values(mut b: Budget, x: stellar.xdr.ScVal, y: stellar.xdr.ScVal) -> Ordering fails { Fault } {
+  b.enter()?
+  let order = match (x, y) {
+    (.Vec(.Some(p)), .Vec(.Some(q))) => {
+      let n = std.num.min(p.len(), q.len())
+      b.pay(COPY, VALUE * n)?
+      loop (i: u64 = 0) {
+        if i == n { break p.len().cmp(q.len()) }
+        let order = b.order_values(p[i], q[i])?
+        if !(order is .Equal) { break order }
+        continue(i + 1)
+      }
+    },
+    (.Map(.Some(p)), .Map(.Some(q))) => b.order_pairs(p, q)?,
+    (.Vec(.None), _) | (.Map(.None), _) | (_, .Vec(.None)) | (_, .Map(.None)) => { fail BAD_VALUE },
+    (.Bytes(p), .Bytes(q)) | (.String(p), .String(q)) | (.Symbol(p), .Symbol(q)) | (.ExecutableTag(p), .ExecutableTag(q)) => b.order_bytes(p, q)?,
+    (.Void, .Void) | (.LedgerKeyContractInstance, .LedgerKeyContractInstance) => .Equal,
+    (.Bool(_), .Bool(_)) => b.weigh(1, stellar.values.order(x, y))?,
+    (.U32(_), .U32(_)) | (.I32(_), .I32(_)) => b.weigh(4, stellar.values.order(x, y))?,
+    (.SError(_), .SError(_)) | (.U64(_), .U64(_)) | (.I64(_), .I64(_)) | (.Timepoint(_), .Timepoint(_)) | (.Duration(_), .Duration(_)) => b.weigh(8, stellar.values.order(x, y))?,
+    (.U128(_), .U128(_)) | (.I128(_), .I128(_)) => b.weigh(16, stellar.values.order(x, y))?,
+    (.U256(_), .U256(_)) | (.I256(_), .I256(_)) => b.weigh(32, stellar.values.order(x, y))?,
+    (.Address(_), .Address(_)) => b.weigh(ADDRESS, stellar.values.order(x, y))?,
+    (.LedgerKeyNonce(p), .LedgerKeyNonce(q)) => b.weigh(33, p.nonce.cmp(q.nonce))?,
+    (.ContractInstance(p), .ContractInstance(q)) => {
+      let order = b.weigh(EXECUTABLE, order_code(p.executable, q.executable))?
+      if order is .Equal {
+        match (p.storage, q.storage) {
+          (.Some(p), .Some(q)) => b.order_pairs(p, q)?,
+          (.None, .None) => .Equal,
+          (.None, .Some(_)) => .Less,
+          (.Some(_), .None) => .Greater,
+        }
+      } else {
+        order
+      }
+    },
+    _ => kind(x).cmp(kind(y)),
+  }
+  b.depth -= 1
+  order
+}
+
+fn Budget.order_pairs(mut b: Budget, p: Vec<stellar.xdr.ScMapEntry>, q: Vec<stellar.xdr.ScMapEntry>) -> Ordering fails { Fault } {
+  let n = std.num.min(p.len(), q.len())
+  b.pay(COPY, PAIR * n)?
+  for i in 0..n {
+    let order = b.order_values(p[i].key, q[i].key)?
+    if !(order is .Equal) { return order }
+    let order = b.order_values(p[i].val, q[i].val)?
+    if !(order is .Equal) { return order }
+  }
+  p.len().cmp(q.len())
+}
+
+fn order_code(x: stellar.xdr.ContractExecutable, y: stellar.xdr.ContractExecutable) -> Ordering {
+  match (x, y) {
+    (.Wasm(p), .Wasm(q)) => p.cmp(q),
+    (.StellarAsset, .StellarAsset) => .Equal,
+    (.ExternalRef(p), .ExternalRef(q)) => {
+      let order = order_addresses(p.executable_owner, q.executable_owner)
+      if order is .Equal { p.tag.cmp(q.tag) } else { order }
+    },
+    (.Wasm(_), _) | (.StellarAsset, .ExternalRef(_)) => .Less,
+    _ => .Greater,
+  }
+}
+
+fn order_addresses(x: stellar.xdr.ScAddress, y: stellar.xdr.ScAddress) -> Ordering { stellar.values.order(.Address(x), .Address(y)) }
+
+/// The place of a type of value in the order of the ledger.
+fn kind(v: stellar.xdr.ScVal) -> u64 {
+  match v {
+    .Bool(_) => 0,
+    .Void => 1,
+    .SError(_) => 2,
+    .U32(_) => 3,
+    .I32(_) => 4,
+    .U64(_) => 5,
+    .I64(_) => 6,
+    .Timepoint(_) => 7,
+    .Duration(_) => 8,
+    .U128(_) => 9,
+    .I128(_) => 10,
+    .U256(_) => 11,
+    .I256(_) => 12,
+    .Bytes(_) => 13,
+    .String(_) => 14,
+    .Symbol(_) => 15,
+    .Vec(_) => 16,
+    .Map(_) => 17,
+    .Address(_) => 18,
+    .ContractInstance(_) => 19,
+    .LedgerKeyContractInstance => 20,
+    .LedgerKeyNonce(_) => 21,
+    .ExecutableTag(_) => 22,
+  }
+}
+
+fn Budget.order_keys(mut b: Budget, x: stellar.xdr.LedgerKey, y: stellar.xdr.LedgerKey) -> Ordering fails { Fault } {
+  match (x, y) {
+    (.ContractData(p), .ContractData(q)) => {
+      let order = b.weigh(ADDRESS, order_addresses(p.contract, q.contract))?
+      if !(order is .Equal) { return order }
+      let order = b.order_values(p.key, q.key)?
+      if !(order is .Equal) { return order }
+      b.weigh(4, p.durability.code().cmp(q.durability.code()))?
+    },
+    (.ContractCode(p), .ContractCode(q)) => b.weigh(36, p.hash.cmp(q.hash))?,
+    (.Account(_), .Account(_)) => b.weigh(32, key_bytes(x).cmp(key_bytes(y)))?,
+    (.Trustline(_), .Trustline(_)) => b.weigh(77, key_bytes(x).cmp(key_bytes(y)))?,
+    _ => key_kind(x).cmp(key_kind(y)),
+  }
+}
+
+/// The place of a type of entry in the order of the ledger. There are no others in a footprint.
+fn key_kind(key: stellar.xdr.LedgerKey) -> u64 {
+  match key {
+    .Account(_) => 0,
+    .Trustline(_) => 1,
+    .ContractData(_) => 6,
+    .ContractCode(_) => 7,
+    _ => 9,
+  }
+}
+
+fn key_bytes(key: stellar.xdr.LedgerKey) -> Vec<u8> {
+  let out: Vec<u8> = []
+  // keys of accounts and trust lines are not deep, so they can be written
+  let _ = try stellar.xdr.LedgerKey.write(key, mut out)
+  out
+}

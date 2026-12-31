@@ -1,0 +1,309 @@
+namespace machine_bench
+
+/// All that a call depends on.
+struct Case {
+  terms: stellar.apply.Terms
+  header: stellar.xdr.LedgerHeader
+  tx: stellar.apply.Tx
+  scene: stellar.apply.Scene
+  code: Vec<u8>
+  // if the network has made the code ready before
+  is_ready: bool
+}
+
+/// A network of today, and a transaction on it that does nothing yet.
+struct Network { terms: stellar.apply.Terms, header: stellar.xdr.LedgerHeader, tx: stellar.apply.Tx }
+
+fn network() -> Network needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
+  let (l, buckets) = stellar.apply.genesis([7; 32])?
+  let raw: Vec<u8> = []
+  stellar.xdr.LedgerUpgrade.write(.Version(stellar.machine.VERSION), mut raw)
+  let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: 1_700_000_000, upgrades: [raw], ext: .Basic }
+  let _ = l.close(mut buckets, value, [])?
+  let .Some(terms) = l.terms()? else { fail .End }
+  let body = stellar.xdr.Transaction {
+    source_account: .Ed25519([1; 32]),
+    fee: 1_000_000,
+    seq_num: 1,
+    cond: .None,
+    memo: .None,
+    operations: [],
+    ext: .V0,
+  }
+  let header = l.header.clone()
+  header.ledger_seq = 1_000
+  Network { terms, header, tx: stellar.apply.Tx { body, hash: [0; 32], signed: [0; 32], signatures: [] } }
+}
+
+struct Entry { key: stellar.xdr.LedgerKey, data: Option<stellar.xdr.LedgerEntryData>, is_writable: bool }
+
+fn Dice.data(mut d: Dice, contract: stellar.xdr.ScAddress, key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability, move val: Option<stellar.xdr.ScVal>, is_writable: bool) -> Entry {
+  let data: Option<stellar.xdr.LedgerEntryData> = .None
+  if val is .Some(there) {
+    // now and then the ledger has something else than it was asked for
+    let kept = if d.below(300) == 0 { d.value(1) } else { key.clone() }
+    data = .Some(.ContractData(stellar.xdr.ContractDataEntry { ext: .V0, contract, key: kept, durability, val: there.clone() }))
+  }
+  Entry { key: .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: key.clone(), durability }), data, is_writable }
+}
+
+const FUNCTIONS: [(str, u64); 24] = [
+  ("put", 3), ("put", 3), ("has", 2), ("get", 2), ("get", 2), ("cycle", 3), ("cycle", 3), ("swap", 3), ("swap", 3), ("echo", 1), ("odd_put", 0),
+  ("odd_get", 1), ("give", 0), ("give_one", 1), ("narrow", 0), ("nothing", 0), ("slim", 1), ("divide", 0), ("deep", 0), ("grow", 3), ("grow", 3),
+  ("a_name_longer_than_nine", 1), ("cycle", 3), ("put", 3),
+]
+const RARE: [(str, u64); 9] = [
+  ("stop", 0), ("beyond", 0), ("null", 0), ("a-odd", 1), ("__hidden", 1), ("m", 0), ("g", 0), ("nobody", 0), ("forever", 0),
+]
+
+fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
+  let code = d.probe()
+  let hash = std.crypto.sha256(code)
+  let contract: stellar.xdr.ScAddress = .Contract(d.hash())
+  let pool: Vec<stellar.xdr.ScVal> = []
+  for _ in 0..3 { pool.push(d.value(d.below(3))) }
+
+  let entries: Vec<Entry> = []
+  let storage: Option<Vec<stellar.xdr.ScMapEntry>> = .None
+  if d.often(60) {
+    let pairs = d.pairs(2)
+    for key in pool { if d.often(50) && !(key is .LedgerKeyContractInstance) { d.put_pair(mut pairs, key, 1) } }
+    storage = .Some(move pairs)
+  }
+  let executable: stellar.xdr.ContractExecutable = if d.below(150) == 0 { .StellarAsset } else { .Wasm(hash) }
+  let instance: Option<stellar.xdr.ScVal> = .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable, storage }))
+  if d.below(60) == 0 { instance = .None }
+  if d.below(60) != 0 { entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, move instance, d.often(93))) }
+  if d.below(60) != 0 {
+    let ext: stellar.xdr.ContractCodeEntryExt = if d.often(80) {
+      .V1(stellar.xdr.ContractCodeEntryV1 { ext: .V0, cost_inputs: d.inputs() })
+    } else {
+      .V0
+    }
+    let data: Option<stellar.xdr.LedgerEntryData> = .Some(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code: code.clone() }))
+    if d.below(60) == 0 { data = .None }
+    entries.push(Entry { key: .ContractCode(stellar.xdr.LedgerKeyContractCode { hash }), data, is_writable: d.often(10) })
+  }
+  for key in pool {
+    for durability in [stellar.xdr.ContractDataDurability.Temporary, stellar.xdr.ContractDataDurability.Persistent] {
+      if d.often(8) || is_twice(entries, contract, key, durability) { continue }
+      let val: Option<stellar.xdr.ScVal> = if d.often(50) { .Some(d.value(2)) } else { .None }
+      entries.push(d.data(contract, key, durability, move val, d.often(90)))
+    }
+  }
+  for _ in 0..d.below(4) { entries.push(d.other_entry()) }
+  for i in 1..entries.len() {
+    let other = d.below(i + 1)
+    entries.swap(i, other)
+  }
+
+  let read_only: Vec<stellar.xdr.LedgerKey> = []
+  let read_write: Vec<stellar.xdr.LedgerKey> = []
+  let held: Vec<stellar.apply.Held> = []
+  let restored: Vec<u32> = []
+  for is_writable in [false, true] {
+    for entry in entries {
+      if entry.is_writable != is_writable { continue }
+      if is_writable {
+        if entry.data.is_some() && lasts(entry.key) && d.often(8) { restored.push(read_write.len().to_u32()) }
+        read_write.push(entry.key.clone())
+      } else {
+        read_only.push(entry.key.clone())
+      }
+      held.push(d.held(entry, net.header.ledger_seq)?)
+    }
+  }
+
+  let (name, wanted) = if d.often(94) { FUNCTIONS[d.below(FUNCTIONS.len())] } else { RARE[d.below(RARE.len())] }
+  let args: Vec<stellar.xdr.ScVal> = []
+  for i in 0..wanted {
+    if i > 0 && i + 1 == wanted {
+      args.push(.U32((if d.often(97) { d.below(3) } else { 3 }).to_u32()))
+    } else {
+      args.push(if d.often(75) { pool[d.below(3)].clone() } else { d.value(2) })
+    }
+  }
+  if d.below(60) == 0 { args.push(.Void) }
+  if d.below(400) == 0 { args = Vec.filled(33, .Void) }
+  let ask = stellar.xdr.InvokeContractArgs {
+    contract_address: if d.below(100) == 0 { d.address() } else { contract },
+    function_name: std.bytes.of_str(name),
+    args,
+  }
+  let resources = stellar.xdr.SorobanResources {
+    footprint: stellar.xdr.LedgerFootprint { read_only, read_write },
+    instructions: 8_000_000,
+    disk_read_bytes: 0,
+    write_bytes: 0,
+  }
+  let tx = net.tx.clone()
+  tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
+  tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask), auth: [] }) }]
+  let terms = net.terms.clone()
+  if d.often(40) { d.change_terms(mut terms) }
+  Case {
+    terms,
+    header: net.header.clone(),
+    tx,
+    scene: stellar.apply.Scene { network: [7; 32], source: .PublicKeyTypeEd25519([1; 32]), seed: d.hash(), held, restored },
+    code,
+    is_ready: d.often(75),
+  }
+}
+
+/// Another network, that keeps things for another time and has other prices.
+fn Dice.change_terms(mut d: Dice, mut terms: stellar.apply.Terms) {
+  let s = terms.settings.archival
+  let times: [u32; 6] = [0, 1, 7, 4_096, 5_000_000, std.u32.MAX]
+  terms.settings.archival = stellar.xdr.StateArchivalSettings {
+    min_temporary_ttl: times[d.below(6)],
+    min_persistent_ttl: times[if d.often(95) { 1 + d.below(4) } else { d.below(6) }],
+    persistent_rent_rate_denominator: d.fee(),
+    temp_rent_rate_denominator: d.fee(),
+    ..s
+  }
+  terms.keep = d.fee()
+  terms.write = d.fee()
+  terms.settings.storage.fee_write_ledger_entry = d.fee()
+  terms.work = d.change_prices(terms.work)
+  terms.memory = d.change_prices(terms.memory)
+}
+
+fn Dice.fee(mut d: Dice) -> i64 {
+  match d.below(4) {
+    0 => d.below(3).to_i64(),
+    1 => (d.next() >> 1 + d.below(40)).to_i64(),
+    _ => d.below(100_000).to_i64(),
+  }
+}
+
+fn Dice.change_prices(mut d: Dice, wire: [u8]) -> Vec<u8> {
+  let out: Vec<u8> = wire.to_vec()
+  // every price is three numbers of 4, 8 and 8 bytes
+  for _ in 0..d.below(12) {
+    let at = 4 + d.below(43) * 20
+    let (base, slope) = if d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
+    let entry: Vec<u8> = []
+    stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: base.to_i64(), linear_term: slope.to_i64() }, mut entry)
+    let _ = std.slice.copy_from(mut out.slice_mut(at, at + 20), entry)
+  }
+  out
+}
+
+fn is_twice(entries: Vec<Entry>, contract: stellar.xdr.ScAddress, key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability) -> bool {
+  let wanted = wire_of(.ContractData(stellar.xdr.LedgerKeyContractData { contract, key: key.clone(), durability }))
+  for entry in entries { if wire_of(entry.key) == wanted { return true } }
+  false
+}
+
+fn wire_of(key: stellar.xdr.LedgerKey) -> Vec<u8> {
+  let out: Vec<u8> = []
+  let _ = try stellar.xdr.LedgerKey.write(key, mut out)
+  out
+}
+
+fn lasts(key: stellar.xdr.LedgerKey) -> bool { key is .ContractData(_) | .ContractCode(_) }
+
+fn Dice.inputs(mut d: Dice) -> stellar.xdr.ContractCodeCostInputs {
+  stellar.xdr.ContractCodeCostInputs {
+    ext: .V0,
+    n_instructions: d.below(60).to_u32(),
+    n_functions: d.below(60).to_u32(),
+    n_globals: d.below(60).to_u32(),
+    n_table_entries: d.below(60).to_u32(),
+    n_types: d.below(60).to_u32(),
+    n_data_segments: d.below(60).to_u32(),
+    n_elem_segments: d.below(60).to_u32(),
+    n_imports: d.below(60).to_u32(),
+    n_exports: d.below(60).to_u32(),
+    n_data_segment_bytes: d.below(60).to_u32(),
+  }
+}
+
+fn Dice.held(mut d: Dice, entry: Entry, sequence: u32) -> stellar.apply.Held fails { stellar.xdr.Error } {
+  let name = stellar.apply.Name { hash: std.crypto.sha256(wire_of(entry.key)) }
+  let .Some(data) = entry.data else { return stellar.apply.Held { name } }
+  let raw: Vec<u8> = []
+  let ext: stellar.xdr.LedgerEntryExt = if d.often(20) {
+    let owner: Option<stellar.xdr.PublicKey> = if d.often(50) { .Some(.PublicKeyTypeEd25519(d.hash())) } else { .None }
+    .V1(stellar.xdr.LedgerEntryExtensionV1 { sponsoring_id: owner, ext: .V0 })
+  } else {
+    .V0
+  }
+  stellar.xdr.LedgerEntry.write(stellar.xdr.LedgerEntry { last_modified_ledger_seq: d.below(1_000).to_u32(), data: data.clone(), ext }, mut raw)?
+  if !lasts(entry.key) { return stellar.apply.Held { entry: raw, name } }
+  let size = raw.len() + d.below(100)
+  let live_until = if d.below(300) == 0 { sequence - 1 } else { sequence + [0u32, 1, 10, 4_000, 3_000_000][d.below(5)] }
+  stellar.apply.Held { entry: raw, name, live_until, size: (if d.often(30) { size / 2 } else { size }).to_u32() }
+}
+
+fn Dice.key(mut d: Dice) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519(d.hash()) }
+
+fn Dice.owner(mut d: Dice) -> Option<stellar.xdr.PublicKey> { if d.often(50) { .Some(d.key()) } else { .None } }
+
+/// An account or a trust line, which contracts have in their footprint for payments.
+fn Dice.other_entry(mut d: Dice) -> Entry {
+  let id = d.key()
+  if d.often(50) {
+    let entry = stellar.xdr.AccountEntry {
+      account_id: id,
+      balance: d.number().to_i64(),
+      seq_num: d.number().to_i64(),
+      num_sub_entries: 2,
+      inflation_dest: d.owner(),
+      flags: 1,
+      home_domain: d.bytes(d.below(30)),
+      thresholds: [1, 2, 3, 4],
+      signers: [stellar.xdr.Signer { key: d.signer(), weight: 1 } for _ in 0..d.below(4)],
+      ext: d.account_ext(),
+    }
+    return Entry {
+      key: .Account(stellar.xdr.LedgerKeyAccount { account_id: id }),
+      data: if d.often(80) { .Some(.Account(entry)) } else { .None },
+      is_writable: d.often(50),
+    }
+  }
+  let asset: stellar.xdr.TrustLineAsset = match d.below(4) {
+    0 => .Native,
+    1 => .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: ['U', 'S', 'D', 0], issuer: d.key() }),
+    2 => .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: ['L', 'O', 'N', 'G', 'E', 'R', 0, 0, 0, 0, 0, 0], issuer: d.key() }),
+    _ => .PoolShare(d.hash()),
+  }
+  let liabilities = stellar.xdr.Liabilities { buying: 1, selling: 2 }
+  let ext: stellar.xdr.TrustLineEntryExt = match d.below(3) {
+    0 => .V0,
+    1 => .V1(stellar.xdr.TrustLineEntryV1 { liabilities, ext: .V0 }),
+    _ => .V1(stellar.xdr.TrustLineEntryV1 { liabilities, ext: .V2(stellar.xdr.TrustLineEntryExtensionV2 { liquidity_pool_use_count: 3, ext: .V0 }) }),
+  }
+  let entry = stellar.xdr.TrustLineEntry { account_id: id, asset, balance: 5, limit: 6, flags: 1, ext }
+  Entry {
+    key: .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: id, asset }),
+    data: if d.often(80) { .Some(.Trustline(entry)) } else { .None },
+    is_writable: d.often(50),
+  }
+}
+
+fn Dice.signer(mut d: Dice) -> stellar.xdr.SignerKey {
+  match d.below(4) {
+    0 => .Ed25519(d.hash()),
+    1 => .PreAuthTx(d.hash()),
+    2 => .HashX(d.hash()),
+    _ => .Ed25519SignedPayload(stellar.xdr.SignerKeyEd25519SignedPayload { ed25519: d.hash(), payload: d.bytes(d.below(65)) }),
+  }
+}
+
+fn Dice.account_ext(mut d: Dice) -> stellar.xdr.AccountEntryExt {
+  let liabilities = stellar.xdr.Liabilities { buying: 1, selling: 2 }
+  let step = d.below(4)
+  if step == 0 { return .V0 }
+  if step == 1 { return .V1(stellar.xdr.AccountEntryExtensionV1 { liabilities, ext: .V0 }) }
+  let last: stellar.xdr.AccountEntryExtensionV2Ext = if step == 2 {
+    .V0
+  } else {
+    .V3(stellar.xdr.AccountEntryExtensionV3 { ext: .V0, seq_ledger: 3, seq_time: 4 })
+  }
+  .V1(stellar.xdr.AccountEntryExtensionV1 {
+    liabilities,
+    ext: .V2(stellar.xdr.AccountEntryExtensionV2 { num_sponsored: 0, num_sponsoring: 1, signer_sponsoring_i_ds: [d.owner() for _ in 0..d.below(3)], ext: last }),
+  })
+}

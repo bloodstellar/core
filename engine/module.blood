@@ -423,6 +423,14 @@ pub fn Module.takes(m: Module, function: u64) -> u64 { m.types[m.functions[funct
 
 pub fn Module.gives(m: Module, function: u64) -> bool { m.types[m.functions[function].to_u64()].result != NONE }
 
+/// If a function takes nothing but numbers of 64 bits.
+pub fn Module.takes_longs(m: Module, function: u64) -> bool {
+  for param in m.types[m.functions[function].to_u64()].params { if param != I64 { return false } }
+  true
+}
+
+pub fn Module.gives_long(m: Module, function: u64) -> bool { m.types[m.functions[function].to_u64()].result == I64 }
+
 /// Arguments as the engine wants them: those of 32 bits without anything above.
 pub fn Module.typed(m: Module, function: u64, args: [u64]) -> Vec<u64> {
   let params = m.types[m.functions[function].to_u64()].params.view_of()

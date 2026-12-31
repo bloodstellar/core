@@ -1,0 +1,187 @@
+namespace stellar.machine
+
+// What it costs to write something down. The network pays for every number and every
+// piece of bytes on its own.
+
+const NUMBER: u64 = 4
+const LONG: u64 = 8
+
+fn Budget.write(mut b: Budget, size: u64) fails { Fault } { b.pay(WRITE, size)? }
+
+fn Budget.write_many(mut b: Budget, times: u64, size: u64) fails { Fault } { for _ in 0..times { b.write(size)? } }
+
+fn Budget.write_bytes(mut b: Budget, n: u64) fails { Fault } {
+  b.write(NUMBER)?
+  if n > 0 { b.write(n)? }
+  if n % 4 != 0 { b.write(4 - n % 4)? }
+}
+
+/// Pays for the type of something and 32 bytes behind it.
+fn Budget.write_hash(mut b: Budget) fails { Fault } {
+  b.write(NUMBER)?
+  b.write(HASH)?
+}
+
+fn Budget.write_value(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
+  b.write(NUMBER)?
+  match v {
+    .Void | .LedgerKeyContractInstance => {},
+    .Bool(_) | .U32(_) | .I32(_) => b.write(NUMBER)?,
+    .SError(_) => b.write_many(2, NUMBER)?,
+    .U64(_) | .I64(_) | .Timepoint(_) | .Duration(_) | .LedgerKeyNonce(_) => b.write(LONG)?,
+    .U128(_) | .I128(_) => b.write_many(2, LONG)?,
+    .U256(_) | .I256(_) => b.write_many(4, LONG)?,
+    .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => b.write_bytes(bytes.len())?,
+    .Vec(items) => {
+      b.write(NUMBER)?
+      if items is .Some(items) {
+        b.write(NUMBER)?
+        for item in items { b.write_value(item)? }
+      }
+    },
+    .Map(pairs) => b.write_pairs(pairs)?,
+    .Address(address) => b.write_address(address)?,
+    .ContractInstance(instance) => {
+      match instance.executable {
+        .Wasm(_) => b.write_hash()?,
+        .StellarAsset => b.write(NUMBER)?,
+        .ExternalRef(other) => {
+          b.write(NUMBER)?
+          b.write_address(other.executable_owner)?
+          b.write_bytes(other.tag.len())?
+        },
+      }
+      b.write_pairs(instance.storage)?
+    },
+  }
+}
+
+fn Budget.write_pairs(mut b: Budget, pairs: Option<Vec<stellar.xdr.ScMapEntry>>) fails { Fault } {
+  b.write(NUMBER)?
+  if pairs is .Some(list) {
+    b.write(NUMBER)?
+    for pair in list {
+      b.write_value(pair.key)?
+      b.write_value(pair.val)?
+    }
+  }
+}
+
+fn Budget.write_address(mut b: Budget, address: stellar.xdr.ScAddress) fails { Fault } {
+  b.write(NUMBER)?
+  match address {
+    .Contract(_) | .LiquidityPool(_) => b.write(HASH)?,
+    .Account(_) | .ClaimableBalance(_) => b.write_hash()?,
+    .MuxedAccount(_) | .MuxedContract(_) => {
+      b.write(LONG)?
+      b.write(HASH)?
+    },
+  }
+}
+
+fn Budget.write_key(mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  b.write(NUMBER)?
+  match key {
+    .ContractData(data) => {
+      b.write_address(data.contract)?
+      b.write_value(data.key)?
+      b.write(NUMBER)?
+    },
+    .ContractCode(_) => b.write(HASH)?,
+    .Trustline(line) => {
+      b.write_hash()?
+      b.write_asset(line.asset)?
+    },
+    // there are no others than accounts
+    _ => b.write_hash()?,
+  }
+}
+
+fn Budget.write_asset(mut b: Budget, asset: stellar.xdr.TrustLineAsset) fails { Fault } {
+  b.write(NUMBER)?
+  match asset {
+    .Native => {},
+    .CreditAlphanum4(_) => {
+      b.write(4)?
+      b.write_hash()?
+    },
+    .CreditAlphanum12(_) => {
+      b.write(12)?
+      b.write_hash()?
+    },
+    .PoolShare(_) => b.write(HASH)?,
+  }
+}
+
+fn Budget.write_entry(mut b: Budget, entry: stellar.xdr.LedgerEntry) fails { Fault } {
+  b.write_many(2, NUMBER)?
+  match entry.data {
+    .ContractData(data) => {
+      b.write(NUMBER)?
+      b.write_address(data.contract)?
+      b.write_value(data.key)?
+      b.write(NUMBER)?
+      b.write_value(data.val)?
+    },
+    .ContractCode(code) => {
+      b.write_many(if code.ext is .V1(_) { 13 } else { 1 }, NUMBER)?
+      b.write(HASH)?
+      b.write_bytes(code.code.len())?
+    },
+    .Account(account) => b.write_account(account)?,
+    .Trustline(line) => b.write_line(line)?,
+    _ => { fail HOST_FAILED },
+  }
+  b.write(NUMBER)?
+  if entry.ext is .V1(more) {
+    b.write_owner(more.sponsoring_id)?
+    b.write(NUMBER)?
+  }
+}
+
+fn Budget.write_owner(mut b: Budget, owner: Option<stellar.xdr.PublicKey>) fails { Fault } {
+  b.write(NUMBER)?
+  if owner.is_some() { b.write_hash()? }
+}
+
+fn Budget.write_account(mut b: Budget, account: stellar.xdr.AccountEntry) fails { Fault } {
+  b.write_hash()?
+  b.write_many(2, LONG)?
+  b.write(NUMBER)?
+  b.write_owner(account.inflation_dest)?
+  b.write(NUMBER)?
+  b.write_bytes(account.home_domain.len())?
+  // its four thresholds, and how many signers there are
+  b.write_many(2, NUMBER)?
+  for signer in account.signers {
+    b.write_hash()?
+    if signer.key is .Ed25519SignedPayload(signed) { b.write_bytes(signed.payload.len())? }
+    b.write(NUMBER)?
+  }
+  b.write(NUMBER)?
+  if account.ext is .V1(first) {
+    b.write_many(2, LONG)?
+    b.write(NUMBER)?
+    if first.ext is .V2(second) {
+      b.write_many(3, NUMBER)?
+      for owner in second.signer_sponsoring_i_ds { b.write_owner(owner)? }
+      b.write(NUMBER)?
+      if second.ext is .V3(_) {
+        b.write_many(2, NUMBER)?
+        b.write(LONG)?
+      }
+    }
+  }
+}
+
+fn Budget.write_line(mut b: Budget, line: stellar.xdr.TrustLineEntry) fails { Fault } {
+  b.write_hash()?
+  b.write_asset(line.asset)?
+  b.write_many(2, LONG)?
+  b.write_many(2, NUMBER)?
+  if line.ext is .V1(first) {
+    b.write_many(2, LONG)?
+    b.write(NUMBER)?
+    if first.ext is .V2(_) { b.write_many(2, NUMBER)? }
+  }
+}

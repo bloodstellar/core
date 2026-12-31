@@ -18,9 +18,12 @@ jobs:
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: host/native/target
-          key: host-${{ matrix.os }}-${{ hashFiles('host/native/**/Cargo.lock', 'host/native/**/*.rs', 'host/native/build.sh') }}
+          path: |
+            host/native/target
+            bench/engine/official/target
+          key: host-${{ matrix.os }}-${{ hashFiles('host/native/**/Cargo.lock', 'host/native/**/*.rs', 'host/native/build.sh', 'bench/engine/official/Cargo.lock', 'bench/engine/official/src/**') }}
       - run: sh host/native/build.sh
+      - run: cargo build --release --locked --manifest-path bench/engine/official/Cargo.toml
       - run: blood check --all-errors
       - run: blood lint
       - run: blood test --timeout=500
@@ -33,3 +36,13 @@ jobs:
           blood build arc_bench.main -o out/arc-bench --release
           blood build apply_bench.main -o out/apply-bench --release
           blood build town.main -o out/town --release
+          blood build engine_bench.main -o out/engine --release
+          blood build machine_bench.main -o out/machine --release
+      - name: Compare the engine and the machine with the official ones
+        run: |
+          out/engine edges
+          out/engine random "$GITHUB_RUN_NUMBER" 20000
+          out/machine count bench/town/contracts/counter.wasm
+          out/machine random "$((GITHUB_RUN_NUMBER * 10000))" 5000
+          out/town out/towns/30 "$GITHUB_RUN_NUMBER" 300 30
+          out/apply-bench both replay out/towns/30

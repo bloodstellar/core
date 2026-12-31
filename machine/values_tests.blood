@@ -1,0 +1,35 @@
+namespace stellar.machine
+
+test "a name of up to nine letters fits into a word" {
+  let .Some(v) = small_symbol(b"COUNT") else { assert false }
+  assert type_of(v) == SYMBOL_SMALL
+  assert is_good(v)
+  assert symbol_text(v) == b"COUNT".to_vec()
+  assert small_symbol(b"123456789").is_some()
+  assert small_symbol(b"1234567890").is_none()
+  assert small_symbol(b"a-b").is_none()
+}
+
+test "numbers keep their sign in a word" {
+  for x in [0i64, 1, -1, 1 << 55 - 1, -(1 << 55)] {
+    let v: stellar.xdr.ScVal = .I64(x)
+    let .Some(word) = write_small(v) else { assert false }
+    assert is_good(word)
+    assert (try read_small(word)) is .Ok(.I64(y)) && y == x
+  }
+  assert write_small(.I64(1 << 55)).is_none()
+}
+
+test "a word with bits where none belong is no value" {
+  let .Some(v) = write_small(.U32(7)) else { assert false }
+  assert is_good(v)
+  assert !is_good(v | 1 << 8)
+  assert !is_good(0xff)
+}
+
+test "work costs a base and a slope in parts of 128" {
+  let p = Price { base: 10, slope: 64 }
+  assert p.of(1, 100) == 60
+  assert p.of(3, 100) == 180
+  assert Price { base: std.u64.MAX, slope: 1 }.of(2, 1) == std.u64.MAX
+}

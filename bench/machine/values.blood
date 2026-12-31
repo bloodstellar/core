@@ -1,0 +1,119 @@
+namespace machine_bench
+
+fn Dice.bytes(mut d: Dice, n: u64) -> Vec<u8> {
+  let out: Vec<u8> = Vec.with_capacity(n)
+  for _ in 0..n { out.push(d.next().to_u8()) }
+  out
+}
+
+fn Dice.hash(mut d: Dice) -> [u8; 32] {
+  let out: [u8; 32] = [0; 32]
+  for i in 0..32 { out[i] = if d.often(30) { 0 } else { d.next().to_u8() } }
+  out
+}
+
+const LETTERS: [u8] = b"_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+fn Dice.symbol(mut d: Dice) -> Vec<u8> {
+  let n = if d.often(80) { d.below(12) } else { d.below(33) }
+  let out: Vec<u8> = Vec.with_capacity(n)
+  for _ in 0..n { out.push(if d.often(50) { LETTERS[d.below(4)] } else { LETTERS[d.below(LETTERS.len())] }) }
+  if d.below(200) == 0 { out.push('-') }
+  out
+}
+
+fn Dice.length(mut d: Dice) -> u64 { if d.often(90) { d.below(20) } else { d.below(600) } }
+
+@overflow(wrap)
+fn Dice.high(mut d: Dice) -> u64 { if d.often(60) { 0 - d.below(2) } else { d.number() } }
+
+fn Dice.address(mut d: Dice) -> stellar.xdr.ScAddress {
+  match d.below(20) {
+    0 => .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: d.number(), ed25519: d.hash() }),
+    1 => .MuxedContract(stellar.xdr.MuxedContract { id: d.number(), contract_id: d.hash() }),
+    2 => .LiquidityPool(d.hash()),
+    3 | 4 | 5 | 6 | 7 | 8 | 9 => .Contract(d.hash()),
+    _ => .Account(.PublicKeyTypeEd25519(d.hash())),
+  }
+}
+
+fn Dice.code_of_error(mut d: Dice) -> stellar.xdr.ScErrorCode { stellar.xdr.ScErrorCode.of(d.below(10).to_i32()) ?? .InvalidInput }
+
+fn Dice.value(mut d: Dice, depth: u64) -> stellar.xdr.ScVal {
+  match d.below(if depth == 0 { 17 } else { 24 }) {
+    0 => .Bool(d.often(50)),
+    1 => .Void,
+    2 => if d.often(10) { .SError(.Contract(d.number().to_u32())) } else if d.often(10) { .SError(.Storage(d.code_of_error())) } else { .U32(7) },
+    3 => .U32(d.number().to_u32()),
+    4 => .I32(d.number().to_i32()),
+    5 => .U64(d.number()),
+    6 => .I64(d.number().to_i64()),
+    7 => .Timepoint(d.number()),
+    8 => .Duration(d.number()),
+    9 => .U128(stellar.xdr.UInt128Parts { hi: d.high(), lo: d.number() }),
+    10 => .I128(stellar.xdr.Int128Parts { hi: d.high().to_i64(), lo: d.number() }),
+    11 => .U256(stellar.xdr.UInt256Parts { hi_hi: d.high(), hi_lo: d.high(), lo_hi: d.high(), lo_lo: d.number() }),
+    12 => .I256(stellar.xdr.Int256Parts { hi_hi: d.high().to_i64(), hi_lo: d.high(), lo_hi: d.high(), lo_lo: d.number() }),
+    13 => {
+      let n = d.length()
+      .Bytes(d.bytes(n))
+    },
+    14 => {
+      let n = d.length()
+      .String(d.bytes(n))
+    },
+    15 => .Symbol(d.symbol()),
+    16 => .Address(d.address()),
+    17 | 18 | 19 => {
+      let items: Vec<stellar.xdr.ScVal> = []
+      for _ in 0..d.below(5) { items.push(d.value(depth - 1)) }
+      .Vec(.Some(items))
+    },
+    20 | 21 | 22 => .Map(.Some(d.pairs(depth))),
+    _ => match d.below(10) {
+      0 => .Vec(.None),
+      1 => .Map(.None),
+      2 => .LedgerKeyContractInstance,
+      3 => .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: d.number().to_i64() }),
+      4 => .ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm(d.hash()), storage: .None }),
+      5 => {
+        let n = d.length()
+        .ExecutableTag(d.bytes(n))
+      },
+      6 => d.tower(),
+      _ => .Symbol(d.symbol()),
+    },
+  }
+}
+
+/// A value inside of a value, about as deep as it may be.
+fn Dice.tower(mut d: Dice) -> stellar.xdr.ScVal {
+  let v: stellar.xdr.ScVal = .U64(d.number())
+  for _ in 0..90 + d.below(15) { v = .Vec(.Some([v.clone()])) }
+  v
+}
+
+/// The pairs of a map, most of the time in order.
+fn Dice.pairs(mut d: Dice, depth: u64) -> Vec<stellar.xdr.ScMapEntry> {
+  let pairs: Vec<stellar.xdr.ScMapEntry> = []
+  for _ in 0..d.below(6) {
+    let key = d.value(depth - 1)
+    d.put_pair(mut pairs, key, depth)
+  }
+  pairs
+}
+
+fn Dice.put_pair(mut d: Dice, mut pairs: Vec<stellar.xdr.ScMapEntry>, key: stellar.xdr.ScVal, depth: u64) {
+  let at = pairs.len()
+  let is_there = false
+  for i in 0..pairs.len() {
+    match stellar.values.order(key, pairs[i].key) {
+      .Equal => { is_there = true },
+      .Less => { at = std.num.min(at, i) },
+      .Greater => {},
+    }
+  }
+  if is_there { return }
+  if d.below(150) == 0 { at = 0 }
+  let _ = try pairs.insert(at, stellar.xdr.ScMapEntry { key: key.clone(), val: d.value(std.num.max(depth, 1) - 1) })
+}

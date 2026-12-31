@@ -1,0 +1,86 @@
+namespace apply_bench
+
+/// How many calls went which way.
+service Tally {
+  fn note(what: str)
+  fn lines() -> Map<str, u64>
+}
+
+layer Counted: Tally {
+  let counts: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new<Map<str, u64>>(Map.new())
+
+  fn note(what: str) { counts.with({ mut all => bump(mut all, what.clone()) }) }
+
+  fn lines() -> Map<str, u64> { counts.with({ mut all => all.clone() }) }
+}
+
+/// The official host, and beside it the machine in Blood for every call that it can do by now.
+/// A call that ends differently is broken, so that nothing after it looks right.
+layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
+  let shops: std.sync.Mutex<Map<u64, stellar.machine.Shop>> = std.sync.Mutex.new<Map<u64, stellar.machine.Shop>>(Map.new())
+
+  fn room() -> u64 { stellar.apply.Contracts.room() }
+
+  fn start(room: u64, version: u32) {
+    shops.with({ mut all => if version == stellar.machine.VERSION { all.insert(room, stellar.machine.Shop.new()) } else { let _ = all.remove(room) } })
+    stellar.apply.Contracts.start(room, version)
+  }
+
+  fn learn(room: u64, code: [u8]) {
+    shops.with({ mut all => let _ = all.modify(room, { mut shop => shop.learn(code) }) })
+    stellar.apply.Contracts.learn(room, code)
+  }
+
+  fn forget(room: u64, name: stellar.apply.Name) {
+    shops.with({ mut all => let _ = all.modify(room, { mut shop => shop.forget(name) }) })
+    stellar.apply.Contracts.forget(room, name)
+  }
+
+  fn call(
+    room: u64,
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+  ) -> stellar.apply.Ran {
+    let theirs = stellar.apply.Contracts.call(room, terms, header, tx, scene)
+    let ours = shops.with({ mut all =>
+      match all.get_view(room) {
+        .Some(shop) => stellar.machine.call(shop, terms, header, tx, scene),
+        .None => stellar.machine.Answer.Unable("another version of the protocol"),
+      }
+    })
+    match ours {
+      .Unable(why) => Tally.note("calls not possible yet: $why"),
+      .Done(ran) => {
+        if !is_same(ran, theirs) {
+          Tally.note("calls that differ")
+          return stellar.apply.Ran { end: .Broken("the machines differ"), ..theirs }
+        }
+        Tally.note(if theirs.end is .Good(_) { "calls the same, good" } else { "calls the same, failed" })
+      },
+    }
+    theirs
+  }
+}
+
+fn is_same(a: stellar.apply.Ran, b: stellar.apply.Ran) -> bool {
+  let ends = match (a.end, b.end) {
+    (.Good(x), .Good(y)) => x.value == y.value && x.entries == y.entries && x.events == y.events && x.rent == y.rent,
+    (.Failed(x), .Failed(y)) | (.Broken(x), .Broken(y)) => x == y,
+    _ => false,
+  }
+  ends && a.instructions == b.instructions && a.memory == b.memory
+}
+
+/// Does what the other arguments say, on both machines at once.
+fn on_both(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  provide { Counted } {
+    let problem: Option<str> = try {
+      provide { Both } { run(args.view_of()[1..].to_vec())? }
+      Option<str>.None
+    } catch { e => .Some(e.text) }
+    say_counts(Tally.lines(), [])?
+    if problem is .Some(text) { fail Problem { text: text.clone() } }
+  }
+}

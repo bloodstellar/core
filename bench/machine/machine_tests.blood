@@ -1,0 +1,44 @@
+namespace machine_bench
+
+const COUNTER: str = "bench/town/contracts/counter.wasm"
+
+test "a contract that counts does the same on both machines" {
+  provide { std.sys.SystemFs, std.sys.SystemStdio, stellar.host.Native, stellar.host.Hosts } {
+    let t = count(stellar.apply.Contracts.room(), network()?, std.sys.Fs.read(COUNTER)?, 9_973)?
+    assert t.wrong == 0
+    assert t.unable == 0
+    assert t.ends.contains_str("good")
+    assert t.ends.contains_str("Error(Budget, ExceededLimit)")
+  }
+}
+
+test "made-up contracts do the same on both machines" {
+  provide { std.sys.SystemStdio, stellar.host.Native, stellar.host.Hosts } {
+    let net = network()?
+    let room = stellar.apply.Contracts.room()
+    let t = Tally { ends: Map.new() }
+    for seed in 0..250u64 { try_case(mut t, room, net, seed) }
+    assert t.wrong == 0
+    assert t.good > 50
+  }
+}
+
+test "the machine takes the place of the official one" {
+  let net = provide { stellar.host.Native, stellar.host.Hosts } { network()? }
+  let code = provide { std.sys.SystemFs } { std.sys.Fs.read(COUNTER)? }
+  let c = counting(net, code, "increment", .Some(.U32(41)))?
+  provide { stellar.machine.Machine } {
+    let room = stellar.apply.Contracts.room()
+    stellar.apply.Contracts.start(room, 30)
+    let ran = stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)
+    // a contract that nobody has learned costs what it takes to get it ready
+    assert ran.instructions > 379_891
+    stellar.apply.Contracts.learn(room, code)
+    let ran = stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)
+    assert (ran.instructions, ran.memory) == (379_891, 91_199)
+    let .Good(yield) = ran.end else { assert false }
+    let said: Vec<u8> = []
+    stellar.xdr.ScVal.write(.U32(42), mut said)?
+    assert yield.value == said
+  }
+}

@@ -1,0 +1,198 @@
+namespace stellar.machine
+
+/// Names of entries in the order of the ledger. `size` is what the network says that one takes.
+struct Names { list: Vec<stellar.xdr.LedgerKey>, size: u64 }
+
+const REACH_SIZE: u64 = 25
+const SPOT_SIZE: u64 = 68
+const RESTORED_SIZE: u64 = 24
+
+fn Names.new(size: u64) -> Names { Names { list: [], size } }
+
+/// Where a key is, or where it would be.
+fn Names.seek(names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> Result<u64, u64> fails { Fault } {
+  b.pay(COPY, names.size * probes(names.list.len()))?
+  let (left, right) = (0u64, names.list.len())
+  while left < right {
+    let middle = left + (right - left) / 2
+    match b.order_keys(names.list[middle], key)? {
+      .Less => { left = middle + 1 },
+      .Greater => { right = middle },
+      .Equal => { return .Ok(middle) },
+    }
+  }
+  .Err(left)
+}
+
+/// Puts something into a list at a place that a search has found.
+fn slip_in<T>(mut list: Vec<T>, at: u64, move x: T) { let _ = try list.insert(at, move x) }
+
+/// Looks for a key and pays for having found it.
+fn Names.find(names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
+  let .Ok(at) = names.seek(mut b, key)? else { return .None }
+  b.pay(COPY, names.size)?
+  .Some(at)
+}
+
+/// Puts a key in its place, which makes a whole new list on the network. Tells where it is, and
+/// whether it was not there before.
+fn Names.put(mut names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> (u64, bool) fails { Fault } {
+  b.pay(COPY, names.size)?
+  let (at, is_new) = match names.seek(mut b, key)? {
+    .Ok(at) => (at, false),
+    .Err(at) => {
+      slip_in(mut names.list, at, key.clone())
+      (at, true)
+    },
+  }
+  let n = names.list.len()
+  b.pay_list(LIST, names.size, n)?
+  b.pay(COPY, names.size * n)?
+  for i in 1..n { if !(b.order_keys(names.list[i - 1], names.list[i])? is .Less) { fail .Of(.Object(.InvalidInput)) } }
+  (at, is_new)
+}
+
+/// An entry that is there. It stays in its wire form until someone looks at it.
+struct Spot {
+  raw: Vec<u8>
+  entry: Option<stellar.xdr.LedgerEntry>
+  live_until: Option<u32>
+}
+
+/// All entries that a call may use.
+struct Store {
+  reach: Names
+  writable: Vec<bool>
+  names: Names
+  spots: Vec<Option<Spot>>
+}
+
+fn Store.new() -> Store { Store { reach: Names.new(REACH_SIZE), writable: [], names: Names.new(SPOT_SIZE), spots: [] } }
+
+fn check_kind(key: stellar.xdr.LedgerKey) fails { Fault } { if !(key is .Account(_) | .Trustline(_) | .ContractData(_) | .ContractCode(_)) { fail HOST_FAILED } }
+
+fn Store.allow(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, use: Access) fails { Fault } {
+  check_kind(key)?
+  b.pay_key(key)?
+  b.pay(ALLOC, KEY)?
+  let (at, is_new) = s.reach.put(mut b, key)?
+  if is_new { slip_in(mut s.writable, at, use == .Write) } else { s.writable[at] = use == .Write }
+}
+
+@derive(Copy, Eq)
+enum Access { Read, Write }
+
+/// Brings in what the ledger has for a key.
+fn Store.bring(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, held: stellar.apply.Held, sequence: u32) fails { Fault } {
+  check_kind(key)?
+  b.pay_key(key)?
+  b.pay(ALLOC, KEY)?
+  let spot: Option<Spot> = .None
+  if !held.entry.is_empty() {
+    b.pay_items(1, held.entry.len())?
+    b.pay(ALLOC, HELD_ENTRY)?
+    if lasts(key) != (held.live_until > 0) || lasts(key) && held.live_until < sequence { fail HOST_FAILED }
+    spot = .Some(Spot { raw: held.entry.clone(), entry: .None, live_until: if lasts(key) { .Some(held.live_until) } else { .None } })
+  }
+  let (at, is_new) = s.names.put(mut b, key)?
+  if is_new { slip_in(mut s.spots, at, move spot) } else { s.spots[at] = move spot }
+}
+
+/// If entries of this kind have a lifetime.
+fn lasts(key: stellar.xdr.LedgerKey) -> bool { key is .ContractData(_) | .ContractCode(_) }
+
+/// Pays for a copy of all entries, which the network makes to be able to go back.
+fn Store.pay_copy(s: Store, mut b: Budget) fails { Fault } { b.pay_list(LIST, SPOT_SIZE, s.names.list.len())? }
+
+/// Where an entry that may be read is, if it is in the ledger at all.
+fn Store.reach_for(s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
+  if s.reach.find(mut b, key)?.is_none() { fail NOT_IN_REACH }
+  let .Some(at) = s.names.find(mut b, key)? else { return .None }
+  if s.spots[at].is_some() { .Some(at) } else { .None }
+}
+
+fn Store.has(s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> bool fails { Fault } { s.reach_for(mut b, key)?.is_some() }
+
+/// Where an entry is, ready to be looked at.
+fn Store.get(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> u64 fails { Fault } {
+  let .Some(at) = s.reach_for(mut b, key)? else { fail NOT_THERE }
+  if s.open(mut b, at)? {
+    let found = key_of(mut b, s.entry(at)?)?
+    if !(b.order_keys(key, found)? is .Equal) { fail HOST_FAILED }
+  }
+  at
+}
+
+/// Reads an entry from its wire form. Tells whether that was still to be done.
+fn Store.open(mut s: Store, mut b: Budget, at: u64) -> bool fails { Fault } {
+  let .Some(spot) = s.spots[at] else { fail HOST_FAILED }
+  if spot.entry.is_some() { return false }
+  b.pay(READ, spot.raw.len())?
+  let entry = stellar.xdr.LedgerEntry.decode(spot.raw) catch { _ => fail HOST_FAILED }
+  b.pay(ALLOC, ENTRY)?
+  let live_until = spot.live_until
+  s.spots[at] = .Some(Spot { raw: [], entry: .Some(move entry), live_until })
+  true
+}
+
+fn Store.entry(s: Store, at: u64) -> view stellar.xdr.LedgerEntry fails { Fault } {
+  let .Some(spot) = s.spots[at] else { fail HOST_FAILED }
+  let .Some(entry) = spot.entry else { fail HOST_FAILED }
+  entry
+}
+
+fn Store.data(s: Store, at: u64) -> view stellar.xdr.ContractDataEntry fails { Fault } {
+  let .Some(spot) = s.spots[at] else { fail HOST_FAILED }
+  let .Some(entry) = spot.entry else { fail HOST_FAILED }
+  let .ContractData(data) = entry.data else { fail HOST_FAILED }
+  data
+}
+
+/// Makes the key of an entry, which costs as much as copying its parts.
+fn key_of(mut b: Budget, entry: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerKey fails { Fault } {
+  match entry.data {
+    .ContractData(data) => {
+      b.pay(COPY, ADDRESS)?
+      b.pay_value(data.key)?
+      .ContractData(stellar.xdr.LedgerKeyContractData { contract: data.contract, key: data.key.clone(), durability: data.durability })
+    },
+    .ContractCode(code) => {
+      b.pay(COPY, HASH)?
+      .ContractCode(stellar.xdr.LedgerKeyContractCode { hash: code.hash })
+    },
+    .Account(account) => {
+      b.pay(COPY, HASH)?
+      .Account(stellar.xdr.LedgerKeyAccount { account_id: account.account_id })
+    },
+    .Trustline(line) => {
+      b.pay(COPY, HASH)?
+      b.pay(COPY, 45)?
+      .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: line.account_id, asset: line.asset })
+    },
+    _ => { fail HOST_FAILED },
+  }
+}
+
+fn Store.put(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, move entry: stellar.xdr.LedgerEntry, live_until: Option<u32>) fails { Fault } {
+  let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
+  if !s.writable[at] { fail NOT_IN_REACH }
+  b.pay(ALLOC, HELD_ENTRY)?
+  let (at, is_new) = s.names.put(mut b, key)?
+  let spot: Option<Spot> = .Some(Spot { raw: [], entry: .Some(move entry), live_until })
+  if is_new { slip_in(mut s.spots, at, move spot) } else { s.spots[at] = move spot }
+}
+
+/// The key of a piece of data of a contract.
+fn Budget.data_key(mut b: Budget, contract: [u8; 32], move key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability) -> stellar.xdr.LedgerKey fails { Fault } {
+  b.pay(COPY, HASH)?
+  b.pay(ALLOC, KEY)?
+  .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract(contract), key, durability })
+}
+
+fn Budget.code_key(mut b: Budget, hash: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } {
+  b.pay(COPY, HASH)?
+  b.pay(ALLOC, KEY)?
+  .ContractCode(stellar.xdr.LedgerKeyContractCode { hash })
+}
+
+fn Store.lifetime(s: Store, at: u64) -> Option<u32> { if s.spots[at] is .Some(spot) { spot.live_until } else { .None } }
