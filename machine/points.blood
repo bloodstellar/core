@@ -1,0 +1,297 @@
+namespace stellar.machine
+
+/// How the points of a group are written, and what it costs to read them.
+@derive(Copy)
+struct Group {
+  // how many numbers a coordinate is made of, and how many bytes each of them has
+  parts: u64
+  width: u64
+  // the point at infinity has a bit of its own, or else it is all zeros
+  has_mark: bool
+  read: u64
+  on_curve: u64
+  // nothing if all points of the curve are in the group
+  in_group: Option<u64>
+}
+
+/// What it costs to count with the points of a group.
+@derive(Copy)
+struct PointWork { write: u64, finish: u64, add: u64, mul: u64, msm: u64, scalar: u64 }
+
+const BLS_FIRST_WORK: PointWork = PointWork { write: 45, finish: 51, add: 53, mul: 54, msm: 55, scalar: BLS_SCALAR_WORK.read }
+const BLS_SECOND_WORK: PointWork = PointWork { write: 45, finish: 52, add: 58, mul: 59, msm: 60, scalar: BLS_SCALAR_WORK.read }
+const BN_FIRST_WORK: PointWork = PointWork { write: 70, finish: 75, add: 76, mul: 77, msm: 85, scalar: BN_SCALAR_WORK.read }
+const MAP_TO_FIRST: u64 = 56
+const HASH_TO_FIRST: u64 = 57
+const MAP_TO_SECOND: u64 = 61
+const HASH_TO_SECOND: u64 = 62
+const BLS_PAIRING: u64 = 63
+const BN_PAIRING: u64 = 78
+
+const MARK: u8 = 0x40
+const MARK_BITS: u8 = 0xe0
+const TOP_BITS: u8 = 0xc0
+const MOST_DOMAIN: u64 = 255
+// how many numbers the result of a pairing is made of
+const PAIRING_PARTS: u64 = 12
+
+/// A coordinate of the points of one group.
+trait Coordinate {
+  fn group() -> Group
+
+  /// The number b in the equation of the curve.
+  fn b() -> Self
+
+  fn is_in_group(p: stellar.curves.Spot<Self>) -> bool
+}
+
+impl Coordinate for stellar.curves.Element<stellar.curves.BlsBase> {
+  fn group() -> Group { Group { parts: 1, width: 48, has_mark: true, read: 46, on_curve: 47, in_group: .Some(48) } }
+
+  fn b() -> stellar.curves.Element<stellar.curves.BlsBase> { stellar.curves.bls_first_b() }
+
+  fn is_in_group(p: stellar.curves.Spot<stellar.curves.Element<stellar.curves.BlsBase>>) -> bool { stellar.curves.is_in_bls_group(p) }
+}
+
+impl Coordinate for stellar.curves.Two<stellar.curves.BlsBase> {
+  fn group() -> Group { Group { parts: 2, width: 48, has_mark: true, read: 46, on_curve: 49, in_group: .Some(50) } }
+
+  fn b() -> stellar.curves.Two<stellar.curves.BlsBase> { stellar.curves.bls_second_b() }
+
+  fn is_in_group(p: stellar.curves.Spot<stellar.curves.Two<stellar.curves.BlsBase>>) -> bool { stellar.curves.is_in_bls_group(p) }
+}
+
+impl Coordinate for stellar.curves.Element<stellar.curves.BnBase> {
+  fn group() -> Group { Group { parts: 1, width: 32, has_mark: false, read: 71, on_curve: 72, in_group: .None } }
+
+  fn b() -> stellar.curves.Element<stellar.curves.BnBase> { stellar.curves.bn_first_b() }
+
+  fn is_in_group(_p: stellar.curves.Spot<stellar.curves.Element<stellar.curves.BnBase>>) -> bool { true }
+}
+
+impl Coordinate for stellar.curves.Two<stellar.curves.BnBase> {
+  fn group() -> Group { Group { parts: 2, width: 32, has_mark: false, read: 71, on_curve: 73, in_group: .Some(74) } }
+
+  fn b() -> stellar.curves.Two<stellar.curves.BnBase> { stellar.curves.bn_second_b() }
+
+  fn is_in_group(p: stellar.curves.Spot<stellar.curves.Two<stellar.curves.BnBase>>) -> bool { stellar.curves.is_in_bn_group(p) }
+}
+
+/// How much of a point is looked at before it is used.
+@derive(Copy, Eq)
+enum Care { Numbers, Curve, Group }
+
+fn is_empty(bytes: [u8]) -> bool {
+  for byte in bytes { if byte != 0 { return false } }
+  true
+}
+
+fn Values.point<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, v: u64, care: Care) -> stellar.curves.Spot<F> fails { Fault } {
+  vs.b.visit(1)?
+  let bytes = vs.bytes(v)?.to_vec()
+  let g = Coordinate.group<F>()
+  let half = g.parts * g.width
+  if bytes.len() != 2 * half { fail UNSOUND }
+  let p: stellar.curves.Spot<F> = .Infinity
+  if g.has_mark {
+    let is_marked = bytes[0] == MARK && is_empty(bytes[1..2 * half])
+    if !is_marked && bytes[0] & MARK_BITS != 0 { fail UNSOUND }
+    vs.b.pay_for(g.read, 2 * g.parts, 0)?
+    if !is_marked { p = .At { x: coordinate<F>(bytes[0..half])?, y: coordinate<F>(bytes[half..2 * half])? } }
+  } else {
+    if bytes[0] & TOP_BITS != 0 { fail UNSOUND }
+    // the network looks no further at a point at infinity
+    if is_empty(bytes) { return .Infinity }
+    vs.b.pay(COPY, half)?
+    vs.b.pay(COPY, half)?
+    vs.b.pay(COPY, half)?
+    vs.b.pay_for(g.read, g.parts, 0)?
+    let x = coordinate<F>(bytes[0..half])?
+    vs.b.pay(COPY, half)?
+    vs.b.pay_for(g.read, g.parts, 0)?
+    p = .At { x, y: coordinate<F>(bytes[half..2 * half])? }
+  }
+  if care == .Numbers { return p }
+  if !vs.is_on_curve(p)? { fail UNSOUND }
+  if care == .Group && !vs.is_in_group(p)? { fail UNSOUND }
+  p
+}
+
+fn coordinate<F: stellar.curves.Written>(bytes: [u8]) -> F fails { Fault } {
+  let .Some(x) = stellar.curves.Written.from_wire<F>(bytes) else { fail UNSOUND }
+  x
+}
+
+fn Values.is_on_curve<F: stellar.curves.Field + Coordinate>(mut vs: Values, p: stellar.curves.Spot<F>) -> bool fails { Fault } {
+  vs.b.pay(Coordinate.group<F>().on_curve, 0)?
+  p.is_on(Coordinate.b<F>())
+}
+
+fn Values.is_in_group<F: stellar.curves.Field + Coordinate>(mut vs: Values, p: stellar.curves.Spot<F>) -> bool fails { Fault } {
+  let .Some(kind) = Coordinate.group<F>().in_group else { return true }
+  vs.b.pay(kind, 0)?
+  Coordinate.is_in_group<F>(p)
+}
+
+/// Makes a point a value.
+fn Values.give_point<F: stellar.curves.Written + Coordinate>(mut vs: Values, p: stellar.curves.Spot<F>, write: u64) -> u64 fails { Fault } {
+  let g = Coordinate.group<F>()
+  if g.has_mark {
+    vs.b.pay_for(write, 2 * g.parts, 0)?
+  } else {
+    vs.b.pay_for(write, g.parts, 0)?
+    vs.b.pay_for(write, g.parts, 0)?
+  }
+  let out: Vec<u8> = Vec.with_capacity(2 * g.parts * g.width)
+  match p {
+    .At { x, y } => {
+      stellar.curves.Written.to_wire<F>(x, mut out)
+      stellar.curves.Written.to_wire<F>(y, mut out)
+    },
+    .Infinity => {
+      for _ in 0..2 * g.parts * g.width { out.push(0) }
+      if g.has_mark { out[0] = MARK }
+    },
+  }
+  vs.copy_bytes(move out)?
+}
+
+fn Values.give_sum<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, p: stellar.curves.Point<F>, work: PointWork) -> u64 fails { Fault } {
+  vs.b.pay(work.finish, 0)?
+  vs.give_point(p.spot(), work.write)?
+}
+
+fn Values.add_points<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, a: [u64], work: PointWork) -> u64 fails { Fault } {
+  let p = vs.point<F>(a[0], .Curve)?
+  let q = vs.point<F>(a[1], .Curve)?
+  vs.b.pay(work.add, 0)?
+  vs.give_sum(stellar.curves.Point.of(p).plus(stellar.curves.Point.of(q)), work)?
+}
+
+// a point of the group comes back to itself after as many steps as there are scalars,
+// so it makes no difference that the scalars here can be larger than the network has them
+const SCALAR_WORDS: u64 = 4
+
+fn Values.mul_point<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, a: [u64], work: PointWork) -> u64 fails { Fault } {
+  let p = vs.point<F>(a[0], .Group)?
+  let words = vs.words(a[1], work.scalar)?
+  vs.b.pay(work.mul, 0)?
+  vs.give_sum(stellar.curves.sum_of([move p], [words], SCALAR_WORDS), work)?
+}
+
+/// The items of a list from a contract, which the network counts before it makes room for them.
+fn Values.items(mut vs: Values, v: u64, item: u64) -> Vec<u64> fails { Fault } {
+  let list = vs.list(v)?.to_owned()
+  vs.b.visit(2)?
+  vs.b.pay(ALLOC, item * list.len())?
+  vs.b.visit(1)?
+  list
+}
+
+fn Values.points<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, v: u64) -> Vec<stellar.curves.Spot<F>> fails { Fault } {
+  let g = Coordinate.group<F>()
+  let list = vs.items(v, 2 * g.parts * g.width)?
+  let points: Vec<stellar.curves.Spot<F>> = Vec.with_capacity(list.len())
+  for item in list {
+    if type_of(item) != BYTES_OBJECT { fail BAD_TYPE }
+    points.push(vs.point<F>(item, .Group)?)
+  }
+  points
+}
+
+fn Values.sum_points<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, a: [u64], work: PointWork) -> u64 fails { Fault } {
+  let points = vs.points<F>(a[0])?
+  let list = vs.items(a[1], HASH)?
+  let numbers: Vec<[u64; 6]> = Vec.with_capacity(list.len())
+  for item in list {
+    if !fits_letter(item, 'c') { fail BAD_TYPE }
+    numbers.push(vs.words(item, work.scalar)?)
+  }
+  vs.b.pay(work.msm, points.len())?
+  if points.len() != numbers.len() || points.is_empty() { fail UNSOUND }
+  vs.give_sum(stellar.curves.sum_of(points, numbers, SCALAR_WORDS), work)?
+}
+
+/// The points of a pairing, when all but the pairing itself is done.
+fn Values.pairs<F: stellar.curves.Field + stellar.curves.Written + Coordinate, S: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, a: [u64], kind: u64) -> (Vec<stellar.curves.Spot<F>>, Vec<stellar.curves.Spot<S>>) fails { Fault } {
+  vs.b.visit(2)?
+  let n = vs.list(a[0])?.len()
+  if n != vs.list(a[1])?.len() || n == 0 { fail UNSOUND }
+  let first = vs.points<F>(a[0])?
+  let second = vs.points<S>(a[1])?
+  vs.b.pay(kind, n)?
+  vs.b.pay(COMPARE, PAIRING_PARTS * Coordinate.group<F>().width)?
+  (first, second)
+}
+
+/// The bytes of a number, or of two, that a point is made from.
+fn Values.seed<F: stellar.curves.Written + Coordinate>(mut vs: Values, v: u64) -> F fails { Fault } {
+  vs.b.visit(1)?
+  let bytes = vs.bytes(v)?.to_vec()
+  let g = Coordinate.group<F>()
+  if bytes.len() != g.parts * g.width { fail UNSOUND }
+  vs.b.pay(COPY, bytes.len())?
+  vs.b.pay_for(g.read, g.parts, 0)?
+  coordinate<F>(bytes)?
+}
+
+/// A message and the name of what it is hashed for.
+fn Values.texts(mut vs: Values, a: [u64], kind: u64) -> (Vec<u8>, Vec<u8>) fails { Fault } {
+  vs.b.visit(2)?
+  let (message, domain) = (vs.bytes(a[0])?.to_vec(), vs.bytes(a[1])?.to_vec())
+  vs.b.pay(kind, message.len())?
+  if domain.is_empty() || domain.len() > MOST_DOMAIN { fail UNSOUND }
+  (message, domain)
+}
+
+fn truth(x: bool) -> u64 { if x { TRUE } else { FALSE } }
+
+fn Host.on_points(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .BlsFirstIsInGroup | .BlsFirstIsOnCurve | .BlsFirstAdd | .BlsFirstMul | .BlsFirstMsm => h.vs.use_points<stellar.curves.Element<stellar.curves.BlsBase>>(import, a, BLS_FIRST_WORK)?,
+    .BlsSecondIsInGroup | .BlsSecondIsOnCurve | .BlsSecondAdd | .BlsSecondMul | .BlsSecondMsm => h.vs.use_points<stellar.curves.Two<stellar.curves.BlsBase>>(import, a, BLS_SECOND_WORK)?,
+    .BnFirstIsOnCurve | .BnFirstAdd | .BnFirstMul | .BnFirstMsm => h.vs.use_points<stellar.curves.Element<stellar.curves.BnBase>>(import, a, BN_FIRST_WORK)?,
+    .BlsMapToFirst => {
+      let u = h.vs.seed<stellar.curves.Element<stellar.curves.BlsBase>>(a[0])?
+      h.vs.b.pay(MAP_TO_FIRST, 0)?
+      h.vs.give_point(stellar.curves.map_to_first(u), BLS_FIRST_WORK.write)?
+    },
+    .BlsMapToSecond => {
+      let u = h.vs.seed<stellar.curves.Two<stellar.curves.BlsBase>>(a[0])?
+      h.vs.b.pay(MAP_TO_SECOND, 0)?
+      h.vs.give_point(stellar.curves.map_to_second(u), BLS_SECOND_WORK.write)?
+    },
+    .BlsHashToFirst => {
+      let (message, domain) = h.vs.texts(a, HASH_TO_FIRST)?
+      h.vs.give_point(stellar.curves.hash_to_first(message, domain), BLS_FIRST_WORK.write)?
+    },
+    .BlsHashToSecond => {
+      let (message, domain) = h.vs.texts(a, HASH_TO_SECOND)?
+      h.vs.give_point(stellar.curves.hash_to_second(message, domain), BLS_SECOND_WORK.write)?
+    },
+    .BlsPairingCheck => {
+      let (first, second) = h.vs.pairs<stellar.curves.Element<stellar.curves.BlsBase>, stellar.curves.Two<stellar.curves.BlsBase>>(a, BLS_PAIRING)?
+      truth(stellar.curves.is_bls_pairing_one(first, second))
+    },
+    _ => {
+      let (first, second) = h.vs.pairs<stellar.curves.Element<stellar.curves.BnBase>, stellar.curves.Two<stellar.curves.BnBase>>(a, BN_PAIRING)?
+      truth(stellar.curves.is_bn_pairing_one(first, second))
+    },
+  }
+}
+
+fn Values.use_points<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, import: Import, a: [u64], work: PointWork) -> u64 fails { Fault } {
+  match import {
+    .BlsFirstIsInGroup | .BlsSecondIsInGroup => {
+      let p = vs.point<F>(a[0], .Curve)?
+      truth(vs.is_in_group(p)?)
+    },
+    .BlsFirstIsOnCurve | .BlsSecondIsOnCurve | .BnFirstIsOnCurve => {
+      let p = vs.point<F>(a[0], .Numbers)?
+      truth(vs.is_on_curve(p)?)
+    },
+    .BlsFirstAdd | .BlsSecondAdd | .BnFirstAdd => vs.add_points<F>(a, work)?,
+    .BlsFirstMul | .BlsSecondMul | .BnFirstMul => vs.mul_point<F>(a, work)?,
+    _ => vs.sum_points<F>(a, work)?,
+  }
+}

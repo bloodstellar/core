@@ -1,0 +1,48 @@
+namespace stellar.curves
+
+// The curve BLS12-381: y^2 = x^3 + 4, and y^2 = x^3 + 4 (1 + u) for the second points of pairings.
+
+/// The number that all of the curve is made from, without its sign, which is minus.
+const BLS_X: u64 = 0xd201_0000_0001_0000
+
+const BLS_TURNS: [Two<BlsBase>; 6] = turns<BlsBase>(Two { a: Element<BlsBase>.one(), b: Element<BlsBase>.one() })
+
+impl Tower for BlsBase {
+  fn shifted(x: Two<BlsBase>) -> Two<BlsBase> { Two { a: x.a.minus(x.b), b: x.a.plus(x.b) } }
+
+  fn turn(i: u64) -> Two<BlsBase> { BLS_TURNS[i].clone() }
+
+  fn with_line(f: Twelve<BlsBase>, line: Line<BlsBase>) -> Twelve<BlsBase> {
+    let first = f.a.times_two(line.rest, line.slope)
+    let last = f.b.scaled(line.y).shifted()
+    let both = f.a.plus(f.b).times_two(line.rest, line.slope.plus(line.y))
+    Twelve { a: first.plus(last.shifted()), b: both.minus(first).minus(last) }
+  }
+}
+
+fn small<P: Prime>(x: u64) -> Element<P> { Element.from_u64(x) }
+
+pub fn bls_first_b() -> Element<BlsBase> { small(4) }
+
+pub fn bls_second_b() -> Two<BlsBase> { Two { a: small(4), b: small(4) } }
+
+pub fn bls_scalar_modulus() -> [u64; 6] { BLS_SCALAR }
+
+/// If a point of the curve is one of those that pairings are made for.
+pub fn is_in_bls_group<F: Field>(p: Spot<F>) -> bool { p.times_words(BLS_SCALAR).is_infinity() }
+
+/// If the product of the pairings of all pairs of points is 1.
+pub fn is_bls_pairing_one(first: [Spot<Element<BlsBase>>], second: [Spot<Two<BlsBase>>]) -> bool {
+  let all = walks(first, second)
+  let f = walk_all(mut all, [BLS_X]).turned()
+  // three times the usual power, (x - 1)^2 (x + p) (x^2 + p^2 - 1) + 3
+  let m = first_part(f)
+  let a = m.to_bls_x().times(m.turned())
+  let b = a.to_bls_x().times(a.turned())
+  let c = b.to_bls_x().times(b.to_prime())
+  let d = c.to_bls_x().to_bls_x().times(c.to_prime().to_prime()).times(c.turned())
+  d.times(m.squared()).times(m).is_same(Twelve<BlsBase>.one())
+}
+
+/// A number after the first part of the last step, to the power of the negative number x.
+fn Twelve.to_bls_x(m: Twelve<BlsBase>) -> Twelve<BlsBase> { power(m, [BLS_X]).turned() }

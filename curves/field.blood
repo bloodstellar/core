@@ -1,0 +1,38 @@
+namespace stellar.curves
+
+/// Numbers that can be added, multiplied and divided. Everything above the prime fields only needs these.
+pub trait Field {
+  fn zero() -> Self
+  fn one() -> Self
+  fn plus(a: Self, b: Self) -> Self
+  fn minus(a: Self, b: Self) -> Self
+  fn negated(a: Self) -> Self
+  fn times(a: Self, b: Self) -> Self
+  fn squared(a: Self) -> Self
+  /// 0 has no inverse and gives 0.
+  fn inverted(a: Self) -> Self
+  /// The same number once more.
+  fn again(a: Self) -> Self
+  fn is_zero(a: Self) -> bool
+  fn is_same(a: Self, b: Self) -> bool
+}
+
+fn doubled<F: Field>(a: F) -> F { a.plus(a) }
+
+/// Multiplies a number with itself as often as the words of the exponent say, the lowest word first.
+pub fn power<F: Field>(a: F, exponent: [u64]) -> F {
+  let table: Vec<F> = [F.one()]
+  for i in 1..16u64 { table.push(table[i - 1].times(a)) }
+  let out = F.one()
+  let is_started = false
+  for i in 0..exponent.len() * 16 {
+    let at = exponent.len() * 16 - 1 - i
+    let digit = exponent[at / 16] >> at % 16 * 4 & 15
+    if is_started { for _ in 0..4 { out = out.squared() } }
+    if digit != 0 {
+      out = out.times(table[digit])
+      is_started = true
+    }
+  }
+  out
+}

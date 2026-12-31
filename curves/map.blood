@@ -1,0 +1,153 @@
+namespace stellar.curves
+
+// From any number of the field of BLS12-381 to a point of its curves, as in RFC 9380.
+
+fn first_root(a: Element<BlsBase>) -> Option<Element<BlsBase>> {
+  // the prime leaves 3 when it is divided by 4
+  let root = power(a, divided(added(BLS_BASE, [1, 0, 0, 0, 0, 0], WORDS), 4))
+  if root.squared().is_same(a) { .Some(root) } else { .None }
+}
+
+fn second_root(a: Two<BlsBase>) -> Option<Two<BlsBase>> {
+  let step = power(a, divided(BLS_BASE, 4))
+  let near = step.times(a)
+  let turn = step.times(near)
+  let one = Two<BlsBase>.one()
+  let root = if turn.is_same(one.negated()) {
+    Two { a: near.b.negated(), b: near.a }
+  } else {
+    power(turn.plus(one), divided(BLS_BASE, 2)).times(near)
+  }
+  if root.squared().is_same(a) { .Some(root) } else { .None }
+}
+
+fn is_first_odd(a: Element<BlsBase>) -> bool { a.to_words()[0] & 1 == 1 }
+
+fn is_second_odd(a: Two<BlsBase>) -> bool { is_first_odd(if a.a.is_zero() { a.b } else { a.a }) }
+
+/// The curve that numbers land on first, and a number that has no square root.
+struct Landing<F> { a: F, b: F, odd: F }
+
+/// The simplified map of Shallue, van de Woestijne and Ulas, section 6.6.2.
+fn Landing.land<F: Field>(m: Landing<F>, u: F, root: F -> Option<F>, is_odd: F -> bool) -> (F, F) {
+  let factor = m.odd.times(u.squared())
+  let sum = factor.squared().plus(factor)
+  let below = m.a.times(if sum.is_zero() { m.odd.again() } else { sum.negated() })
+  let x = m.b.times(sum.plus(F.one())).times(below.inverted())
+  let right = x.squared().plus(m.a).times(x).plus(m.b)
+  let y = F.zero()
+  if root(right) is .Some(there) {
+    y = there.again()
+  } else {
+    x = x.times(factor)
+    // one of the two always has a root
+    let other = x.squared().plus(m.a).times(x).plus(m.b)
+    if root(other) is .Some(there) { y = there.again() }
+  }
+  (x, if is_odd(y) == is_odd(u) { y } else { y.negated() })
+}
+
+fn polynomial<F: Field>(parts: [F], x: F) -> F {
+  let out = F.zero()
+  for i in 0..parts.len() { out = out.times(x).plus(parts[parts.len() - 1 - i]) }
+  out
+}
+
+/// A point of the curve that belongs to a number. It need not be in the group of the pairings.
+pub fn map_to_first(u: Element<BlsBase>) -> Spot<Element<BlsBase>> {
+  let m = Landing { a: FIRST_MAP_A, b: FIRST_MAP_B, odd: small<BlsBase>(11) }
+  let (x, y) = m.land(u, first_root, is_first_odd)
+  // where a quotient has 0 below, the network goes on with 0 and not with the point at infinity
+  .At {
+    x: polynomial(FIRST_X_ABOVE, x).times(polynomial(FIRST_X_BELOW, x).inverted()),
+    y: polynomial(FIRST_Y_ABOVE, x).times(polynomial(FIRST_Y_BELOW, x).inverted()).times(y),
+  }
+}
+
+pub fn map_to_second(u: Two<BlsBase>) -> Spot<Two<BlsBase>> {
+  let m = Landing {
+    a: Two { a: small<BlsBase>(0), b: small<BlsBase>(240) },
+    b: Two { a: small<BlsBase>(1_012), b: small<BlsBase>(1_012) },
+    odd: Two { a: small<BlsBase>(2).negated(), b: small<BlsBase>(1).negated() },
+  }
+  let (x, y) = m.land(u, second_root, is_second_odd)
+  .At {
+    x: polynomial(SECOND_X_ABOVE, x).times(polynomial(SECOND_X_BELOW, x).inverted()),
+    y: polynomial(SECOND_Y_ABOVE, x).times(polynomial(SECOND_Y_BELOW, x).inverted()).times(y),
+  }
+}
+
+/// How many bytes of a hash one number of the field is made from.
+const HASHED: u64 = 64
+
+/// Section 5.3.1 with SHA-256. The domain has up to 255 bytes.
+fn stretched(message: [u8], domain: [u8], n: u64) -> Vec<u8> {
+  let end = domain.to_vec()
+  end.push(domain.len().to_u8())
+  let h = std.crypto.Sha256.new()
+  h.update([0; 64])
+  h.update(message)
+  h.update([(n >> 8).to_u8(), n.to_u8(), 0])
+  h.update(end)
+  let first = h.finish()
+  let out: Vec<u8> = Vec.with_capacity(n)
+  let last: [u8; 32] = [0; 32]
+  for i in 1..n / 32 + 1 {
+    let h = std.crypto.Sha256.new()
+    for k in 0..32 { last[k] = last[k] ^ first[k] }
+    h.update(last)
+    h.update([i.to_u8()])
+    h.update(end)
+    last = h.finish()
+    out.push_bytes(last)
+  }
+  out
+}
+
+/// A number of 64 bytes, down to what is left of it in the field.
+fn from_hash(bytes: [u8]) -> Element<BlsBase> {
+  let high: Element<BlsBase> = Element.from_words(big_endian(bytes[0..32]))
+  let low: Element<BlsBase> = Element.from_words(big_endian(bytes[32..64]))
+  high.times(Element.from_words([0, 0, 0, 0, 1, 0])).plus(low)
+}
+
+/// A point in the group of the pairings that belongs to a message.
+pub fn hash_to_first(message: [u8], domain: [u8]) -> Spot<Element<BlsBase>> {
+  let bytes = stretched(message, domain, 2 * HASHED)
+  let one = map_to_first(from_hash(bytes[0..HASHED]))
+  let two = map_to_first(from_hash(bytes[HASHED..2 * HASHED]))
+  let sum = Point.of(one).plus(Point.of(two))
+  // 1 - x, as x is negative
+  sum.spot().times_words([BLS_X + 1, 0, 0, 0, 0, 0]).spot()
+}
+
+pub fn hash_to_second(message: [u8], domain: [u8]) -> Spot<Two<BlsBase>> {
+  let bytes = stretched(message, domain, 4 * HASHED)
+  let sum: Point<Two<BlsBase>> = Point.infinity()
+  for i in 0..2u64 {
+    let at = 2 * i * HASHED
+    let u = Two { a: from_hash(bytes[at..at + HASHED]), b: from_hash(bytes[at + HASHED..at + 2 * HASHED]) }
+    sum = sum.plus(Point.of(map_to_second(u)))
+  }
+  into_second_group(sum)
+}
+
+/// Multiplies a point by the number h of section 8.8.2, that brings all points into the group. It is
+/// (x^2 - x - 1) P + (x - 1) f(P) + f(f(2 P)), where f raises the place of a point on the first
+/// curve to the power of the prime. Appendix G.3 has it.
+fn into_second_group(p: Point<Two<BlsBase>>) -> Spot<Two<BlsBase>> {
+  let turned = bls_to_prime(p)
+  let xp = times_x(p)
+  let sum = times_x(xp.plus(turned)).plus(bls_to_prime(bls_to_prime(p.twice())))
+  sum.plus(xp.negated()).plus(turned.negated()).plus(p.negated()).spot()
+}
+
+fn times_x(p: Point<Two<BlsBase>>) -> Point<Two<BlsBase>> { p.spot().times_words([BLS_X, 0, 0, 0, 0, 0]).negated() }
+
+fn bls_to_prime(p: Point<Two<BlsBase>>) -> Point<Two<BlsBase>> {
+  Point {
+    x: p.x.turned().times(BLS_TURNS[2].inverted()),
+    y: p.y.turned().times(BLS_TURNS[3].inverted()),
+    z: p.z.turned(),
+  }
+}

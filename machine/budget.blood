@@ -16,7 +16,7 @@ const INVOKE: u64 = 13
 const PARSE: u64 = 23
 const START: u64 = 33
 // those above are never used here
-const KINDS: u64 = 43
+const KINDS: u64 = 95
 
 /// How deep a call may go into itself or into a value.
 const MOST_DEPTH: u32 = 100

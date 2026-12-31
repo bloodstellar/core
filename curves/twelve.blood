@@ -1,0 +1,125 @@
+namespace stellar.curves
+
+// The numbers that a pairing gives are polynomials in w with six coefficients from Two, where w^6
+// is a number k that depends on the curve. They are kept as two halves in v = w^2.
+
+/// What sets one curve with pairings apart from another.
+pub trait Tower {
+  /// x times k.
+  fn shifted(x: Two<Self>) -> Two<Self>
+  /// f times the line y w^a + slope w^b + rest w^c, where the three places depend on how the curve is twisted.
+  fn with_line(f: Twelve<Self>, line: Line<Self>) -> Twelve<Self>
+  /// k^(i (p - 1) / 6), which w^i is multiplied with when it is raised to the power of the prime p.
+  fn turn(i: u64) -> Two<Self>
+}
+
+struct Six<P> { a: Two<P>, b: Two<P>, c: Two<P> }
+
+impl<P: Prime + Tower> Field for Six<P> {
+  fn zero() -> Six<P> { Six { a: Two<P>.zero(), b: Two<P>.zero(), c: Two<P>.zero() } }
+
+  fn one() -> Six<P> { Six { a: Two<P>.one(), b: Two<P>.zero(), c: Two<P>.zero() } }
+
+  fn plus(x: Six<P>, y: Six<P>) -> Six<P> { Six { a: x.a.plus(y.a), b: x.b.plus(y.b), c: x.c.plus(y.c) } }
+
+  fn minus(x: Six<P>, y: Six<P>) -> Six<P> { Six { a: x.a.minus(y.a), b: x.b.minus(y.b), c: x.c.minus(y.c) } }
+
+  fn negated(x: Six<P>) -> Six<P> { Six { a: x.a.negated(), b: x.b.negated(), c: x.c.negated() } }
+
+  fn times(x: Six<P>, y: Six<P>) -> Six<P> {
+    let (a, b, c) = (x.a.times(y.a), x.b.times(y.b), x.c.times(y.c))
+    let bc = x.b.plus(x.c).times(y.b.plus(y.c)).minus(b).minus(c)
+    let ab = x.a.plus(x.b).times(y.a.plus(y.b)).minus(a).minus(b)
+    let ac = x.a.plus(x.c).times(y.a.plus(y.c)).minus(a).minus(c)
+    Six { a: a.plus(Tower.shifted<P>(bc)), b: ab.plus(Tower.shifted<P>(c)), c: ac.plus(b) }
+  }
+
+  fn squared(x: Six<P>) -> Six<P> { x.times(x) }
+
+  fn inverted(x: Six<P>) -> Six<P> {
+    let a = x.a.squared().minus(Tower.shifted<P>(x.b.times(x.c)))
+    let b = Tower.shifted<P>(x.c.squared()).minus(x.a.times(x.b))
+    let c = x.b.squared().minus(x.a.times(x.c))
+    let size = x.a.times(a).plus(Tower.shifted<P>(x.c.times(b).plus(x.b.times(c)))).inverted()
+    Six { a: a.times(size), b: b.times(size), c: c.times(size) }
+  }
+
+  fn again(x: Six<P>) -> Six<P> { x.clone() }
+
+  fn is_zero(x: Six<P>) -> bool { x.a.is_zero() && x.b.is_zero() && x.c.is_zero() }
+
+  fn is_same(x: Six<P>, y: Six<P>) -> bool { x.a.is_same(y.a) && x.b.is_same(y.b) && x.c.is_same(y.c) }
+}
+
+/// x times v.
+fn Six.shifted<P: Prime + Tower>(x: Six<P>) -> Six<P> { Six { a: Tower.shifted<P>(x.c), b: x.a.clone(), c: x.b.clone() } }
+
+/// x times (a + b v).
+fn Six.times_two<P: Prime + Tower>(x: Six<P>, a: Two<P>, b: Two<P>) -> Six<P> {
+  let (first, last) = (x.a.times(a), x.b.times(b))
+  Six {
+    a: first.plus(Tower.shifted<P>(x.c.times(b))),
+    b: x.a.plus(x.b).times(a.plus(b)).minus(first).minus(last),
+    c: x.c.times(a).plus(last),
+  }
+}
+
+fn Six.scaled<P: Prime + Tower>(x: Six<P>, by: Two<P>) -> Six<P> { Six { a: x.a.times(by), b: x.b.times(by), c: x.c.times(by) } }
+
+pub struct Twelve<P> { priv a: Six<P>, priv b: Six<P> }
+
+impl<P: Prime + Tower> Field for Twelve<P> {
+  fn zero() -> Twelve<P> { Twelve { a: Six<P>.zero(), b: Six<P>.zero() } }
+
+  fn one() -> Twelve<P> { Twelve { a: Six<P>.one(), b: Six<P>.zero() } }
+
+  fn plus(x: Twelve<P>, y: Twelve<P>) -> Twelve<P> { Twelve { a: x.a.plus(y.a), b: x.b.plus(y.b) } }
+
+  fn minus(x: Twelve<P>, y: Twelve<P>) -> Twelve<P> { Twelve { a: x.a.minus(y.a), b: x.b.minus(y.b) } }
+
+  fn negated(x: Twelve<P>) -> Twelve<P> { Twelve { a: x.a.negated(), b: x.b.negated() } }
+
+  fn times(x: Twelve<P>, y: Twelve<P>) -> Twelve<P> {
+    let (first, last) = (x.a.times(y.a), x.b.times(y.b))
+    Twelve { a: first.plus(last.shifted()), b: x.a.plus(x.b).times(y.a.plus(y.b)).minus(first).minus(last) }
+  }
+
+  fn squared(x: Twelve<P>) -> Twelve<P> {
+    let both = x.a.times(x.b)
+    let a = x.a.plus(x.b).times(x.a.plus(x.b.shifted())).minus(both).minus(both.shifted())
+    Twelve { a, b: doubled(both) }
+  }
+
+  fn inverted(x: Twelve<P>) -> Twelve<P> {
+    let size = x.a.squared().minus(x.b.squared().shifted()).inverted()
+    Twelve { a: x.a.times(size), b: x.b.times(size).negated() }
+  }
+
+  fn again(x: Twelve<P>) -> Twelve<P> { x.clone() }
+
+  fn is_zero(x: Twelve<P>) -> bool { x.a.is_zero() && x.b.is_zero() }
+
+  fn is_same(x: Twelve<P>, y: Twelve<P>) -> bool { x.a.is_same(y.a) && x.b.is_same(y.b) }
+}
+
+/// x to the power of p^6. In the last step of a pairing this is also 1 / x.
+fn Twelve.turned<P: Prime + Tower>(x: Twelve<P>) -> Twelve<P> { Twelve { a: x.a.clone(), b: x.b.negated() } }
+
+/// x to the power of the prime p.
+fn Twelve.to_prime<P: Prime + Tower>(x: Twelve<P>) -> Twelve<P> {
+  Twelve {
+    a: Six { a: x.a.a.turned(), b: x.a.b.turned().times(Tower.turn<P>(2)), c: x.a.c.turned().times(Tower.turn<P>(4)) },
+    b: Six { a: x.b.a.turned().times(Tower.turn<P>(1)), b: x.b.b.turned().times(Tower.turn<P>(3)), c: x.b.c.turned().times(Tower.turn<P>(5)) },
+  }
+}
+
+/// The first six powers of k^((p - 1) / 6).
+fn turns<P: Prime>(k: Two<P>) -> [Two<P>; 6] {
+  let (less, _) = taken(P.modulus(), [1, 0, 0, 0, 0, 0], WORDS)
+  let step = power(k, divided(less, 6))
+  let two = step.squared()
+  let three = two.times(step)
+  let four = two.squared()
+  let five = four.times(step)
+  [Two<P>.one(), step, two, three, four, five]
+}

@@ -106,17 +106,52 @@ enum Import {
   SymbolIndexInLinearMemory
   StringToBytes
   BytesToString
+  BlsFirstIsInGroup
+  BlsFirstAdd
+  BlsFirstMul
+  BlsFirstMsm
+  BlsMapToFirst
+  BlsHashToFirst
+  BlsSecondIsInGroup
+  BlsSecondAdd
+  BlsSecondMul
+  BlsSecondMsm
+  BlsMapToSecond
+  BlsHashToSecond
+  BlsPairingCheck
+  BlsScalarAdd
+  BlsScalarSub
+  BlsScalarMul
+  BlsScalarPow
+  BlsScalarInv
+  BnFirstAdd
+  BnFirstMul
+  BnPairingCheck
+  PoseidonPermutation
+  Poseidon2Permutation
+  BnFirstMsm
+  BnScalarAdd
+  BnScalarSub
+  BnScalarMul
+  BnScalarPow
+  BnScalarInv
+  BlsFirstIsOnCurve
+  BlsSecondIsOnCurve
+  BnFirstIsOnCurve
+  VerifySigMlDsa44
+  VerifySigMlDsa65
+  VerifySigMlDsa87
 }
 
 @derive(Copy)
-enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes }
+enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Points, Scalars, Poseidon, Lattice }
 
 /// A function of the host by the names that contracts know it by. `takes` has a letter for each
 /// argument: R for a plain number, V for any value, and what else there is in `fits_letter`. Contracts
 /// that were made for a version before `since` cannot call it.
 struct Function { module: str, part: Part, name: str, since: u32, takes: str, gives_raw: bool, import: Import }
 
-const FUNCTIONS: [Function; 103] = [
+const FUNCTIONS: [Function; 138] = [
   Function { module: "x", part: .Context, name: "_", since: 0, takes: "UUUU", gives_raw: false, import: .LogFromLinearMemory },
   Function { module: "x", part: .Context, name: "0", since: 0, takes: "VV", gives_raw: true, import: .ObjCmp },
   Function { module: "x", part: .Context, name: "1", since: 0, takes: ";V", gives_raw: false, import: .ContractEvent },
@@ -220,6 +255,41 @@ const FUNCTIONS: [Function; 103] = [
   Function { module: "b", part: .Bytes, name: "m", since: 0, takes: "SUU", gives_raw: false, import: .SymbolIndexInLinearMemory },
   Function { module: "b", part: .Bytes, name: "n", since: 23, takes: "9", gives_raw: false, import: .StringToBytes },
   Function { module: "b", part: .Bytes, name: "o", since: 23, takes: "8", gives_raw: false, import: .BytesToString },
+  Function { module: "c", part: .Points, name: "4", since: 22, takes: "8", gives_raw: false, import: .BlsFirstIsInGroup },
+  Function { module: "c", part: .Points, name: "5", since: 22, takes: "88", gives_raw: false, import: .BlsFirstAdd },
+  Function { module: "c", part: .Points, name: "6", since: 22, takes: "8c", gives_raw: false, import: .BlsFirstMul },
+  Function { module: "c", part: .Points, name: "7", since: 22, takes: ";;", gives_raw: false, import: .BlsFirstMsm },
+  Function { module: "c", part: .Points, name: "8", since: 22, takes: "8", gives_raw: false, import: .BlsMapToFirst },
+  Function { module: "c", part: .Points, name: "9", since: 22, takes: "88", gives_raw: false, import: .BlsHashToFirst },
+  Function { module: "c", part: .Points, name: "a", since: 22, takes: "8", gives_raw: false, import: .BlsSecondIsInGroup },
+  Function { module: "c", part: .Points, name: "b", since: 22, takes: "88", gives_raw: false, import: .BlsSecondAdd },
+  Function { module: "c", part: .Points, name: "c", since: 22, takes: "8c", gives_raw: false, import: .BlsSecondMul },
+  Function { module: "c", part: .Points, name: "d", since: 22, takes: ";;", gives_raw: false, import: .BlsSecondMsm },
+  Function { module: "c", part: .Points, name: "e", since: 22, takes: "8", gives_raw: false, import: .BlsMapToSecond },
+  Function { module: "c", part: .Points, name: "f", since: 22, takes: "88", gives_raw: false, import: .BlsHashToSecond },
+  Function { module: "c", part: .Points, name: "g", since: 22, takes: ";;", gives_raw: false, import: .BlsPairingCheck },
+  Function { module: "c", part: .Scalars, name: "h", since: 22, takes: "cc", gives_raw: false, import: .BlsScalarAdd },
+  Function { module: "c", part: .Scalars, name: "i", since: 22, takes: "cc", gives_raw: false, import: .BlsScalarSub },
+  Function { module: "c", part: .Scalars, name: "j", since: 22, takes: "cc", gives_raw: false, import: .BlsScalarMul },
+  Function { module: "c", part: .Scalars, name: "k", since: 22, takes: "cW", gives_raw: false, import: .BlsScalarPow },
+  Function { module: "c", part: .Scalars, name: "l", since: 22, takes: "c", gives_raw: false, import: .BlsScalarInv },
+  Function { module: "c", part: .Points, name: "m", since: 25, takes: "88", gives_raw: false, import: .BnFirstAdd },
+  Function { module: "c", part: .Points, name: "n", since: 25, takes: "8c", gives_raw: false, import: .BnFirstMul },
+  Function { module: "c", part: .Points, name: "o", since: 25, takes: ";;", gives_raw: false, import: .BnPairingCheck },
+  Function { module: "c", part: .Poseidon, name: "p", since: 25, takes: ";SUUUU;;", gives_raw: false, import: .PoseidonPermutation },
+  Function { module: "c", part: .Poseidon, name: "q", since: 25, takes: ";SUUUU;;", gives_raw: false, import: .Poseidon2Permutation },
+  Function { module: "c", part: .Points, name: "r", since: 26, takes: ";;", gives_raw: false, import: .BnFirstMsm },
+  Function { module: "c", part: .Scalars, name: "s", since: 26, takes: "cc", gives_raw: false, import: .BnScalarAdd },
+  Function { module: "c", part: .Scalars, name: "t", since: 26, takes: "cc", gives_raw: false, import: .BnScalarSub },
+  Function { module: "c", part: .Scalars, name: "u", since: 26, takes: "cc", gives_raw: false, import: .BnScalarMul },
+  Function { module: "c", part: .Scalars, name: "v", since: 26, takes: "cW", gives_raw: false, import: .BnScalarPow },
+  Function { module: "c", part: .Scalars, name: "w", since: 26, takes: "c", gives_raw: false, import: .BnScalarInv },
+  Function { module: "c", part: .Points, name: "x", since: 26, takes: "8", gives_raw: false, import: .BlsFirstIsOnCurve },
+  Function { module: "c", part: .Points, name: "y", since: 26, takes: "8", gives_raw: false, import: .BlsSecondIsOnCurve },
+  Function { module: "c", part: .Points, name: "z", since: 26, takes: "8", gives_raw: false, import: .BnFirstIsOnCurve },
+  Function { module: "c", part: .Lattice, name: "A", since: 30, takes: "8888", gives_raw: false, import: .VerifySigMlDsa44 },
+  Function { module: "c", part: .Lattice, name: "B", since: 30, takes: "8888", gives_raw: false, import: .VerifySigMlDsa65 },
+  Function { module: "c", part: .Lattice, name: "C", since: 30, takes: "8888", gives_raw: false, import: .VerifySigMlDsa87 },
 ]
 
 /// Where a function is in the list.

@@ -72,6 +72,10 @@ fn Host.dispatch(mut h: Host, f: Function, args: [u64], mut memory: [u8], mut fu
     .Lists => h.on_list(f.import, a, mut memory)?,
     .Ledger => h.on_ledger(f.import, a)?,
     .Bytes => h.on_bytes(f.import, a, mut memory)?,
+    .Points => h.on_points(f.import, a)?,
+    .Scalars => h.on_scalars(f.import, a)?,
+    .Poseidon => h.on_poseidon(f.import, a)?,
+    .Lattice => h.on_lattice(f.import, a)?,
   }
   let answer = result
   if !f.gives_raw {

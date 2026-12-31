@@ -45,6 +45,8 @@ struct Probe {
   // what is called one after the other, for someone who looks for a mistake
   steps: Vec<str> = []
   count: u64 = 0
+  // bytes that the contract makes objects from
+  pieces: Vec<u8> = []
 }
 
 // the types of its functions, by their arguments
@@ -210,10 +212,15 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
   section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
-  let data: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
+  let data: Vec<u8> = [2, 0, 0x41, 0, 0x0B]
   let start = d.memory(wire)
   leb(mut data, start.len())
   put(mut data, start)
+  put(mut data, [0, 0x41])
+  sleb(mut data, PIECES_AT.to_i64())
+  data.push(0x0B)
+  leb(mut data, p.pieces.len())
+  put(mut data, p.pieces)
   section(mut file, 11, data)
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")

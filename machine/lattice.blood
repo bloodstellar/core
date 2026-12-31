@@ -1,0 +1,35 @@
+namespace stellar.machine
+
+/// A kind of signatures that the network can check, with what the steps of that cost.
+struct Scheme { kind: stellar.lattice.Kind, read_key: u64, read_signature: u64, check: u64 }
+
+const SMALL_SCHEME: Scheme = Scheme { kind: stellar.lattice.ML_DSA_44, read_key: 86, read_signature: 89, check: 92 }
+const MIDDLE_SCHEME: Scheme = Scheme { kind: stellar.lattice.ML_DSA_65, read_key: 87, read_signature: 90, check: 93 }
+const LARGE_SCHEME: Scheme = Scheme { kind: stellar.lattice.ML_DSA_87, read_key: 88, read_signature: 91, check: 94 }
+
+const MOST_CONTEXT: u64 = 255
+
+fn Host.on_lattice(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  match import {
+    .VerifySigMlDsa44 => h.vs.check_signature(SMALL_SCHEME, a)?,
+    .VerifySigMlDsa65 => h.vs.check_signature(MIDDLE_SCHEME, a)?,
+    _ => h.vs.check_signature(LARGE_SCHEME, a)?,
+  }
+  VOID
+}
+
+/// Fails if a signature is not one of the key for the message and its context.
+fn Values.check_signature(mut vs: Values, s: Scheme, a: [u64]) fails { Fault } {
+  vs.b.visit(1)?
+  if vs.bytes(a[0])?.len() != s.kind.key_size() { fail UNSOUND }
+  vs.b.pay(s.read_key, 0)?
+  vs.b.visit(1)?
+  if vs.bytes(a[2])?.len() != s.kind.signature_size() { fail UNSOUND }
+  vs.b.pay(s.read_signature, 0)?
+  let .Some(signature) = stellar.lattice.Signature.read(s.kind, vs.bytes(a[2])?) else { fail UNSOUND }
+  vs.b.visit(2)?
+  let (message, context) = (vs.bytes(a[1])?.to_vec(), vs.bytes(a[3])?.to_vec())
+  if context.len() > MOST_CONTEXT { fail UNSOUND }
+  vs.b.pay(s.check, message.len() + context.len())?
+  if !stellar.lattice.Key.read(s.kind, vs.bytes(a[0])?).accepts(message, context, signature) { fail UNSOUND }
+}

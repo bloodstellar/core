@@ -1,0 +1,186 @@
+namespace stellar.curves
+
+/// A prime and what follows from it. Its highest bit in the last word is never set.
+pub trait Prime {
+  /// How many words its numbers take.
+  fn size() -> u64
+  fn modulus() -> [u64; 6]
+  /// The lowest word of -1 divided by the prime.
+  fn factor() -> u64
+  /// 2^(64 size), which stands for 1.
+  fn one() -> [u64; 6]
+  /// 2^(128 size), which brings numbers into the form that they are multiplied in.
+  fn lift() -> [u64; 6]
+}
+
+/// The field that the points of BLS12-381 are in.
+@derive(Copy)
+pub struct BlsBase {}
+
+/// The field that points of BLS12-381 are multiplied with.
+@derive(Copy)
+pub struct BlsScalar {}
+
+/// The field that the points of BN254 are in.
+@derive(Copy)
+pub struct BnBase {}
+
+/// The field that points of BN254 are multiplied with.
+@derive(Copy)
+pub struct BnScalar {}
+
+const BLS_BASE: [u64; 6] = hex("1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab")
+const BLS_BASE_FACTOR: u64 = factor_of(BLS_BASE)
+const BLS_BASE_ONE: [u64; 6] = power_of_two(BLS_BASE, 384)
+const BLS_BASE_LIFT: [u64; 6] = power_of_two(BLS_BASE, 768)
+const BLS_SCALAR: [u64; 6] = hex("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+const BLS_SCALAR_FACTOR: u64 = factor_of(BLS_SCALAR)
+const BLS_SCALAR_ONE: [u64; 6] = power_of_two(BLS_SCALAR, 256)
+const BLS_SCALAR_LIFT: [u64; 6] = power_of_two(BLS_SCALAR, 512)
+const BN_BASE: [u64; 6] = hex("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47")
+const BN_BASE_FACTOR: u64 = factor_of(BN_BASE)
+const BN_BASE_ONE: [u64; 6] = power_of_two(BN_BASE, 256)
+const BN_BASE_LIFT: [u64; 6] = power_of_two(BN_BASE, 512)
+const BN_SCALAR: [u64; 6] = hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")
+const BN_SCALAR_FACTOR: u64 = factor_of(BN_SCALAR)
+const BN_SCALAR_ONE: [u64; 6] = power_of_two(BN_SCALAR, 256)
+const BN_SCALAR_LIFT: [u64; 6] = power_of_two(BN_SCALAR, 512)
+
+impl Prime for BlsBase {
+  fn size() -> u64 { 6 }
+  fn modulus() -> [u64; 6] { BLS_BASE }
+  fn factor() -> u64 { BLS_BASE_FACTOR }
+  fn one() -> [u64; 6] { BLS_BASE_ONE }
+  fn lift() -> [u64; 6] { BLS_BASE_LIFT }
+}
+
+impl Prime for BlsScalar {
+  fn size() -> u64 { 4 }
+  fn modulus() -> [u64; 6] { BLS_SCALAR }
+  fn factor() -> u64 { BLS_SCALAR_FACTOR }
+  fn one() -> [u64; 6] { BLS_SCALAR_ONE }
+  fn lift() -> [u64; 6] { BLS_SCALAR_LIFT }
+}
+
+impl Prime for BnBase {
+  fn size() -> u64 { 4 }
+  fn modulus() -> [u64; 6] { BN_BASE }
+  fn factor() -> u64 { BN_BASE_FACTOR }
+  fn one() -> [u64; 6] { BN_BASE_ONE }
+  fn lift() -> [u64; 6] { BN_BASE_LIFT }
+}
+
+impl Prime for BnScalar {
+  fn size() -> u64 { 4 }
+  fn modulus() -> [u64; 6] { BN_SCALAR }
+  fn factor() -> u64 { BN_SCALAR_FACTOR }
+  fn one() -> [u64; 6] { BN_SCALAR_ONE }
+  fn lift() -> [u64; 6] { BN_SCALAR_LIFT }
+}
+
+/// Each step makes twice as many of the lower bits right.
+@overflow(wrap)
+fn factor_of(modulus: [u64; 6]) -> u64 {
+  let inverse: u64 = 1
+  for _ in 0..6 { inverse = inverse * (2 - modulus[0] * inverse) }
+  0 - inverse
+}
+
+fn power_of_two(modulus: [u64; 6], bits: u64) -> [u64; 6] {
+  let out: [u64; 6] = [1, 0, 0, 0, 0, 0]
+  for _ in 0..bits { out = reduced(added(out, out, WORDS), modulus, WORDS) }
+  out
+}
+
+/// A number below a prime, times 2^(64 size), so that products need no division.
+@derive(Copy)
+pub struct Element<P> { priv words: [u64; 6] }
+
+impl<P: Prime> Field for Element<P> {
+  fn zero() -> Element<P> { Element { words: [0; 6] } }
+
+  fn one() -> Element<P> { Element { words: P.one() } }
+
+  fn plus(a: Element<P>, b: Element<P>) -> Element<P> {
+    Element { words: reduced(added(a.words, b.words, P.size()), P.modulus(), P.size()) }
+  }
+
+  fn minus(a: Element<P>, b: Element<P>) -> Element<P> {
+    let (out, borrow) = taken(a.words, b.words, P.size())
+    Element { words: if borrow == 0 { out } else { added(out, P.modulus(), P.size()) } }
+  }
+
+  fn negated(a: Element<P>) -> Element<P> { Element<P>.zero().minus(a) }
+
+  fn times(a: Element<P>, b: Element<P>) -> Element<P> {
+    Element { words: product(a.words, b.words, P.modulus(), P.factor(), P.size()) }
+  }
+
+  fn squared(a: Element<P>) -> Element<P> { a.times(a) }
+
+  fn inverted(a: Element<P>) -> Element<P> {
+    let (exponent, _) = taken(P.modulus(), [2, 0, 0, 0, 0, 0], WORDS)
+    power(a, exponent)
+  }
+
+  fn again(x: Element<P>) -> Element<P> { x }
+
+  fn is_zero(a: Element<P>) -> bool { a.words == [0; 6] }
+
+  fn is_same(a: Element<P>, b: Element<P>) -> bool { a.words == b.words }
+}
+
+/// a * b / 2^(64 n) for a modulus that leaves the highest bit free, so that no carry is lost.
+@inline(always)
+@overflow(wrap)
+fn product(a: [u64; 6], b: [u64; 6], modulus: [u64; 6], factor: u64, n: u64) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  for i in 0..n {
+    let (first, carry) = mixed(out[0], a[0], b[i], 0)
+    let m = first * factor
+    let (_, other) = mixed(first, m, modulus[0], 0)
+    for j in 1..n {
+      let (sum, more) = mixed(out[j], a[j], b[i], carry)
+      carry = more
+      let (low, next) = mixed(sum, m, modulus[j], other)
+      out[j - 1] = low
+      other = next
+    }
+    out[n - 1] = carry + other
+  }
+  reduced(out, modulus, n)
+}
+
+/// The remainder of any number that fits into the words of the field.
+pub fn Element.from_words<P: Prime>(words: [u64; 6]) -> Element<P> {
+  let (rest, n) = (words, P.size())
+  while true {
+    let (less, borrow) = taken(rest, P.modulus(), n)
+    if borrow == 1 { break }
+    rest = less
+  }
+  Element { words: product(rest, P.lift(), P.modulus(), P.factor(), n) }
+}
+
+pub fn Element.from_u64<P: Prime>(x: u64) -> Element<P> { Element.from_words([x, 0, 0, 0, 0, 0]) }
+
+pub fn Element.to_words<P: Prime>(a: Element<P>) -> [u64; 6] { product(a.words, [1, 0, 0, 0, 0, 0], P.modulus(), P.factor(), P.size()) }
+
+/// Reads a number with its highest byte first. There is none if it is not below the prime.
+pub fn Element.from_bytes<P: Prime>(bytes: [u8]) -> Option<Element<P>> {
+  let words = big_endian(bytes)
+  let (_, borrow) = taken(words, P.modulus(), P.size())
+  if borrow == 0 { .None } else { .Some(Element.from_words(words)) }
+}
+
+/// Writes a number with its highest byte first.
+pub fn Element.write<P: Prime>(a: Element<P>, mut out: Vec<u8>) {
+  let words = a.to_words()
+  for i in 0..P.size() { for k in 0..8u64 { out.push((words[P.size() - 1 - i] >> 56 - 8 * k).to_u8()) } }
+}
+
+fn big_endian(bytes: [u8]) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  for i in 0..bytes.len() { out[i / 8] = out[i / 8] | bytes[bytes.len() - 1 - i].to_u64() << i % 8 * 8 }
+  out
+}

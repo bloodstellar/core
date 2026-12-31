@@ -1,0 +1,85 @@
+namespace stellar.machine
+
+fn rich() -> Budget {
+  Budget { work_prices: Vec.filled(KINDS, Price { base: 1 }), memory_prices: Vec.filled(KINDS, Price {}), most_work: std.u64.MAX, most_memory: std.u64.MAX }
+}
+
+/// The generator that the authors of Poseidon take their constants from.
+struct Grain { bits: Vec<u64> }
+
+const GRAIN_BITS: u64 = 80
+const FIELD_BITS: u64 = 254
+
+fn Grain.new(size: u64, outer: u64, inner: u64) -> Grain {
+  let g = Grain { bits: [] }
+  for (value, n) in [(1u64, 2u64), (0, 4), (FIELD_BITS, 12), (size, 12), (outer, 10), (inner, 10), (0x3fff_ffff, 30)] {
+    for i in 0..n { g.bits.push(value >> n - 1 - i & 1) }
+  }
+  for _ in 0..2 * GRAIN_BITS { let _ = g.step() }
+  g
+}
+
+fn Grain.step(mut g: Grain) -> u64 {
+  let at = g.bits.len() - GRAIN_BITS
+  let bit: u64 = 0
+  for i in [62u64, 51, 38, 23, 13, 0] { bit = bit ^ g.bits[at + i] }
+  g.bits.push(bit)
+  bit
+}
+
+fn Grain.number(mut g: Grain) -> [u64; 6] {
+  let out: [u64; 6] = [0; 6]
+  for i in 0..FIELD_BITS {
+    let is_used = false
+    while !is_used {
+      is_used = g.step() == 1
+      let bit = g.step()
+      let at = FIELD_BITS - 1 - i
+      if is_used { out[at / 64] = out[at / 64] | bit << at % 64 }
+    }
+  }
+  out
+}
+
+fn is_below(a: [u64; 6], b: [u64; 6]) -> bool {
+  for i in 0..6u64 { if a[5 - i] != b[5 - i] { return a[5 - i] < b[5 - i] } }
+  false
+}
+
+/// The next number below the prime. Larger ones are left out.
+fn Grain.constant(mut g: Grain) -> stellar.curves.Element<stellar.curves.BnScalar> {
+  let words = g.number()
+  while !is_below(words, stellar.curves.bn_scalar_modulus()) { words = g.number() }
+  stellar.curves.Element.from_words(words)
+}
+
+fn small_numbers(numbers: [u64]) -> Vec<stellar.curves.Element<stellar.curves.BnScalar>> { [stellar.curves.Element.from_u64(x) for x in numbers] }
+
+test "Poseidon gives the known answer for 1 and 2" {
+  let g = Grain.new(3, 8, 57)
+  let constants = [[g.constant() for _ in 0..3] for _ in 0..65]
+  let points: Vec<stellar.curves.Element<stellar.curves.BnScalar>> = [stellar.curves.Element.from_words(g.number()) for _ in 0..6]
+  let table = [[points[i].plus(points[3 + k]).inverted() for k in 0..3u64] for i in 0..3u64]
+  let s = Sponge { state: small_numbers([0, 1, 2]), mixer: .Table(table), constants, outer: 4, inner: 57 }
+  s.run(mut rich(), BN_SCALAR_WORK)?
+  // the first number is what circomlib gives for the hash of 1 and 2
+  assert s.state[0].to_words() == [0x9e19_607a_4417_189a, 0x2a36_17f2_7432_4551, 0x3df6_4c6b_9662_e9cf, 0x115c_c0f5_e7d6_9041, 0, 0]
+}
+
+test "the second version of Poseidon gives the known answer" {
+  let g = Grain.new(3, 8, 56)
+  let constants = [[g.constant() for _ in 0..if round < 4 || round >= 60 { 3u64 } else { 1 }] for round in 0..64u64]
+  let s = Sponge { state: small_numbers([0, 1, 2]), mixer: .Diagonal(small_numbers([1, 1, 2])), constants, outer: 4, inner: 56 }
+  s.run(mut rich(), BN_SCALAR_WORK)?
+  assert s.state[0].to_words() == [0x47f7_6005_4f4a_3033, 0x8134_334d_a98e_a4f8, 0xbcb1_929a_8265_0f32, 0x0bb6_1d24_daca_55ee, 0, 0]
+}
+
+test "four numbers are mixed by the rows of the known table" {
+  let rows: [[u64; 4]; 4] = [[5, 7, 1, 3], [4, 6, 1, 1], [1, 3, 5, 7], [1, 1, 4, 6]]
+  for k in 0..4u64 {
+    let state = small_numbers([0, 0, 0, 0])
+    state[k] = stellar.curves.Element.one()
+    mix_outer(mut state, mut rich(), BN_SCALAR_WORK)?
+    for i in 0..4u64 { assert state[i].to_words()[0] == rows[i][k] }
+  }
+}

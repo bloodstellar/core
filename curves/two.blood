@@ -1,0 +1,66 @@
+namespace stellar.curves
+
+/// a + b u, where u squared is -1.
+pub struct Two<P> { pub a: Element<P>, pub b: Element<P> }
+
+impl<P: Prime> Field for Two<P> {
+  fn zero() -> Two<P> { Two { a: Element<P>.zero(), b: Element<P>.zero() } }
+
+  fn one() -> Two<P> { Two { a: Element<P>.one(), b: Element<P>.zero() } }
+
+  fn plus(x: Two<P>, y: Two<P>) -> Two<P> { Two { a: x.a.plus(y.a), b: x.b.plus(y.b) } }
+
+  fn minus(x: Two<P>, y: Two<P>) -> Two<P> { Two { a: x.a.minus(y.a), b: x.b.minus(y.b) } }
+
+  fn negated(x: Two<P>) -> Two<P> { Two { a: x.a.negated(), b: x.b.negated() } }
+
+  fn times(x: Two<P>, y: Two<P>) -> Two<P> {
+    let (first, last) = (x.a.times(y.a), x.b.times(y.b))
+    Two { a: first.minus(last), b: x.a.plus(x.b).times(y.a.plus(y.b)).minus(first).minus(last) }
+  }
+
+  fn squared(x: Two<P>) -> Two<P> { Two { a: x.a.plus(x.b).times(x.a.minus(x.b)), b: doubled(x.a.times(x.b)) } }
+
+  fn inverted(x: Two<P>) -> Two<P> {
+    let size = x.a.squared().plus(x.b.squared()).inverted()
+    Two { a: x.a.times(size), b: x.b.times(size).negated() }
+  }
+
+  fn again(x: Two<P>) -> Two<P> { Two { a: x.a, b: x.b } }
+
+  fn is_zero(x: Two<P>) -> bool { x.a.is_zero() && x.b.is_zero() }
+
+  fn is_same(x: Two<P>, y: Two<P>) -> bool { x.a.is_same(y.a) && x.b.is_same(y.b) }
+}
+
+/// A coordinate as the network writes it: the highest byte first, and the part with u before the other.
+pub trait Written {
+  /// There is none if a number is not below the prime.
+  fn from_wire(bytes: [u8]) -> Option<Self>
+
+  fn to_wire(x: Self, mut out: Vec<u8>)
+}
+
+impl<P: Prime> Written for Element<P> {
+  fn from_wire(bytes: [u8]) -> Option<Element<P>> { Element.from_bytes<P>(bytes) }
+
+  fn to_wire(x: Element<P>, mut out: Vec<u8>) { x.write(mut out) }
+}
+
+impl<P: Prime> Written for Two<P> {
+  fn from_wire(bytes: [u8]) -> Option<Two<P>> {
+    let half = bytes.len() / 2
+    let .Some(b) = Element.from_bytes<P>(bytes[0..half]) else { return .None }
+    let .Some(a) = Element.from_bytes<P>(bytes[half..bytes.len()]) else { return .None }
+    .Some(Two { a, b })
+  }
+
+  fn to_wire(x: Two<P>, mut out: Vec<u8>) {
+    x.b.write(mut out)
+    x.a.write(mut out)
+  }
+}
+
+fn Two.turned<P: Prime>(x: Two<P>) -> Two<P> { Two { a: x.a, b: x.b.negated() } }
+
+fn Two.scaled<P: Prime>(x: Two<P>, by: Element<P>) -> Two<P> { Two { a: x.a.times(by), b: x.b.times(by) } }

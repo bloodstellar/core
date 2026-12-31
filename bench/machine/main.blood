@@ -70,7 +70,7 @@ fn try_case(mut t: Tally, room: u64, net: Network, seed: u64) needs { stellar.ap
     if free.instructions == 0 { return }
     if i % 2 == 0 { c.allow(std.num.min(d.below(free.instructions), std.u32.MAX.to_u64()).to_u32()) } else { c.terms.settings.compute.tx_memory_limit = std.num.min(d.below(free.memory.saturating_add(1)), std.u32.MAX.to_u64()).to_u32() }
     if compare(mut t, room, shop, c, "$seed with less, try $i, memory ${c.terms.settings.compute.tx_memory_limit}").is_none() { return }
-    c.allow(8_000_000)
+    c.allow(c.most_work)
     c.terms.settings.compute.tx_memory_limit = net.terms.settings.compute.tx_memory_limit
   }
 }
@@ -131,7 +131,7 @@ fn end_of(ran: stellar.apply.Ran) -> str {
   }
 }
 
-const KINDS: u64 = 86
+const KINDS: u64 = 95
 
 /// Finds out which kinds of work the machines count differently, by giving all others for free.
 fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {

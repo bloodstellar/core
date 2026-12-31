@@ -1,0 +1,209 @@
+namespace stellar.machine
+
+// the only power that the network knows for both fields, and its bits
+const POWER: u64 = 5
+const POWER_BITS: u64 = 3
+const SCALAR: u64 = 32
+// a scalar, or an error in its place
+const SCALAR_OUTCOME: u64 = 48
+const VALUE_OUTCOME: u64 = 24
+const MOST_ROUNDS: u64 = 0xffff_ffff
+
+/// What mixes the numbers in every round: all rows of a table, or what the short way of the second
+/// version adds to the numbers in the middle rounds.
+enum Mixer<P> {
+  Table(Vec<Vec<stellar.curves.Element<P>>>)
+  Diagonal(Vec<stellar.curves.Element<P>>)
+}
+
+/// A list of numbers that is mixed again and again.
+struct Sponge<P> {
+  state: Vec<stellar.curves.Element<P>>
+  mixer: Mixer<P>
+  constants: Vec<Vec<stellar.curves.Element<P>>>
+  // half of the rounds with a power for every number, and all rounds in the middle
+  outer: u64
+  inner: u64
+}
+
+fn Host.on_poseidon(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  if h.vs.order_name(a[1], b"BLS12_381")? is .Equal { return h.vs.permute<stellar.curves.BlsScalar>(import, a, BLS_SCALAR_WORK)? }
+  if h.vs.order_name(a[1], b"BN254")? is .Equal { return h.vs.permute<stellar.curves.BnScalar>(import, a, BN_SCALAR_WORK)? }
+  fail UNSOUND
+}
+
+fn Values.permute<P: stellar.curves.Prime>(mut vs: Values, import: Import, a: [u64], work: ScalarWork) -> u64 fails { Fault } {
+  let input = vs.scalars<P>(a[0], work)?
+  let mixer: Mixer<P> = if import == .PoseidonPermutation { .Table(vs.scalar_rows<P>(a[6], work)?) } else { .Diagonal(vs.scalars<P>(a[6], work)?) }
+  let constants = vs.scalar_rows<P>(a[7], work)?
+  let (n, outer, inner) = (index(a[2]), index(a[4]), index(a[5]))
+  let size = match mixer { .Table(rows) => rows.len(), .Diagonal(items) => items.len() }
+  if index(a[3]) != POWER || size != n || outer % 2 != 0 { fail UNSOUND }
+  if outer + inner > MOST_ROUNDS { fail TOO_LARGE }
+  if constants.len() != outer + inner || input.len() != n { fail UNSOUND }
+  vs.b.pay_list(LIST, SCALAR, n)?
+  let s = Sponge { state: move input, mixer: move mixer, constants: move constants, outer: outer / 2, inner }
+  s.run(mut vs.b, work)?
+  vs.b.pay_list(OUTCOME_LIST, VALUE_OUTCOME, n)?
+  let list: Vec<u64> = Vec.with_capacity(n)
+  for x in s.state { list.push(vs.give_scalar(x, work)?) }
+  vs.add_list(move list)?
+}
+
+fn Values.scalars<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarWork) -> Vec<stellar.curves.Element<P>> fails { Fault } {
+  vs.b.visit(1)?
+  let list = vs.list(v)?.to_owned()
+  vs.b.pay_list(LIST, SCALAR, list.len())?
+  let out: Vec<stellar.curves.Element<P>> = Vec.with_capacity(list.len())
+  for item in list {
+    if !fits_letter(item, 'c') { fail UNSOUND }
+    out.push(vs.scalar<P>(item, work)?)
+  }
+  out
+}
+
+fn Values.scalar_rows<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarWork) -> Vec<Vec<stellar.curves.Element<P>>> fails { Fault } {
+  vs.b.visit(1)?
+  let list = vs.list(v)?.to_owned()
+  vs.b.pay_list(LIST, LIST, list.len())?
+  let out: Vec<Vec<stellar.curves.Element<P>>> = Vec.with_capacity(list.len())
+  for item in list {
+    if type_of(item) != VEC_OBJECT { fail UNSOUND }
+    out.push(vs.scalars<P>(item, work)?)
+  }
+  out
+}
+
+fn Budget.plus<P: stellar.curves.Prime>(mut b: Budget, x: stellar.curves.Element<P>, y: stellar.curves.Element<P>, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  b.pay(work.sum, 0)?
+  x.plus(y)
+}
+
+fn Budget.twice<P: stellar.curves.Prime>(mut b: Budget, x: stellar.curves.Element<P>, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  b.pay(COPY, SCALAR)?
+  b.plus(x, x, work)?
+}
+
+fn Budget.times<P: stellar.curves.Prime>(mut b: Budget, x: stellar.curves.Element<P>, y: stellar.curves.Element<P>, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  b.pay(work.product, 0)?
+  x.times(y)
+}
+
+fn Budget.power<P: stellar.curves.Prime>(mut b: Budget, x: stellar.curves.Element<P>, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  b.pay(work.power, POWER_BITS)?
+  stellar.curves.power(x, [POWER])
+}
+
+fn Sponge.run<P: stellar.curves.Prime>(mut s: Sponge<P>, mut b: Budget, work: ScalarWork) fails { Fault } {
+  if s.mixer is .Diagonal(_) { s.mix(mut b, work, true)? }
+  for round in 0..s.constants.len() {
+    let is_full = round < s.outer || round >= s.outer + s.inner
+    s.add_constants(mut b, work, round, is_full)?
+    if is_full {
+      b.pay_list(OUTCOME_LIST, SCALAR_OUTCOME, s.state.len())?
+      for i in 0..s.state.len() { s.state[i] = b.power(s.state[i], work)? }
+    } else {
+      if s.state.is_empty() { fail NO_INDEX }
+      s.state[0] = b.power(s.state[0], work)?
+    }
+    s.mix(mut b, work, is_full)?
+  }
+}
+
+fn Sponge.add_constants<P: stellar.curves.Prime>(mut s: Sponge<P>, mut b: Budget, work: ScalarWork, round: u64, is_full: bool) fails { Fault } {
+  let n = s.state.len()
+  if !is_full && s.mixer is .Diagonal(_) {
+    if s.constants[round].is_empty() { fail NO_INDEX }
+    s.state[0] = b.plus(s.state[0], s.constants[round][0], work)?
+    return
+  }
+  if s.constants[round].len() != n { fail UNSOUND }
+  b.pay_list(OUTCOME_LIST, SCALAR_OUTCOME, n)?
+  for i in 0..n {
+    b.pay(COPY, SCALAR)?
+    s.state[i] = b.plus(s.state[i], s.constants[round][i], work)?
+  }
+}
+
+fn Sponge.mix<P: stellar.curves.Prime>(mut s: Sponge<P>, mut b: Budget, work: ScalarWork, is_full: bool) fails { Fault } {
+  let n = s.state.len()
+  match s.mixer {
+    .Table(rows) => {
+      b.pay_list(LIST, SCALAR, n)?
+      let out: Vec<stellar.curves.Element<P>> = Vec.with_capacity(n)
+      for row in rows {
+        if row.len() != n { fail UNSOUND }
+        let sum = stellar.curves.Element<P>.zero()
+        for i in 0..n {
+          let product = b.times(row[i], s.state[i], work)?
+          sum = b.plus(sum, product, work)?
+        }
+        out.push(sum)
+      }
+      s.state = move out
+    },
+    .Diagonal(items) => {
+      if is_full { return mix_outer(mut s.state, mut b, work)? }
+      mix_inner(mut s.state, items, mut b, work)?
+    },
+  }
+}
+
+/// Adds the sum of all numbers to each of them.
+fn mix_outer<P: stellar.curves.Prime>(mut state: Vec<stellar.curves.Element<P>>, mut b: Budget, work: ScalarWork) fails { Fault } {
+  let n = state.len()
+  if n == 2 || n == 3 {
+    let sum = b.total(state, work)?
+    for i in 0..n { state[i] = b.plus(state[i], sum, work)? }
+    return
+  }
+  if n == 0 || n % 4 != 0 || n > 24 { fail UNSOUND }
+  for i in 0..n / 4 { mix_four(mut state, 4 * i, mut b, work)? }
+  if n == 4 { return }
+  b.pay_list(LIST, SCALAR, 4)?
+  let sums: Vec<stellar.curves.Element<P>> = Vec.with_capacity(4)
+  for k in 0..4u64 {
+    let sum = state[k]
+    for j in 1..n / 4 { sum = b.plus(sum, state[4 * j + k], work)? }
+    sums.push(sum)
+  }
+  for i in 0..n { state[i] = b.plus(state[i], sums[i % 4], work)? }
+}
+
+fn Budget.total<P: stellar.curves.Prime>(mut b: Budget, items: Vec<stellar.curves.Element<P>>, work: ScalarWork) -> stellar.curves.Element<P> fails { Fault } {
+  let sum = items[0]
+  for i in 1..items.len() { sum = b.plus(sum, items[i], work)? }
+  sum
+}
+
+/// Multiplies four numbers with the rows 5 7 1 3, 4 6 1 1, 1 3 5 7 and 1 1 4 6, in the order in which
+/// the network pays for it.
+fn mix_four<P: stellar.curves.Prime>(mut state: Vec<stellar.curves.Element<P>>, at: u64, mut b: Budget, work: ScalarWork) fails { Fault } {
+  let first = b.plus(state[at], state[at + 1], work)?
+  let last = b.plus(state[at + 2], state[at + 3], work)?
+  let c = b.twice(state[at + 1], work)?
+  c = b.plus(c, last, work)?
+  let d = b.twice(state[at + 3], work)?
+  d = b.plus(d, first, work)?
+  let e = b.twice(last, work)?
+  e = b.twice(e, work)?
+  e = b.plus(e, d, work)?
+  let f = b.twice(first, work)?
+  f = b.twice(f, work)?
+  f = b.plus(f, c, work)?
+  state[at] = b.plus(d, f, work)?
+  state[at + 1] = f
+  state[at + 2] = b.plus(c, e, work)?
+  state[at + 3] = e
+}
+
+/// Adds the sum of all numbers to a multiple of each of them.
+fn mix_inner<P: stellar.curves.Prime>(mut state: Vec<stellar.curves.Element<P>>, diagonal: Vec<stellar.curves.Element<P>>, mut b: Budget, work: ScalarWork) fails { Fault } {
+  let n = state.len()
+  let sum = b.total(state, work)?
+  for i in 0..n {
+    // for two and three numbers the network goes by the sizes that everyone uses, and not by what it is given
+    let part = if n > 3 { b.times(state[i], diagonal[i], work)? } else if i + 1 == n { b.twice(state[i], work)? } else { state[i] }
+    state[i] = b.plus(part, sum, work)?
+  }
+}

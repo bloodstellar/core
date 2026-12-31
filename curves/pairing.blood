@@ -1,0 +1,70 @@
+namespace stellar.curves
+
+// A pairing takes a point P with coordinates in the prime field and a point Q on another curve
+// with coordinates in Two. It walks from Q to a large multiple of Q, and multiplies what the lines
+// that it draws on this way are at P. Factors in Two that all of a line has do not matter, as the
+// last step makes them 1.
+
+/// A line through points of the second curve, at the place where the first point is.
+pub struct Line<P> { y: Two<P>, slope: Two<P>, rest: Two<P> }
+
+/// How far the walk is for one pair of points.
+struct Walk<P> { x: Element<P>, y: Element<P>, start: (Two<P>, Two<P>), at: Point<Two<P>> }
+
+/// Pairs with a point at infinity give 1, so they need no walk.
+fn walks<P: Prime + Tower>(first: [Spot<Element<P>>], second: [Spot<Two<P>>]) -> Vec<Walk<P>> {
+  let out: Vec<Walk<P>> = Vec.with_capacity(first.len())
+  for i in 0..first.len() {
+    if first[i] is .At { x, y } && second[i] is .At { x: a, y: b } {
+      out.push(Walk { x, y, start: (a.clone(), b.clone()), at: Point.of(second[i]) })
+    }
+  }
+  out
+}
+
+fn Walk.turn_line<P: Prime + Tower>(w: Walk<P>, y: Two<P>, slope: Two<P>, move rest: Two<P>) -> Line<P> {
+  Line { y: y.scaled(w.y), slope: slope.scaled(w.x).negated(), rest }
+}
+
+fn Walk.double<P: Prime + Tower>(mut w: Walk<P>, f: Twelve<P>) -> Twelve<P> {
+  let (xx, yy, zz) = (w.at.x.squared(), w.at.y.squared(), w.at.z.squared())
+  let slope = doubled(xx).plus(xx)
+  let next = w.at.twice()
+  let line = w.turn_line(next.z.times(zz), slope.times(zz), slope.times(w.at.x).minus(doubled(yy)))
+  w.at = move next
+  Tower.with_line<P>(f, line)
+}
+
+fn Walk.add<P: Prime + Tower>(mut w: Walk<P>, to: (Two<P>, Two<P>), f: Twelve<P>) -> Twelve<P> {
+  let zz = w.at.z.squared()
+  let h = to.0.times(zz).minus(w.at.x)
+  let slope = to.1.times(zz).times(w.at.z).minus(w.at.y)
+  let z = w.at.z.times(h)
+  let line = w.turn_line(z, slope, slope.times(to.0).minus(to.1.times(z)))
+  w.at = w.at.plus(Point.of(Spot.At { x: to.0.clone(), y: to.1.clone() }))
+  Tower.with_line<P>(f, line)
+}
+
+/// Walks to `count` times each of the second points.
+fn walk_all<P: Prime + Tower>(mut all: Vec<Walk<P>>, count: [u64]) -> Twelve<P> {
+  let f = Twelve<P>.one()
+  let bits = count.len() * 64
+  while !is_bit_set(count, bits - 1) { bits -= 1 }
+  for i in 1..bits {
+    f = f.squared()
+    for k in 0..all.len() {
+      f = all[k].double(f)
+      if is_bit_set(count, bits - 1 - i) {
+        let start = all[k].start.clone()
+        f = all[k].add(start, f)
+      }
+    }
+  }
+  f
+}
+
+/// The first part of the last step, x^((p^6 - 1) (p^2 + 1)). After it, dividing is only turning.
+fn first_part<P: Prime + Tower>(f: Twelve<P>) -> Twelve<P> {
+  let x = f.turned().times(f.inverted())
+  x.to_prime().to_prime().times(x)
+}
