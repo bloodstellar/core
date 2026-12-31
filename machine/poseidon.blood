@@ -52,8 +52,8 @@ fn Values.permute<P: stellar.curves.Prime>(mut vs: Values, import: Import, a: [u
 
 fn Values.scalars<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarWork) -> Vec<stellar.curves.Element<P>> fails { Fault } {
   vs.b.visit(1)?
+  vs.b.pay_list(LIST, SCALAR, vs.list(v)?.len())?
   let list = vs.list(v)?.to_owned()
-  vs.b.pay_list(LIST, SCALAR, list.len())?
   let out: Vec<stellar.curves.Element<P>> = Vec.with_capacity(list.len())
   for item in list {
     if !fits_letter(item, 'c') { fail BAD_PROOF }
@@ -64,8 +64,8 @@ fn Values.scalars<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarW
 
 fn Values.scalar_rows<P: stellar.curves.Prime>(mut vs: Values, v: u64, work: ScalarWork) -> Vec<Vec<stellar.curves.Element<P>>> fails { Fault } {
   vs.b.visit(1)?
+  vs.b.pay_list(LIST, LIST, vs.list(v)?.len())?
   let list = vs.list(v)?.to_owned()
-  vs.b.pay_list(LIST, LIST, list.len())?
   let out: Vec<Vec<stellar.curves.Element<P>>> = Vec.with_capacity(list.len())
   for item in list {
     if type_of(item) != VEC_OBJECT { fail BAD_PROOF }

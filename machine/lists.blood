@@ -11,6 +11,12 @@ fn Values.add_list(mut vs: Values, move list: Vec<u64>) -> u64 fails { Fault } {
   vs.add(VEC_OBJECT, .List(move list))?
 }
 
+/// Copies the list behind a value, after it has been paid for the `n` items that the new list will have.
+fn Values.copied_list(mut vs: Values, v: u64, n: u64) -> Vec<u64> fails { Fault } {
+  vs.b.pay_list(LIST, HANDLE, n)?
+  vs.list(v)?.to_owned()
+}
+
 fn number(n: u64) -> u64 { n << HALF | U32 }
 
 fn index(v: u64) -> u64 { v >> HALF }
@@ -38,57 +44,71 @@ fn Host.on_list(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64 
     },
     _ => {},
   }
-  let list = h.vs.list(a[0])?.to_owned()
-  match import {
+  // a contract can ask for this again and again, so nothing gets copied before it is paid for
+  let list: Vec<u64> = match import {
     .VecFirstIndexOf => {
       h.vs.b.pay(COPY, HANDLE * n)?
-      for i in 0..n { if h.vs.order(a[1], list[i])? is .Equal { return number(i) } }
+      for i in 0..n { if h.vs.order(a[1], h.vs.item(index_of(a[0]), i))? is .Equal { return number(i) } }
       return VOID
     },
     .VecLastIndexOf => {
       h.vs.b.pay(COPY, HANDLE * n)?
-      for i in 0..n { if h.vs.order(a[1], list[n - 1 - i])? is .Equal { return number(n - 1 - i) } }
+      for i in 0..n { if h.vs.order(a[1], h.vs.item(index_of(a[0]), n - 1 - i))? is .Equal { return number(n - 1 - i) } }
       return VOID
     },
-    .VecBinarySearch => { return h.vs.search(list, a[1])? },
+    .VecBinarySearch => { return h.vs.search(a[0], a[1])? },
     .VecUnpackToLinearMemory => {
       if index(a[2]) != n { fail OTHER_SIZE }
       h.vs.b.pay(COPY, HANDLE * n)?
+      let list = h.vs.list(a[0])?.to_owned()
       h.write_values(mut memory, index(a[1]), list)?
       return VOID
     },
     .VecPut => {
       let i = index(a[1])
       if i >= n { fail NO_INDEX }
-      h.vs.b.pay_list(LIST, HANDLE, n)?
+      let list = h.vs.copied_list(a[0], n)?
       h.vs.b.pay(COPY, HANDLE)?
       list[i] = a[2]
-      return h.vs.add(VEC_OBJECT, .List(move list))?
+      list
     },
     .VecDel => {
       if index(a[1]) >= n { fail NO_INDEX }
+      let list = h.vs.copied_list(a[0], n - 1)?
       slip_out(mut list, index(a[1]))
+      list
     },
-    .VecPushFront => slip_in(mut list, 0, a[1]),
-    .VecPushBack => list.push(a[1]),
+    .VecPushFront | .VecPushBack => {
+      let list = h.vs.copied_list(a[0], n + 1)?
+      slip_in(mut list, if import == .VecPushFront { 0 } else { n }, a[1])
+      list
+    },
     .VecPopFront | .VecPopBack => {
       if n == 0 { fail NO_INDEX }
+      let list = h.vs.copied_list(a[0], n - 1)?
       slip_out(mut list, if import == .VecPopFront { 0 } else { n - 1 })
+      list
     },
     .VecInsert => {
       if index(a[1]) > n { fail NO_INDEX }
+      let list = h.vs.copied_list(a[0], n + 1)?
       slip_in(mut list, index(a[1]), a[2])
+      list
     },
     .VecAppend => {
       h.vs.b.visit(1)?
+      let list = h.vs.copied_list(a[0], n + h.vs.list(a[1])?.len())?
       for v in h.vs.list(a[1])? { list.push(v) }
+      list
     },
     _ => {
       let (from, to) = part(a[1], a[2], n)?
-      list = list[from..to].to_vec()
+      h.vs.b.pay_list(LIST, HANDLE, to - from)?
+      let list = h.vs.list(a[0])?
+      list[from..to].to_vec()
     },
   }
-  h.vs.add_list(move list)?
+  h.vs.add(VEC_OBJECT, .List(move list))?
 }
 
 /// The part of something of size `n` between two numbers of a contract.
@@ -99,12 +119,12 @@ fn part(start: u64, end: u64, n: u64) -> (u64, u64) fails { Fault } {
 }
 
 /// Where a value is in a list that is in order, or where it would be. The upper half says which.
-fn Values.search(mut vs: Values, list: Vec<u64>, v: u64) -> u64 fails { Fault } {
-  vs.b.pay(COPY, HANDLE * probes(list.len()))?
-  let (left, right) = (0u64, list.len())
+fn Values.search(mut vs: Values, list: u64, v: u64) -> u64 fails { Fault } {
+  let (left, right) = (0u64, vs.list(list)?.len())
+  vs.b.pay(COPY, HANDLE * probes(right))?
   while left < right {
     let middle = left + (right - left) / 2
-    match vs.order(list[middle], v)? {
+    match vs.order(vs.item(index_of(list), middle), v)? {
       .Less => { left = middle + 1 },
       .Greater => { right = middle },
       .Equal => { return middle | 1 << HALF },

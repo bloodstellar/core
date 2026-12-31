@@ -88,7 +88,7 @@ fn is_empty(bytes: [u8]) -> bool {
 
 fn Values.point<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, v: u64, care: Care) -> stellar.curves.Spot<F> fails { Fault } {
   vs.b.visit(1)?
-  let bytes = vs.bytes(v)?.to_vec()
+  let bytes = bytes_in(vs.things, v)?
   let g = Coordinate.group<F>()
   let half = g.parts * g.width
   if bytes.len() != 2 * half { fail BAD_PROOF }
@@ -181,11 +181,11 @@ fn Values.mul_point<F: stellar.curves.Field + stellar.curves.Written + Coordinat
 
 /// The items of a list from a contract, which the network counts before it makes room for them.
 fn Values.items(mut vs: Values, v: u64, item: u64) -> Vec<u64> fails { Fault } {
-  let list = vs.list(v)?.to_owned()
+  let n = vs.list(v)?.len()
   vs.b.visit(2)?
-  vs.b.pay(ALLOC, item * list.len())?
+  vs.b.pay(ALLOC, item * n)?
   vs.b.visit(1)?
-  list
+  vs.list(v)?.to_owned()
 }
 
 fn Values.points<F: stellar.curves.Field + stellar.curves.Written + Coordinate>(mut vs: Values, v: u64) -> Vec<stellar.curves.Spot<F>> fails { Fault } {
@@ -227,7 +227,7 @@ fn Values.pairs<F: stellar.curves.Field + stellar.curves.Written + Coordinate, S
 /// The bytes of a number, or of two, that a point is made from.
 fn Values.seed<F: stellar.curves.Written + Coordinate>(mut vs: Values, v: u64) -> F fails { Fault } {
   vs.b.visit(1)?
-  let bytes = vs.bytes(v)?.to_vec()
+  let bytes = bytes_in(vs.things, v)?
   let g = Coordinate.group<F>()
   if bytes.len() != g.parts * g.width { fail BAD_PROOF }
   vs.b.pay(COPY, bytes.len())?
@@ -238,10 +238,10 @@ fn Values.seed<F: stellar.curves.Written + Coordinate>(mut vs: Values, v: u64) -
 /// A message and the name of what it is hashed for.
 fn Values.texts(mut vs: Values, a: [u64], kind: u64) -> (Vec<u8>, Vec<u8>) fails { Fault } {
   vs.b.visit(2)?
-  let (message, domain) = (vs.bytes(a[0])?.to_vec(), vs.bytes(a[1])?.to_vec())
+  let (message, domain) = (bytes_in(vs.things, a[0])?, bytes_in(vs.things, a[1])?)
   vs.b.pay(kind, message.len())?
   if domain.is_empty() || domain.len() > MOST_DOMAIN { fail BAD_PROOF }
-  (message, domain)
+  (message.to_vec(), domain.to_vec())
 }
 
 fn truth(x: bool) -> u64 { if x { TRUE } else { FALSE } }

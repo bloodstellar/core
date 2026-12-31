@@ -163,9 +163,7 @@ fn Host.contract_of(mut h: Host, v: u64) -> [u8; 32] fails { Fault } {
 
 fn Values.copy_list(mut vs: Values, v: u64) -> Vec<u64> fails { Fault } {
   vs.b.visit(1)?
-  let list = vs.list(v)?.to_owned()
-  vs.b.pay_list(LIST, HANDLE, list.len())?
-  list
+  vs.copied_list(v, vs.list(v)?.len())?
 }
 
 /// The letters of a name.

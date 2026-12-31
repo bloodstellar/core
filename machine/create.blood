@@ -10,9 +10,7 @@ fn Host.on_create(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fail
   match import {
     .UploadWasm => {
       h.vs.b.visit(1)?
-      let code = h.vs.bytes(a[0])?.to_vec()
-      h.vs.b.pay_list(LIST, 1, code.len())?
-      h.upload(shop, move code)?
+      h.upload(shop, h.vs.copied_bytes(a[0])?)?
     },
     .GetContractId => {
       let address = h.address_of(a[0])?
@@ -49,9 +47,7 @@ fn Host.on_create(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fail
 fn Host.reference(mut h: Host, owner: u64, tag: u64) -> stellar.xdr.ContractExecutableExternalRef fails { Fault } {
   let executable_owner = h.address_of(owner)?
   h.vs.b.visit(1)?
-  let text = h.vs.bytes(tag)?.to_vec()
-  h.vs.b.pay_list(LIST, 1, text.len())?
-  stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: text }
+  stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: h.vs.copied_bytes(tag)? }
 }
 
 fn Host.create_from(mut h: Host, shop: Shop, deployer: u64, move executable: stellar.xdr.ContractExecutable, salt: u64, args: Option<u64>) -> u64 fails { Fault } {
@@ -61,8 +57,7 @@ fn Host.create_from(mut h: Host, shop: Shop, deployer: u64, move executable: ste
   let values: Vec<u64> = []
   if args is .Some(list) {
     h.vs.b.visit(1)?
-    let items = h.vs.list(list)?.to_owned()
-    constructor_args = h.vs.give_out_all(items)?
+    constructor_args = h.vs.give_out_list(list)?
     values = h.vs.copy_list(list)?
   }
   h.create(shop, .Some(deployer), stellar.xdr.CreateContractArgsV2 { contract_id_preimage, executable, constructor_args }, move values)?
@@ -203,9 +198,8 @@ fn Host.contract_from(mut h: Host, preimage: stellar.xdr.ContractIdPreimage) -> 
 /// Reads an asset that a contract has as bytes.
 fn Host.read_asset_wire(mut h: Host, v: u64) -> stellar.xdr.Asset fails { Fault } {
   h.vs.b.visit(1)?
-  let bytes = h.vs.bytes(v)?.to_vec()
-  h.vs.b.pay(READ, bytes.len())?
-  let w = Wire { bytes }
+  h.vs.b.pay(READ, h.vs.bytes(v)?.len())?
+  let w = Wire { bytes: h.vs.bytes(v)?.to_vec() }
   let kind = w.peek(0)?
   if kind > 2 { fail BAD_VALUE }
   // the kind of the key of the issuer, which is wrong before the key is too short

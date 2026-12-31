@@ -28,7 +28,7 @@ fn Values.check_signature(mut vs: Values, s: Scheme, a: [u64]) fails { Fault } {
   vs.b.pay(s.read_signature, 0)?
   let .Some(signature) = stellar.lattice.Signature.read(s.kind, vs.bytes(a[2])?) else { fail BAD_PROOF }
   vs.b.visit(2)?
-  let (message, context) = (vs.bytes(a[1])?.to_vec(), vs.bytes(a[3])?.to_vec())
+  let (message, context) = (bytes_in(vs.things, a[1])?, bytes_in(vs.things, a[3])?)
   if context.len() > MOST_CONTEXT { fail BAD_PROOF }
   vs.b.pay(s.check, message.len() + context.len())?
   if !stellar.lattice.Key.read(s.kind, vs.bytes(a[0])?).accepts(message, context, signature) { fail BAD_PROOF }

@@ -230,8 +230,8 @@ fn Host.run(
 }
 
 fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: stellar.engine.Instance, text: [u8]) -> u64 fails { Fault } {
+  h.vs.b.pay_list(LIST, 16, h.frame.args.len())?
   let args = h.frame.args.clone()
-  h.vs.b.pay_list(LIST, 16, args.len())?
   let lent: Vec<u64> = Vec.with_capacity(args.len())
   for arg in args { lent.push(h.lend(arg)?) }
   h.vs.b.pay(INVOKE, 0)?

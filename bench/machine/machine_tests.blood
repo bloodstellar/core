@@ -23,6 +23,22 @@ test "made-up contracts do the same on both machines" {
   }
 }
 
+test "a small part of something large costs no more than it is paid for" {
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    let net = network()?
+    let room = stellar.apply.Contracts.room()
+    for l in LOOPS {
+      let (few, few_differ, _, _, before) = l.run(room, net, 10)?
+      let (many, many_differ, _, _, after) = l.run(room, net, 110)?
+      assert (end_of(few), few_differ) == ("good", "")
+      assert (end_of(many), many_differ) == ("good", "")
+      // bytes that were asked for are the same on every computer, and time is not. The smallest of
+      // these large things has 60,000, and a round needs some for its keys and handles
+      assert (after - before) / 100 < 6_000
+    }
+  }
+}
+
 test "the machine takes the place of the official one" {
   let net = provide { stellar.host.Native, stellar.host.Hosts } { network()? }
   let code = provide { std.sys.SystemFs } { std.sys.Fs.read(COUNTER)? }

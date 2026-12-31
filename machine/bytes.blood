@@ -1,12 +1,21 @@
 namespace stellar.machine
 
-/// What is behind a value that is made of bytes.
-fn Values.bytes(vs: Values, v: u64) -> [u8] fails { Fault } {
-  let .One(value) = vs.things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
+/// What is behind a value that is made of bytes. It only asks for the things, so that the budget
+/// can be used while someone looks at the bytes.
+fn bytes_in(things: Vec<Thing>, v: u64) -> [u8] fails { Fault } {
+  let .One(value) = things[index_of(v)] else { fail .Of(.Object(.InternalError)) }
   match value {
     .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => bytes.view_of(),
     _ => { fail .Of(.Object(.InternalError)) },
   }
+}
+
+fn Values.bytes(vs: Values, v: u64) -> [u8] fails { Fault } { bytes_in(vs.things, v)? }
+
+/// Pays for a copy of the bytes behind a value and makes it.
+fn Values.copied_bytes(mut vs: Values, v: u64) -> Vec<u8> fails { Fault } {
+  vs.b.pay_list(LIST, 1, vs.bytes(v)?.len())?
+  vs.bytes(v)?.to_vec()
 }
 
 fn Values.add_bytes(mut vs: Values, move bytes: Vec<u8>) -> u64 fails { Fault } { vs.add(BYTES_OBJECT, .One(.Bytes(move bytes)))? }
@@ -72,35 +81,35 @@ fn Host.on_bytes(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64
     },
     _ => {},
   }
-  let bytes = h.vs.bytes(a[0])?.to_vec()
-  match import {
+  // a contract can ask for this again and again, so nothing gets copied before it is paid for
+  let bytes: Vec<u8> = match import {
     .BytesPut => {
-      h.vs.b.pay_list(LIST, 1, n)?
+      let bytes = h.vs.copied_bytes(a[0])?
       if index(a[1]) >= n { fail NO_INDEX }
       bytes[index(a[1])] = extra
-      return h.vs.add_bytes(move bytes)?
+      bytes
     },
     .BytesDel => {
       let i = index(a[1])
       if i >= n { fail NO_INDEX }
-      h.vs.b.pay_list(LIST, 1, n)?
+      let bytes = h.vs.copied_bytes(a[0])?
       h.vs.b.pay(COPY, n - i)?
       slip_out(mut bytes, i)
-      return h.vs.add_bytes(move bytes)?
+      bytes
     },
     .BytesPop => {
-      h.vs.b.pay_list(LIST, 1, n)?
+      let bytes = h.vs.copied_bytes(a[0])?
       if (try bytes.pop()) is .Err(_) { fail NO_INDEX }
-      return h.vs.add_bytes(move bytes)?
+      bytes
     },
     .StringCopyToLinearMemory | .SymbolCopyToLinearMemory | .BytesCopyToLinearMemory => {
       let end = end_of(index(a[1]), index(a[3]))?
       if end > n { fail NO_INDEX }
-      h.write_bytes(mut memory, index(a[2]), bytes[index(a[1])..end])?
+      h.write_bytes(mut memory, index(a[2]), a[0], index(a[1]), end)?
       return VOID
     },
     .BytesCopyFromLinearMemory => {
-      h.vs.b.pay_list(LIST, 1, n)?
+      let bytes = h.vs.copied_bytes(a[0])?
       let from = index(a[1])
       let end = end_of(from, index(a[3]))?
       if end > n { h.vs.b.pay(ALLOC, end - n)? }
@@ -110,29 +119,38 @@ fn Host.on_bytes(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64
         for _ in n..end { bytes.push(0) }
       }
       for i in 0..part.len() { bytes[from + i] = part[i] }
-      return h.vs.add_bytes(move bytes)?
+      bytes
     },
-    .BytesToString => {
-      h.vs.b.pay_list(LIST, 1, n)?
-      return h.vs.add(STRING_OBJECT, .One(.String(move bytes)))?
+    .BytesToString => { return h.vs.add(STRING_OBJECT, .One(.String(h.vs.copied_bytes(a[0])?)))? },
+    .BytesPush => {
+      h.vs.b.pay_list(LIST, 1, n + 1)?
+      let bytes = h.vs.bytes(a[0])?.to_vec()
+      bytes.push(extra)
+      bytes
     },
-    .BytesPush => bytes.push(extra),
     .BytesInsert => {
       if index(a[1]) > n { fail NO_INDEX }
+      h.vs.b.pay_list(LIST, 1, n + 1)?
+      let bytes = h.vs.bytes(a[0])?.to_vec()
       slip_in(mut bytes, index(a[1]), extra)
+      bytes
     },
     .BytesAppend => {
       h.vs.b.visit(1)?
+      h.vs.b.pay_list(LIST, 1, n + h.vs.bytes(a[1])?.len())?
+      let bytes = h.vs.bytes(a[0])?.to_vec()
       bytes.push_bytes(h.vs.bytes(a[1])?)
+      bytes
     },
     .BytesSlice => {
       let (from, to) = part(a[1], a[2], n)?
-      bytes = bytes[from..to].to_vec()
+      h.vs.b.pay_list(LIST, 1, to - from)?
+      h.vs.bytes(a[0])?[from..to].to_vec()
     },
     // a string is copied as it is
-    _ => {},
+    _ => h.vs.copied_bytes(a[0])?,
   }
-  h.vs.copy_bytes(move bytes)?
+  h.vs.add_bytes(move bytes)?
 }
 
 /// Which of the texts in the memory of a contract is the same as a name. All of them are looked at.
@@ -151,9 +169,8 @@ fn Host.name_among(mut h: Host, memory: [u8], a: [u64]) -> u64 fails { Fault } {
 /// Makes the wire form of a value a value again.
 fn Host.read_wire(mut h: Host, v: u64) -> u64 fails { Fault } {
   h.vs.b.visit(1)?
-  let bytes = h.vs.bytes(v)?.to_vec()
-  h.vs.b.pay(READ, bytes.len())?
-  let w = Wire { bytes: move bytes }
+  h.vs.b.pay(READ, h.vs.bytes(v)?.len())?
+  let w = Wire { bytes: h.vs.bytes(v)?.to_vec() }
   let value = w.all()?
   if !is_usable(value) { fail BAD_TYPE }
   h.vs.take_in(value)?

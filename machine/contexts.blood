@@ -66,7 +66,8 @@ fn Host.contexts_of(mut h: Host, permission: u64) -> u64 fails { Fault } {
     let context = h.context_of(asked)?
     h.vs.b.visit(3)?
     list.push(context)
-    all = h.vs.add_list(list.clone())?
+    h.vs.b.pay_list(LIST, HANDLE, list.len())?
+    all = h.vs.add(VEC_OBJECT, .List(list.clone()))?
     h.vs.b.visit(1)?
   }
   all
@@ -104,10 +105,10 @@ fn Host.context_of(mut h: Host, asked: Asked) -> u64 fails { Fault } {
 fn Values.fields(mut vs: Values, v: u64, names: [str]) -> Vec<u64> fails { Fault } {
   if type_of(v) != MAP_OBJECT { fail BAD_TYPE }
   vs.b.visit(1)?
-  let table = vs.table(v)?.to_owned()
-  if table.len() != names.len() { fail OTHER_SIZE }
+  if vs.table(v)?.len() != names.len() { fail OTHER_SIZE }
   vs.b.pay(COPY, HANDLE * names.len())?
-  vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  vs.b.pay(COPY, HANDLE_PAIR * names.len())?
+  let table = vs.table(v)?.to_owned()
   let values: Vec<u64> = Vec.with_capacity(names.len())
   for i in 0..names.len() {
     if i > 0 { let _ = vs.b.order_bytes(std.bytes.of_str(names[i - 1]), std.bytes.of_str(names[i]))? }
@@ -211,8 +212,8 @@ fn Host.grant_tree(mut h: Host, mut nodes: Vec<Node>, giver: stellar.xdr.ScAddre
       let args = h.vs.copy_list(args)?
       nodes.push(Node { asked: .Call { address: contract, name, args }, below: [] })
       h.vs.b.visit(1)?
+      h.vs.b.pay_list(LIST, GRANTED_ITEM, h.vs.list(below)?.len())?
       let list = h.vs.list(below)?.to_owned()
-      h.vs.b.pay_list(LIST, GRANTED_ITEM, list.len())?
       for v in list {
         let read = h.read_grant(v)?
         let place = h.grant_tree(mut nodes, giver, read)?
@@ -226,9 +227,7 @@ fn Host.grant_tree(mut h: Host, mut nodes: Vec<Node>, giver: stellar.xdr.ScAddre
         .Named { owner, tag } => {
           let executable_owner = h.address_of(owner)?
           h.vs.b.visit(1)?
-          let tag = h.vs.bytes(tag)?.to_vec()
-          h.vs.b.pay_list(LIST, 1, tag.len())?
-          .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag })
+          .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: h.vs.copied_bytes(tag)? })
         },
       }
       h.vs.b.pay(COPY, ADDRESS)?
@@ -236,8 +235,7 @@ fn Host.grant_tree(mut h: Host, mut nodes: Vec<Node>, giver: stellar.xdr.ScAddre
       let constructor_args: Vec<stellar.xdr.ScVal> = []
       if args is .Some(args) {
         h.vs.b.visit(1)?
-        let list = h.vs.list(args)?.to_owned()
-        constructor_args = h.vs.give_out_all(list)?
+        constructor_args = h.vs.give_out_list(args)?
       }
       let contract_id_preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address: giver, salt })
       nodes.push(Node { asked: .Make(stellar.xdr.CreateContractArgsV2 { contract_id_preimage, executable, constructor_args }), below: [] })
@@ -251,6 +249,15 @@ fn Values.give_out_all(mut vs: Values, list: Vec<u64>) -> Vec<stellar.xdr.ScVal>
   vs.b.pay_list(OUTCOME_LIST, VALUE + 16, list.len())?
   let values: Vec<stellar.xdr.ScVal> = Vec.with_capacity(list.len())
   for v in list { values.push(vs.give_out(v, .Other)?) }
+  values
+}
+
+/// The same for a list that is a value.
+fn Values.give_out_list(mut vs: Values, list: u64) -> Vec<stellar.xdr.ScVal> fails { Fault } {
+  let n = vs.list(list)?.len()
+  vs.b.pay_list(OUTCOME_LIST, VALUE + 16, n)?
+  let values: Vec<stellar.xdr.ScVal> = Vec.with_capacity(n)
+  for i in 0..n { values.push(vs.give_out(vs.item(index_of(list), i), .Other)?) }
   values
 }
 

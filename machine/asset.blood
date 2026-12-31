@@ -50,8 +50,8 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
   for i in 0..ASSET_FUNCTIONS.len() { if h.vs.order_name(name, std.bytes.of_str(ASSET_FUNCTIONS[i].0))? is .Equal { found = .Some(i) } }
   let .Some(at) = found else { fail BAD_VALUE }
   let takes = std.bytes.of_str(ASSET_FUNCTIONS[at].1)
+  if h.frame.args.len() != takes.len() { fail .Of(.Context(.UnexpectedSize)) }
   let args = h.frame.args.clone()
-  if args.len() != takes.len() { fail .Of(.Context(.UnexpectedSize)) }
   let amount = amount_of(0)
   for i in 0..args.len() {
     match takes[i] {
@@ -271,11 +271,10 @@ fn Host.noted(mut h: Host) -> Noted fails { Fault } {
 /// The code of an asset, which is kept as a string.
 fn Values.asset_code(mut vs: Values, v: u64, size: u64) -> Vec<u8> fails { Fault } {
   vs.b.visit(2)?
-  let code = vs.bytes(v)?.to_vec()
-  if code.len() != size { fail .Of(.Value(.UnexpectedSize)) }
+  if vs.bytes(v)?.len() != size { fail .Of(.Value(.UnexpectedSize)) }
   vs.b.visit(1)?
   vs.b.pay(COPY, size)?
-  code
+  vs.bytes(v)?.to_vec()
 }
 
 fn Host.asset(mut h: Host) -> stellar.xdr.Asset fails { Fault } {

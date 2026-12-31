@@ -86,8 +86,8 @@ fn Host.on_chance(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } 
   if import == .PrngReseed {
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, SEED)?
+    if h.vs.bytes(a[0])?.len() != SEED { fail .Of(.Value(.UnexpectedSize)) }
     let seed = h.vs.bytes(a[0])?.to_vec()
-    if seed.len() != SEED { fail .Of(.Value(.UnexpectedSize)) }
     h.need_chance()?
     h.vs.b.pay_for(SHA256, 2, SEED_SIZE)?
     h.frame.chance.stream = .Some(Stream { key: even_out(seed) })
@@ -115,9 +115,8 @@ fn Host.draw(mut h: Host, import: Import, a: [u64], mut stream: Stream) -> u64 f
       stream.between(a[0], a[1])
     },
     _ => {
-      let list = h.vs.list(a[0])?.to_owned()
-      let n = list.len()
-      h.vs.b.pay_list(LIST, HANDLE, n)?
+      let n = h.vs.list(a[0])?.len()
+      let list = h.vs.copied_list(a[0], n)?
       h.vs.b.pay(DRAW, 2 * HANDLE * n)?
       h.vs.b.pay(COPY, n)?
       for i in 1..std.num.max(n, 1) { list.swap(n - i, stream.below((n - i + 1).to_u32())) }

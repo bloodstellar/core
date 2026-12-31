@@ -48,7 +48,7 @@ fn Host.delete(mut h: Host, k: u64, place: Place) fails { Fault } {
   if place == .Own {
     let table = h.open_own()?
     h.frame.own_changed = true
-    let _ = h.vs.drop_pair(mut table, k)?
+    h.vs.drop_pair(mut table, k)?
     h.frame.own = .Some(move table)
     return
   }

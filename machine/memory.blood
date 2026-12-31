@@ -22,11 +22,14 @@ fn Host.read_bytes(mut h: Host, memory: [u8], from: u64, size: u64) -> Vec<u8> f
   memory[from..from + size].to_vec()
 }
 
-fn Host.write_bytes(mut h: Host, mut memory: [u8], to: u64, bytes: [u8]) fails { Fault } {
-  h.vs.b.pay(COPY, bytes.len())?
+/// Writes a part of the bytes behind a value into the memory of a contract.
+fn Host.write_bytes(mut h: Host, mut memory: [u8], to: u64, v: u64, from: u64, end: u64) fails { Fault } {
+  let n = end - from
+  h.vs.b.pay(COPY, n)?
   h.need_memory()?
-  if to + bytes.len() > memory.len() { fail TOO_FAR }
-  for i in 0..bytes.len() { memory[to + i] = bytes[i] }
+  if to + n > memory.len() { fail TOO_FAR }
+  let bytes = h.vs.bytes(v)?
+  for i in 0..n { memory[to + i] = bytes[from + i] }
 }
 
 fn long_at(memory: [u8], at: u64) -> u64 {

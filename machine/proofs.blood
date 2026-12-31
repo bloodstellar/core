@@ -34,21 +34,18 @@ fn Budget.verify_with(mut b: Budget, key: [u8], point: EdwardsPoint, message: [u
 /// The same for values that a contract has, which can have any size.
 fn Values.verify_ed25519(mut vs: Values, key: u64, message: u64, signature: u64) fails { Fault } {
   vs.b.visit(1)?
-  let name = vs.bytes(key)?.to_vec()
-  let point = vs.b.edwards_key(name)?
+  let point = vs.b.edwards_key(bytes_in(vs.things, key)?)?
   let answer = vs.exact(signature, SIGNATURE)?
   vs.b.visit(1)?
-  let said = vs.bytes(message)?.to_vec()
-  vs.b.verify_with(name, point, said, answer)?
+  vs.b.verify_with(bytes_in(vs.things, key)?, point, bytes_in(vs.things, message)?, answer)?
 }
 
 /// A copy of bytes that have to have a certain size.
 fn Values.exact(mut vs: Values, v: u64, size: u64) -> Vec<u8> fails { Fault } {
   vs.b.visit(1)?
-  let bytes = vs.bytes(v)?.to_vec()
-  if bytes.len() != size { fail OTHER_SIZE }
+  if vs.bytes(v)?.len() != size { fail OTHER_SIZE }
   vs.b.pay(COPY, size)?
-  bytes
+  vs.bytes(v)?.to_vec()
 }
 
 fn Values.signature(mut vs: Values, v: u64, c: Curve) -> Signed fails { Fault } {
@@ -63,11 +60,13 @@ fn Host.on_proof(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
   match import {
     .ComputeHashSha256 | .ComputeHashKeccak256 => {
       h.vs.b.visit(1)?
-      let bytes = h.vs.bytes(a[0])?.to_vec()
+      let bytes = bytes_in(h.vs.things, a[0])?
       h.vs.b.pay_list(LIST, 1, HASH)?
-      if import == .ComputeHashSha256 { return h.vs.add_bytes(h.vs.b.sha256(bytes)?.to_vec())? }
-      h.vs.b.pay(KECCAK, bytes.len())?
-      h.vs.add_bytes(std.crypto.keccak256(bytes).to_vec())?
+      let hash = if import == .ComputeHashSha256 { h.vs.b.sha256(bytes)? } else {
+        h.vs.b.pay(KECCAK, bytes.len())?
+        std.crypto.keccak256(bytes)
+      }
+      h.vs.add_bytes(hash.to_vec())?
     },
     .VerifySigEd25519 => {
       h.vs.verify_ed25519(a[0], a[1], a[2])?

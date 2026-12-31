@@ -80,8 +80,7 @@ fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
   let out: Vec<stellar.xdr.ContractEvent> = Vec.with_capacity(h.events.len())
   for event in h.events {
     h.vs.b.visit(1)?
-    let list = h.vs.list(event.topics)?.to_owned()
-    let topics = h.vs.give_out_all(list)?
+    let topics = h.vs.give_out_list(event.topics)?
     let data = h.vs.give_out(event.data, .Other)?
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, HASH)?

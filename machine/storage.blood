@@ -95,9 +95,9 @@ fn Store.undo(mut s: Store, n: u64) {
 }
 
 fn Store.live(mut s: Store, at: u64, until: Option<u32>) {
-  let spot: Option<Spot> = .None
-  std.mem.swap(mut spot, mut s.spots[at])
-  if spot is .Some(old) { s.spots[at] = .Some(Spot { raw: old.raw.clone(), entry: old.entry.clone(), live_until: until }) }
+  // an entry can be large, and living longer costs nothing for its size
+  let .Some(spot) = std.mem.take(mut s.spots[at]) else { return }
+  s.spots[at] = .Some(Spot { live_until: until, ..spot })
 }
 
 fn Store.new() -> Store { Store { reach: Names.new(REACH_SIZE), writable: [], names: Names.new(SPOT_SIZE), spots: [] } }
@@ -186,6 +186,14 @@ fn Store.data(s: Store, at: u64) -> view stellar.xdr.ContractDataEntry fails { F
   let .Some(entry) = spot.entry else { fail HOST_FAILED }
   let .ContractData(data) = entry.data else { fail HOST_FAILED }
   data
+}
+
+/// A copy of an entry of a contract, but with another value.
+fn Store.with_value(s: Store, at: u64, move val: stellar.xdr.ScVal) -> stellar.xdr.LedgerEntry fails { Fault } {
+  let old = s.entry(at)?
+  let .ContractData(data) = old.data else { fail HOST_FAILED }
+  let data = stellar.xdr.ContractDataEntry { ext: data.ext, contract: data.contract, key: data.key.clone(), durability: data.durability, val }
+  stellar.xdr.LedgerEntry { last_modified_ledger_seq: old.last_modified_ledger_seq, data: .ContractData(move data), ext: old.ext }
 }
 
 /// Makes the key of an entry, which costs as much as copying its parts.

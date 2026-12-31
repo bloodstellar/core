@@ -1,6 +1,6 @@
 namespace machine_bench
 
-const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm"
+const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm | machine unpaid all"
 
 /// What came out of the comparisons so far.
 struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64>, steps: Map<str, u64> = Map.new() }
@@ -24,6 +24,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
       "count" => t = count(room, net, std.sys.Fs.read(args[1])?, 211)?,
       "speed" => {
         speed(room, net, std.sys.Fs.read(args[1])?)?
+        return 0
+      },
+      "unpaid" => {
+        unpaid(room, net)?
         return 0
       },
       _ => {

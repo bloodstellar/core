@@ -20,13 +20,38 @@ fn Values.put_pair(mut vs: Values, mut table: Vec<Pair>, pair: Pair) fails { Fau
   vs.renew(table)?
 }
 
-/// Takes a pair out of a table. Tells whether it was there.
-fn Values.drop_pair(mut vs: Values, mut table: Vec<Pair>, key: u64) -> bool fails { Fault } {
-  let .Ok(at) = vs.seek(table, key)? else { return false }
+/// The same for a table that is a value, which stays as it is.
+fn Values.put_in(mut vs: Values, v: u64, pair: Pair) -> Vec<Pair> fails { Fault } {
+  vs.b.pay(COPY, HANDLE_PAIR)?
+  let place = vs.seek_in(v, pair.key)?
+  let n = vs.table(v)?.len()
+  vs.b.pay_list(LIST, HANDLE_PAIR, if place is .Ok(_) { n } else { n + 1 })?
+  let table = vs.table(v)?.to_owned()
+  match place {
+    .Ok(at) => { table[at] = pair },
+    .Err(at) => slip_in(mut table, at, pair),
+  }
+  vs.check_table(table)?
+  table
+}
+
+/// Takes a pair out of a table, if it is there.
+fn Values.drop_pair(mut vs: Values, mut table: Vec<Pair>, key: u64) fails { Fault } {
+  let .Ok(at) = vs.seek(table, key)? else { return }
   slip_out(mut table, at)
   vs.renew(table)?
   vs.b.pay(COPY, HANDLE)?
-  true
+}
+
+/// The same for a table that is a value and has to have the key. It stays as it is.
+fn Values.drop_in(mut vs: Values, v: u64, key: u64) -> Vec<Pair> fails { Fault } {
+  let .Ok(at) = vs.seek_in(v, key)? else { fail NO_KEY }
+  vs.b.pay_list(LIST, HANDLE_PAIR, vs.table(v)?.len() - 1)?
+  let table = vs.table(v)?.to_owned()
+  slip_out(mut table, at)
+  vs.check_table(table)?
+  vs.b.pay(COPY, HANDLE)?
+  table
 }
 
 /// The same as `seek` for a table that is a value.
@@ -74,25 +99,25 @@ fn Host.on_table(mut h: Host, import: Import, a: [u64], mut memory: [u8]) -> u64
     },
     _ => {},
   }
-  let table = h.vs.table(a[0])?.to_owned()
   match import {
     .MapPut => {
-      h.vs.put_pair(mut table, Pair { key: a[1], val: a[2] })?
+      let table = h.vs.put_in(a[0], Pair { key: a[1], val: a[2] })?
       h.vs.add(MAP_OBJECT, .Table(move table))?
     },
     .MapDel => {
-      if !h.vs.drop_pair(mut table, a[1])? { fail NO_KEY }
+      let table = h.vs.drop_in(a[0], a[1])?
       h.vs.add(MAP_OBJECT, .Table(move table))?
     },
     .MapKeyByPos | .MapValByPos => {
       h.vs.b.pay(COPY, HANDLE_PAIR)?
       if index(a[1]) >= n { fail NO_INDEX }
-      let pair = table[index(a[1])]
+      let pair = h.vs.table(a[0])?[index(a[1])]
       if import == .MapKeyByPos { pair.key } else { pair.val }
     },
     _ => {
       h.vs.b.pay(COPY, HANDLE_PAIR * n)?
-      h.vs.add_list([if import == .MapKeys { pair.key } else { pair.val } for pair in table])?
+      h.vs.b.pay_list(LIST, HANDLE, n)?
+      h.vs.add(VEC_OBJECT, .List([if import == .MapKeys { pair.key } else { pair.val } for pair in h.vs.table(a[0])?]))?
     },
   }
 }
@@ -128,10 +153,11 @@ fn Host.unpack(mut h: Host, mut memory: [u8], a: [u64], shape: Shape) fails { Fa
   h.need_memory()?
   h.vs.b.pay(COPY, HANDLE * n)?
   h.vs.b.visit(1)?
-  let table = h.vs.table(a[0])?.to_owned()
-  if shape == .Dense && table.len() != n { fail OTHER_SIZE }
+  let size = h.vs.table(a[0])?.len()
+  if shape == .Dense && size != n { fail OTHER_SIZE }
   h.vs.b.pay(COPY, HANDLE * n)?
-  h.vs.b.pay(COPY, HANDLE_PAIR * table.len())?
+  h.vs.b.pay(COPY, HANDLE_PAIR * size)?
+  let table = h.vs.table(a[0])?.to_owned()
   let values: Vec<u64> = []
   let at: u64 = 0
   for i in 0..n {
@@ -161,6 +187,5 @@ fn Host.unpack(mut h: Host, mut memory: [u8], a: [u64], shape: Shape) fails { Fa
 fn Values.order_name(mut vs: Values, name: u64, text: [u8]) -> Ordering fails { Fault } {
   if !is_object(name) { return vs.b.order_bytes(symbol_text(name), text)? }
   vs.b.visit(1)?
-  let own = vs.bytes(name)?.to_vec()
-  vs.b.order_bytes(own, text)?
+  vs.b.order_bytes(bytes_in(vs.things, name)?, text)?
 }

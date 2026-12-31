@@ -1,0 +1,134 @@
+namespace machine_bench
+
+// A host function that only needs a small part of something large may not copy all of it: that costs
+// time and nobody has paid for it. Results and limits are the same even so, and no comparison of
+// those can show it. So here contracts ask for a small part of something large again and again.
+
+@derive(Copy, Eq)
+enum Large { Bytes, String, List, Map, Own, Entry }
+
+/// What a contract does in a loop, with something of so many bytes, items or pairs, how often.
+struct Loop { of: Large, name: str, size: u64, rounds: u64 }
+
+const LOOPS: [Loop; 16] = [
+  Loop { of: .Bytes, name: "bytes-len", size: 1_000_000, rounds: 20_000 },
+  Loop { of: .Bytes, name: "bytes-get", size: 1_000_000, rounds: 20_000 },
+  Loop { of: .Bytes, name: "bytes-slice", size: 1_000_000, rounds: 300_000 },
+  Loop { of: .Bytes, name: "bytes-write", size: 10_000_000, rounds: 450_000 },
+  Loop { of: .String, name: "string-write", size: 1_000_000, rounds: 20_000 },
+  Loop { of: .List, name: "list-get", size: 120_000, rounds: 20_000 },
+  Loop { of: .List, name: "list-slice", size: 120_000, rounds: 20_000 },
+  Loop { of: .List, name: "list-search", size: 1_200_000, rounds: 20_000 },
+  Loop { of: .List, name: "list-order", size: 120_000, rounds: 20_000 },
+  Loop { of: .Map, name: "map-get", size: 5_000, rounds: 20_000 },
+  Loop { of: .Map, name: "map-key", size: 5_000, rounds: 300_000 },
+  Loop { of: .Map, name: "map-value", size: 5_000, rounds: 20_000 },
+  Loop { of: .Map, name: "map-order", size: 5_000, rounds: 5_000 },
+  Loop { of: .Own, name: "own-has", size: 5_000, rounds: 300_000 },
+  Loop { of: .Own, name: "own-get", size: 5_000, rounds: 20_000 },
+  Loop { of: .Entry, name: "entry-life", size: 60_000, rounds: 5_000 },
+]
+
+// where the generator makes a memory that can grow and that the host can reach
+const ROOMY: u64 = 3
+const LOOP_CONTRACT: stellar.xdr.ScAddress = .Contract([5; 32])
+
+fn Probe.ask(mut p: Probe, module: str, name: str) -> Vec<u8> {
+  let out: Vec<u8> = [0x10]
+  leb(mut out, p.import(find_host(module, name)))
+  out
+}
+
+fn whole(x: u64) -> Vec<u8> { number(x << 32 | 4) }
+
+/// The body of a function whose first variable is the large thing, and the second one counts.
+fn Loop.body(l: Loop, mut p: Probe, rounds: u64) -> Vec<u8> {
+  let grow: Vec<u8> = [0x41, 0xA0, 1, 0x40, 0, 0x1A]
+  let key = small_name("COUNT")
+  let make = match l.of {
+    .Bytes => row([grow, whole(0), whole(l.size), p.ask("b", "3")]),
+    .String => row([grow, whole(0), whole(l.size), p.ask("b", "i")]),
+    .List => row([grow, whole(65_536), whole(l.size), p.ask("v", "g")]),
+    .Map => row([number(key), number(2), p.ask("l", "1")]),
+    _ => number(key),
+  }
+  // every round asks for one ledger more
+  let life = row([[0x20, 1, 0x42, 32, 0x86], whole(2_000), [0x7C]])
+  let again = match l.name {
+    "bytes-len" => p.ask("b", "8"),
+    "bytes-get" => row([whole(7), p.ask("b", "6")]),
+    "bytes-slice" => row([whole(0), whole(0), p.ask("b", "f")]),
+    "bytes-write" => row([whole(0), whole(0), whole(0), p.ask("b", "1")]),
+    "string-write" => row([whole(0), whole(0), whole(0), p.ask("b", "g")]),
+    "list-get" => row([whole(7), p.ask("v", "1")]),
+    "list-slice" => row([whole(0), whole(0), p.ask("v", "c")]),
+    "list-search" => row([number(2), p.ask("v", "f")]),
+    "list-order" => row([p.ask("v", "_"), p.ask("x", "0")]),
+    "map-get" => row([whole(7), p.ask("m", "1")]),
+    "map-key" => row([whole(0), p.ask("m", "5")]),
+    "map-value" => row([whole(0), p.ask("m", "6")]),
+    "map-order" => row([p.ask("m", "_"), p.ask("x", "0")]),
+    "own-has" => row([number(2), p.ask("l", "0")]),
+    "own-get" => row([number(2), p.ask("l", "1")]),
+    _ => row([number(1), life.clone(), life, p.ask("l", "7")]),
+  }
+  let next: Vec<u8> = [0x1A, 0x20, 1, 0x42, 1, 0x7C, 0x22, 1]
+  row([make, [0x21, 0, 0x03, 0x40, 0x20, 0], again, next, number(rounds), [0x54, 0x0D, 0, 0x0B, 0x42, 2]])
+}
+
+fn Loop.case(l: Loop, net: Network, rounds: u64) -> Case fails { stellar.xdr.Error } {
+  let p = Probe { imports: [] }
+  let body = l.body(mut p, rounds)
+  p.add_with("go", NONE, body, 2)
+  let d = Dice { state: ROOMY, is_calm: true }
+  let code = d.file(p, Vec.filled(8, 0), 30)
+  let many: Vec<stellar.xdr.ScMapEntry> = [stellar.xdr.ScMapEntry { key: .U32(i.to_u32()), val: .U32(1) } for i in 0..if l.of == .Map || l.of == .Own { l.size } else { 0 }]
+  let c = counting(net, code, "go", .Some(.Map(.Some(many.clone()))))?
+  let sequence = net.header.ledger_seq
+  if l.of == .Own {
+    many.push(stellar.xdr.ScMapEntry { key: .Symbol(b"COUNT".to_vec()), val: .U32(1) })
+    let instance = stellar.xdr.ScContractInstance { executable: .Wasm(std.crypto.sha256(code)), storage: .Some(many) }
+    c.scene.held[1] = d.held(d.data(LOOP_CONTRACT, .LedgerKeyContractInstance, .Persistent, .Some(.ContractInstance(instance)), true), sequence)?
+  }
+  if l.of == .Entry {
+    let entry = d.data(LOOP_CONTRACT, .Symbol(b"COUNT".to_vec()), .Persistent, .Some(.Bytes(Vec.filled(l.size, 7))), true)
+    if c.tx.body.ext is .V1(data) {
+      let footprint = data.resources.footprint.clone()
+      footprint.read_write.push(entry.key.clone())
+      c.tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { resources: stellar.xdr.SorobanResources { footprint, ..data.resources.clone() }, ..data.clone() })
+    }
+    c.scene.held.push(d.held(entry, sequence)?)
+  }
+  for i in 0..c.scene.held.len() { c.scene.held[i].live_until = sequence + 1_000 }
+  c.terms.settings.compute.tx_memory_limit = 41_943_040
+  c.allow(400_000_000)
+  c
+}
+
+/// Runs a loop on both machines. Tells what came out there, how long both took, and how many bytes the
+/// machine has asked for.
+fn Loop.run(l: Loop, room: u64, net: Network, rounds: u64) -> (stellar.apply.Ran, str, u64, u64, u64) needs { stellar.apply.Contracts } fails { stellar.xdr.Error } {
+  let c = l.case(net, rounds)?
+  let shop = stellar.machine.Shop.new()
+  stellar.apply.Contracts.start(room, stellar.machine.VERSION)
+  for code in c.codes {
+    stellar.apply.Contracts.learn(room, code)
+    shop.learn(code)
+  }
+  let at = std.perf.now_ns()
+  let theirs = stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)
+  let there = std.perf.now_ns() - at
+  let (at, bytes) = (std.perf.now_ns(), std.perf.heap_bytes())
+  let ours = stellar.machine.call(shop, c.terms, c.header, c.tx, c.scene)
+  let (here, bytes) = (std.perf.now_ns() - at, std.perf.heap_bytes() - bytes)
+  let what = if ours is .Done(ran) { difference(ran, theirs) } else { "not possible here" }
+  (theirs, what, there, here, bytes)
+}
+
+/// Shows how long both machines take for all loops.
+fn unpaid(room: u64, net: Network) needs { stellar.apply.Contracts, std.sys.Stdio } fails { stellar.xdr.Error } {
+  for l in LOOPS {
+    let (ran, what, there, here, bytes) = l.run(room, net, l.rounds)?
+    std.sys.Stdio.eprintln("${l.name} ${l.size}, ${l.rounds} rounds: ${end_of(ran)}, ${ran.instructions} instructions, ${there / 1_000} us there, ${here / 1_000} us here, ${bytes / l.rounds} bytes a round $what")
+  }
+}

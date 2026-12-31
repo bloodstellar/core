@@ -14,9 +14,7 @@ fn Host.on_code(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
     },
     .CreateExecutableTag => {
       h.vs.b.visit(1)?
-      let text = h.vs.bytes(a[0])?.to_vec()
-      h.vs.b.pay_list(LIST, 1, text.len())?
-      return h.vs.add(TAG_OBJECT, .One(.ExecutableTag(move text)))?
+      return h.vs.add(TAG_OBJECT, .One(.ExecutableTag(h.vs.copied_bytes(a[0])?)))?
     },
     .GetAddressExecutable => { return h.code_of_address(a[0])? },
     .GetAddressFromMuxedAddress => {

@@ -169,10 +169,8 @@ fn Host.put(mut h: Host, k: u64, v: u64, place: Place) fails { Fault } {
     let at = h.store.get(mut h.vs.b, key)?
     h.vs.b.pay_entry(h.store.data(at)?)?
     let val = h.vs.give_out(v, .Other)?
-    let old = h.store.entry(at)?.to_owned()
-    let .ContractData(data) = old.data else { fail HOST_FAILED }
     h.vs.b.pay(ALLOC, ENTRY)?
-    let entry = stellar.xdr.LedgerEntry { data: .ContractData(stellar.xdr.ContractDataEntry { val, ..data.clone() }), ..old }
+    let entry = h.store.with_value(at, move val)?
     let live_until = h.store.lifetime(at)
     h.store.put(mut h.vs.b, key, move entry, live_until)?
     return
@@ -213,8 +211,10 @@ fn Host.need_code(mut h: Host, hash: [u8; 32]) fails { Fault } {
 fn Host.open_own(mut h: Host) -> Vec<Pair> fails { Fault } {
   let own: Option<Vec<Pair>> = .None
   std.mem.swap(mut own, mut h.frame.own)
-  if own is .Some(table) { return table.clone() }
-  h.read_own(h.frame.kept.clone())?
+  match own {
+    .Some(table) => table,
+    .None => h.read_own(h.frame.kept.clone())?,
+  }
 }
 
 /// Makes the data in the entry of a contract itself ready.
@@ -237,6 +237,7 @@ fn Host.read_own(mut h: Host, kept: Option<Vec<stellar.xdr.ScMapEntry>>) -> Vec<
 fn Host.save_own(mut h: Host) -> bool fails { Fault } {
   if !h.frame.own_changed { return false }
   let table = h.open_own()?
+  h.vs.b.pay_table(table.len())?
   let entries = h.vs.give_out_pairs(table, .Key, .Other)?
   h.frame.own = .Some(move table)
   h.vs.b.pay(COPY, HASH)?
@@ -255,15 +256,13 @@ fn Host.store_instance(
   if !h.store.has(mut h.vs.b, key)? { fail HOST_FAILED }
   let at = h.store.get(mut h.vs.b, key)?
   h.vs.b.pay_entry(h.store.data(at)?)?
-  let old = h.store.entry(at)?.to_owned()
-  let .ContractData(data) = old.data else { fail HOST_FAILED }
-  let .ContractInstance(instance) = data.val else { fail HOST_FAILED }
+  let .ContractInstance(instance) = h.store.data(at)?.val else { fail HOST_FAILED }
   h.vs.b.pay(ALLOC, ENTRY)?
   let val = stellar.xdr.ScContractInstance {
     executable: executable ?? instance.executable.clone(),
     storage: if storage.is_some() { storage } else { instance.storage.clone() },
   }
-  let entry = stellar.xdr.LedgerEntry { data: .ContractData(stellar.xdr.ContractDataEntry { val: .ContractInstance(move val), ..data.clone() }), ..old }
+  let entry = h.store.with_value(at, .ContractInstance(move val))?
   let live_until = h.store.lifetime(at)
   h.store.put(mut h.vs.b, key, move entry, live_until)?
 }
