@@ -38,8 +38,9 @@ fn make(code: [u8]) -> Code fails { Fault } {
   let about: Option<Vec<u8>> = .None
   for custom in module.custom() { if about.is_none() && custom.name == ABOUT { about = .Some(custom.bytes.clone()) } }
   let .Some(about) = about else { fail BAD_CODE }
+  if about.is_empty() { fail BAD_CODE }
   let at: u64 = 0
-  let .ScEnvMetaKindInterfaceVersion(version) = stellar.xdr.ScEnvMetaEntry.read(about, mut at) catch { _ => fail BAD_CODE }
+  let .ScEnvMetaKindInterfaceVersion(version) = stellar.xdr.ScEnvMetaEntry.read(about, mut at) catch { e => fail fault_of_wire(e) }
   if version.protocol > VERSION || version.pre_release != 0 { fail BAD_CODE }
   Code { module, version: version.protocol }
 }
@@ -187,6 +188,7 @@ fn Job.run(
     now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl, reserve: j.reserve },
     temporary_until: j.until(j.archival.min_temporary_ttl),
     persistent_until,
+    source: Stream.of_call(scene.seed),
   }
   let value = try {
     h.learn_permissions(auth, source)?

@@ -133,10 +133,47 @@ enum Import {
   DelegateAccountAuth
   Dummy0
   ProtocolGatedDummy
+  U256Add
+  U256Sub
+  U256Mul
+  U256Div
+  U256RemEuclid
+  U256Pow
+  U256Shl
+  U256Shr
+  I256Add
+  I256Sub
+  I256Mul
+  I256Div
+  I256RemEuclid
+  I256Pow
+  I256Shl
+  I256Shr
+  U256CheckedAdd
+  U256CheckedSub
+  U256CheckedMul
+  U256CheckedPow
+  I256CheckedAdd
+  I256CheckedSub
+  I256CheckedMul
+  I256CheckedPow
+  PrngReseed
+  PrngBytesNew
+  PrngU64InInclusiveRange
+  PrngVecShuffle
+  StrkeyToAddress
+  AddressToStrkey
+  StrkeyToMuxedAddress
+  MuxedAddressToStrkey
+  ComputeHashSha256
+  VerifySigEd25519
+  ComputeHashKeccak256
+  RecoverKeyEcdsaSecp256k1
+  VerifySigEcdsaSecp256r1
 }
 
 @derive(Copy)
-enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Calls, Auth, Code, Create }
+enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Calls, Auth, Code, Create, Arithmetic, Chance, Names, Proofs }
 
 /// A function of the host by the names that contracts know it by. `takes` has a letter for each
 /// argument: R for a plain number, V for any value, and what else there is in `fits_letter`. Contracts
@@ -146,7 +183,7 @@ struct Function { module: str, part: Part, name: str, since: u32, takes: str, gi
 // for what was only there for a while, before the first version that is here
 const NEVER: u32 = std.u32.MAX
 
-const FUNCTIONS: [Function; 130] = [
+const FUNCTIONS: [Function; 167] = [
   Function { module: "x", part: .Context, name: "_", since: 0, takes: "UUUU", gives_raw: false, import: .LogFromLinearMemory },
   Function { module: "x", part: .Context, name: "0", since: 0, takes: "VV", gives_raw: true, import: .ObjCmp },
   Function { module: "x", part: .Context, name: "1", since: 0, takes: ";V", gives_raw: false, import: .ContractEvent },
@@ -277,6 +314,43 @@ const FUNCTIONS: [Function; 130] = [
   Function { module: "a", part: .Auth, name: "a", since: 27, takes: "=", gives_raw: false, import: .DelegateAccountAuth },
   Function { module: "t", part: .Code, name: "_", since: 0, takes: "", gives_raw: false, import: .Dummy0 },
   Function { module: "t", part: .Code, name: "0", since: NEVER, takes: "", gives_raw: false, import: .ProtocolGatedDummy },
+  Function { module: "i", part: .Arithmetic, name: "n", since: 0, takes: "cc", gives_raw: false, import: .U256Add },
+  Function { module: "i", part: .Arithmetic, name: "o", since: 0, takes: "cc", gives_raw: false, import: .U256Sub },
+  Function { module: "i", part: .Arithmetic, name: "p", since: 0, takes: "cc", gives_raw: false, import: .U256Mul },
+  Function { module: "i", part: .Arithmetic, name: "q", since: 0, takes: "cc", gives_raw: false, import: .U256Div },
+  Function { module: "i", part: .Arithmetic, name: "r", since: 0, takes: "cc", gives_raw: false, import: .U256RemEuclid },
+  Function { module: "i", part: .Arithmetic, name: "s", since: 0, takes: "cU", gives_raw: false, import: .U256Pow },
+  Function { module: "i", part: .Arithmetic, name: "t", since: 0, takes: "cU", gives_raw: false, import: .U256Shl },
+  Function { module: "i", part: .Arithmetic, name: "u", since: 0, takes: "cU", gives_raw: false, import: .U256Shr },
+  Function { module: "i", part: .Arithmetic, name: "v", since: 0, takes: "dd", gives_raw: false, import: .I256Add },
+  Function { module: "i", part: .Arithmetic, name: "w", since: 0, takes: "dd", gives_raw: false, import: .I256Sub },
+  Function { module: "i", part: .Arithmetic, name: "x", since: 0, takes: "dd", gives_raw: false, import: .I256Mul },
+  Function { module: "i", part: .Arithmetic, name: "y", since: 0, takes: "dd", gives_raw: false, import: .I256Div },
+  Function { module: "i", part: .Arithmetic, name: "z", since: 0, takes: "dd", gives_raw: false, import: .I256RemEuclid },
+  Function { module: "i", part: .Arithmetic, name: "A", since: 0, takes: "dU", gives_raw: false, import: .I256Pow },
+  Function { module: "i", part: .Arithmetic, name: "B", since: 0, takes: "dU", gives_raw: false, import: .I256Shl },
+  Function { module: "i", part: .Arithmetic, name: "C", since: 0, takes: "dU", gives_raw: false, import: .I256Shr },
+  Function { module: "i", part: .Arithmetic, name: "H", since: 26, takes: "cc", gives_raw: false, import: .U256CheckedAdd },
+  Function { module: "i", part: .Arithmetic, name: "I", since: 26, takes: "cc", gives_raw: false, import: .U256CheckedSub },
+  Function { module: "i", part: .Arithmetic, name: "J", since: 26, takes: "cc", gives_raw: false, import: .U256CheckedMul },
+  Function { module: "i", part: .Arithmetic, name: "K", since: 26, takes: "cU", gives_raw: false, import: .U256CheckedPow },
+  Function { module: "i", part: .Arithmetic, name: "L", since: 26, takes: "dd", gives_raw: false, import: .I256CheckedAdd },
+  Function { module: "i", part: .Arithmetic, name: "M", since: 26, takes: "dd", gives_raw: false, import: .I256CheckedSub },
+  Function { module: "i", part: .Arithmetic, name: "N", since: 26, takes: "dd", gives_raw: false, import: .I256CheckedMul },
+  Function { module: "i", part: .Arithmetic, name: "O", since: 26, takes: "dU", gives_raw: false, import: .I256CheckedPow },
+  Function { module: "p", part: .Chance, name: "_", since: 0, takes: "8", gives_raw: false, import: .PrngReseed },
+  Function { module: "p", part: .Chance, name: "0", since: 0, takes: "U", gives_raw: false, import: .PrngBytesNew },
+  Function { module: "p", part: .Chance, name: "1", since: 0, takes: "RR", gives_raw: true, import: .PrngU64InInclusiveRange },
+  Function { module: "p", part: .Chance, name: "2", since: 0, takes: ";", gives_raw: false, import: .PrngVecShuffle },
+  Function { module: "a", part: .Names, name: "1", since: 0, takes: "V", gives_raw: false, import: .StrkeyToAddress },
+  Function { module: "a", part: .Names, name: "2", since: 0, takes: "=", gives_raw: false, import: .AddressToStrkey },
+  Function { module: "a", part: .Names, name: "7", since: 26, takes: "V", gives_raw: false, import: .StrkeyToMuxedAddress },
+  Function { module: "a", part: .Names, name: "8", since: 26, takes: "V", gives_raw: false, import: .MuxedAddressToStrkey },
+  Function { module: "c", part: .Proofs, name: "_", since: 0, takes: "8", gives_raw: false, import: .ComputeHashSha256 },
+  Function { module: "c", part: .Proofs, name: "0", since: 0, takes: "888", gives_raw: false, import: .VerifySigEd25519 },
+  Function { module: "c", part: .Proofs, name: "1", since: 0, takes: "8", gives_raw: false, import: .ComputeHashKeccak256 },
+  Function { module: "c", part: .Proofs, name: "2", since: 0, takes: "88U", gives_raw: false, import: .RecoverKeyEcdsaSecp256k1 },
+  Function { module: "c", part: .Proofs, name: "3", since: 21, takes: "888", gives_raw: false, import: .VerifySigEcdsaSecp256r1 },
 ]
 
 /// Where a function is in the list.

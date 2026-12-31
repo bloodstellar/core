@@ -233,7 +233,9 @@ fn Dice.odd_code(mut d: Dice, code: Vec<u8>) -> Vec<u8> {
   let out = code.clone()
   if d.is_calm || d.often(50) { return out }
   for _ in 0..1 + d.below(3) {
-    match d.below(4) {
+    match d.below(5) {
+      // what it says about its version is at the end
+      4 => { out[out.len() - 1 - d.below(std.num.min(out.len(), 14))] = d.below(3).to_u8() },
       0 => { out[d.below(std.num.min(out.len(), 100))] = d.next().to_u8() },
       1 => { out[d.below(out.len())] ^= 1 << d.below(8).to_u8() },
       2 => { out = out[0..d.below(out.len()) + 1].to_vec() },

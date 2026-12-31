@@ -4,7 +4,7 @@ namespace stellar.machine
 
 fn amount_of(x: i64) -> stellar.xdr.Int128Parts { stellar.xdr.Int128Parts { hi: x >> 63, lo: x.to_u64() } }
 
-fn is_negative(x: stellar.xdr.Int128Parts) -> bool { x.hi < 0 }
+fn is_below_zero(x: stellar.xdr.Int128Parts) -> bool { x.hi < 0 }
 
 fn is_more_than_nothing(x: stellar.xdr.Int128Parts) -> bool { x.hi > 0 || x.hi == 0 && x.lo > 0 }
 
@@ -13,18 +13,18 @@ fn is_less(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> bool { x.h
 
 /// The sum of two amounts, or nothing if it is too large.
 @overflow(wrap)
-fn plus(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
+fn raised(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
   let lo = x.lo + y.lo
   let hi = x.hi + y.hi + (if lo < x.lo { 1 } else { 0 })
-  if is_negative(x) == is_negative(y) && is_negative(x) != (hi < 0) { return .None }
+  if is_below_zero(x) == is_below_zero(y) && is_below_zero(x) != (hi < 0) { return .None }
   .Some(stellar.xdr.Int128Parts { hi, lo })
 }
 
 @overflow(wrap)
-fn minus(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
+fn lowered(x: stellar.xdr.Int128Parts, y: stellar.xdr.Int128Parts) -> Option<stellar.xdr.Int128Parts> {
   let lo = x.lo - y.lo
   let hi = x.hi - y.hi - (if x.lo < y.lo { 1 } else { 0 })
-  if is_negative(x) != is_negative(y) && is_negative(x) != (hi < 0) { return .None }
+  if is_below_zero(x) != is_below_zero(y) && is_below_zero(x) != (hi < 0) { return .None }
   .Some(stellar.xdr.Int128Parts { hi, lo })
 }
 

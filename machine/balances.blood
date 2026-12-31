@@ -143,9 +143,9 @@ fn Host.line_flags(mut h: Host, key: stellar.xdr.LedgerKey) -> u32 fails { Fault
 @derive(Copy)
 struct Room { least: i64, most: i64 }
 
-const NO_NUMBER: Fault = .Of(.Value(.ArithDomain))
+const ODD_ROOM: Fault = .Of(.Value(.ArithDomain))
 
-fn sum(x: i64, y: i64) -> i64 fails { Fault } { std.i64.checked_add(x, y) catch { _ => fail NO_NUMBER } }
+fn sum(x: i64, y: i64) -> i64 fails { Fault } { std.i64.checked_add(x, y) catch { _ => fail ODD_ROOM } }
 
 fn Host.account_room(h: Host, account: stellar.xdr.AccountEntry) -> Room fails { Fault } {
   if account.balance < 0 { fail HOST_FAILED }
@@ -157,8 +157,8 @@ fn Host.account_room(h: Host, account: stellar.xdr.AccountEntry) -> Room fails {
       (first.liabilities.selling, first.liabilities.buying)
     },
   }
-  let reserved = std.i64.checked_mul(entries, h.now.reserve.to_i64()) catch { _ => fail NO_NUMBER }
-  Room { least: sum(reserved, selling)?, most: std.i64.checked_sub(std.i64.MAX, buying) catch { _ => fail NO_NUMBER } }
+  let reserved = std.i64.checked_mul(entries, h.now.reserve.to_i64()) catch { _ => fail ODD_ROOM }
+  Room { least: sum(reserved, selling)?, most: std.i64.checked_sub(std.i64.MAX, buying) catch { _ => fail ODD_ROOM } }
 }
 
 @overflow(wrap)
@@ -171,7 +171,7 @@ fn line_room(line: stellar.xdr.TrustLineEntry) -> Room fails { Fault } {
 
 /// Writes a changed entry back.
 fn Host.renew_entry(mut h: Host, key: stellar.xdr.LedgerKey, at: u64, move data: stellar.xdr.LedgerEntryData) fails { Fault } {
-  let ext = h.store.entry(at)?.ext.clone()
+  let ext = h.store.entry(at)?.ext
   h.vs.b.pay(COPY, ENTRY_EXT)?
   h.vs.b.pay(ALLOC, ENTRY)?
   h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data, ext }, .None)?
@@ -251,7 +251,7 @@ fn Host.receive(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fail
   }
   h.vs.b.pay(COPY, SHARED)?
   let old = h.own_balance(address)? ?? Balance { amount: amount_of(0), is_authorized: true, can_be_taken: h.issuer_says(ISSUER_CAN_TAKE)? }
-  let .Some(new) = plus(old.amount, amount) else { fail TOO_MUCH }
+  let .Some(new) = raised(old.amount, amount) else { fail TOO_MUCH }
   h.put_balance(address, Balance { amount: new, ..old })?
 }
 
@@ -273,7 +273,7 @@ fn Host.take(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails {
     return
   }
   if is_less(old.amount, amount) { fail NO_BALANCE }
-  let .Some(new) = minus(old.amount, amount) else { fail TOO_MUCH }
+  let .Some(new) = lowered(old.amount, amount) else { fail TOO_MUCH }
   h.put_balance(address, Balance { amount: new, ..old })?
 }
 
@@ -332,7 +332,7 @@ fn Host.trust(mut h: Host, shop: Shop, address: u64) fails { Fault } {
   let line = stellar.xdr.TrustLineEntry { account_id: name.account_id, asset: name.asset, balance: 0, limit: std.i64.MAX, flags, ext: .V0 }
   h.vs.b.pay(ALLOC, ENTRY)?
   entry.num_sub_entries += 1
-  let ext = h.store.entry(at)?.ext.clone()
+  let ext = h.store.entry(at)?.ext
   h.vs.b.pay(COPY, ENTRY_EXT)?
   h.vs.b.pay(ALLOC, ENTRY)?
   h.store.put(mut h.vs.b, key, new_entry(.Trustline(line)), .None)?
@@ -384,7 +384,7 @@ fn Host.spend_allowance(mut h: Host, from: u64, spender: u64, amount: stellar.xd
   let left = h.allowance(from, spender)?
   if is_less(left, amount) { fail NO_ALLOWANCE }
   if !is_more_than_nothing(amount) { return }
-  let .Some(rest) = minus(left, amount) else { fail TOO_MUCH }
+  let .Some(rest) = lowered(left, amount) else { fail TOO_MUCH }
   for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
   let key = h.allowance_key(from, spender)?
   let v = h.kept_for_sure(key, .Temporary)?

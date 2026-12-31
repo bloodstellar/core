@@ -1,0 +1,166 @@
+namespace stellar.machine
+
+/// A curve y^2 = x^3 + a * x + b that has a prime number of points.
+struct Curve {
+  // what coordinates are counted by, and what points are counted by
+  field: Modulus
+  order: Modulus
+  a: [u64; 4]
+  b: [u64; 4]
+  base: Point
+}
+
+/// A point as x / z and y / z, all of them numbers that have entered. The one that adds nothing has no z.
+struct Point { x: [u64; 4], y: [u64; 4], z: [u64; 4] }
+
+const SECP256K1: Curve = Curve.secp256k1()
+const SECP256R1: Curve = Curve.secp256r1()
+
+fn Curve.secp256k1() -> Curve {
+  Curve.of(
+    [0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xfffffffefffffc2f],
+    [0xffffffffffffffff, 0xfffffffffffffffe, 0xbaaedce6af48a03b, 0xbfd25e8cd0364141],
+    0,
+    [0, 0, 0, 7],
+    [0x79be667ef9dcbbac, 0x55a06295ce870b07, 0x029bfcdb2dce28d9, 0x59f2815b16f81798],
+    [0x483ada7726a3c465, 0x5da4fbfc0e1108a8, 0xfd17b448a6855419, 0x9c47d08ffb10d4b8],
+  )
+}
+
+fn Curve.secp256r1() -> Curve {
+  Curve.of(
+    [0xffffffff00000001, 0x0000000000000000, 0x00000000ffffffff, 0xffffffffffffffff],
+    [0xffffffff00000000, 0xffffffffffffffff, 0xbce6faada7179e84, 0xf3b9cac2fc632551],
+    3,
+    [0x5ac635d8aa3a93e7, 0xb3ebbd55769886bc, 0x651d06b0cc53b0f6, 0x3bce3c3e27d2604b],
+    [0x6b17d1f2e12c4247, 0xf8bce6e563a440f2, 0x77037d812deb33a0, 0xf4a13945d898c296],
+    [0x4fe342e2fe1a7f9b, 0x8ee7eb4a7c0f9e16, 0x2bce33576b315ece, 0xcbb6406837bf51f5],
+  )
+}
+
+/// A curve by its numbers as the standard writes them. `below` is how far `a` is below zero.
+fn Curve.of(p: [u64; 4], order: [u64; 4], below: u64, b: [u64; 4], x: [u64; 4], y: [u64; 4]) -> Curve {
+  let field = Modulus.of(turn(p))
+  let base = Point { x: field.enter(turn(x)), y: field.enter(turn(y)), z: field.one }
+  Curve {
+    a: field.sub(NOTHING, field.enter([below, 0, 0, 0])),
+    b: field.enter(turn(b)),
+    base,
+    order: Modulus.of(turn(order)),
+    field,
+  }
+}
+
+fn Curve.nowhere(c: Curve) -> Point { Point { x: NOTHING, y: c.field.one, z: NOTHING } }
+
+/// The sum of any two points, also of a point and itself. By Renes, Costello and Batina,
+/// "Complete addition formulas for prime order elliptic curves", 2015.
+fn Curve.add(c: Curve, p: Point, q: Point) -> Point {
+  let f = c.field
+  let (xx, yy, zz) = (f.mul(p.x, q.x), f.mul(p.y, q.y), f.mul(p.z, q.z))
+  let xy = f.sub(f.mul(f.add(p.x, p.y), f.add(q.x, q.y)), f.add(xx, yy))
+  let xz = f.sub(f.mul(f.add(p.x, p.z), f.add(q.x, q.z)), f.add(xx, zz))
+  let yz = f.sub(f.mul(f.add(p.y, p.z), f.add(q.y, q.z)), f.add(yy, zz))
+  let azz = f.mul(c.a, zz)
+  let m = f.add(f.mul(c.a, xz), f.thrice(f.mul(c.b, zz)))
+  let (less, more) = (f.sub(yy, m), f.add(yy, m))
+  let w = f.add(f.thrice(xx), azz)
+  let v = f.add(f.thrice(f.mul(c.b, xz)), f.mul(c.a, f.sub(xx, azz)))
+  Point {
+    x: f.sub(f.mul(xy, less), f.mul(yz, v)),
+    y: f.add(f.mul(less, more), f.mul(w, v)),
+    z: f.add(f.mul(yz, more), f.mul(xy, w)),
+  }
+}
+
+fn Modulus.thrice(n: Modulus, a: [u64; 4]) -> [u64; 4] { n.add(n.add(a, a), a) }
+
+/// `m` times the base and `n` times another point, together.
+fn Curve.add_times(c: Curve, m: [u64; 4], n: [u64; 4], p: Point) -> Point {
+  // all sums of up to three times each, so that two bits of both numbers are done at once
+  let sums: Vec<Point> = [c.nowhere()]
+  for i in 1..4 { sums.push(c.add(sums[i - 1], p)) }
+  for i in 4..16 { sums.push(c.add(sums[i - 4], c.base)) }
+  let sum = c.nowhere()
+  for i in 0..WIDE_BITS / 2 {
+    let twice = c.add(sum, sum)
+    twice = c.add(twice, twice)
+    sum = c.add(twice, sums[two_bits(m, n, WIDE_BITS / 2 - 1 - i)])
+  }
+  sum
+}
+
+/// Two bits of each of two numbers, which say where to find a sum.
+fn two_bits(m: [u64; 4], n: [u64; 4], i: u64) -> u64 {
+  let (part, at) = (2 * i / PART_BITS, 2 * i % PART_BITS)
+  (m[part] >> at & 3) << 2 | n[part] >> at & 3
+}
+
+/// Where a point is, or nothing for the one that is nowhere.
+fn Curve.place(c: Curve, p: Point) -> Option<([u64; 4], [u64; 4])> {
+  if p.z == NOTHING { return .None }
+  let f = c.field
+  let part = f.invert(p.z)
+  .Some((f.leave(f.mul(p.x, part)), f.leave(f.mul(p.y, part))))
+}
+
+/// The point at a place, if the curve goes through it.
+fn Curve.point(c: Curve, x: [u64; 4], y: [u64; 4]) -> Option<Point> {
+  let f = c.field
+  if !is_below(x, f.m) || !is_below(y, f.m) { return .None }
+  let p = Point { x: f.enter(x), y: f.enter(y), z: f.one }
+  if f.mul(p.y, p.y) == c.height(p.x) { .Some(p) } else { .None }
+}
+
+/// The square of y where x is.
+fn Curve.height(c: Curve, x: [u64; 4]) -> [u64; 4] {
+  let f = c.field
+  f.add(f.mul(f.add(f.mul(x, x), c.a), x), c.b)
+}
+
+/// The point with a certain x whose y is odd or not.
+fn Curve.point_above(c: Curve, x: [u64; 4], is_odd: bool) -> Option<Point> {
+  let f = c.field
+  if !is_below(x, f.m) { return .None }
+  let square = c.height(f.enter(x))
+  // this is a root, if there is one, for all fields that leave 3 when they are divided by 4
+  let y = f.power(square, shift_down(plus(f.m, UNIT).0, 2, 0))
+  if f.mul(y, y) != square { return .None }
+  let y = if (f.leave(y)[0] & 1 == 1) == is_odd { y } else { f.sub(NOTHING, y) }
+  .Some(Point { x: f.enter(x), y, z: f.one })
+}
+
+/// A signature of the kind that both curves have.
+@derive(Copy)
+struct Signed { r: [u64; 4], s: [u64; 4] }
+
+/// Reads a signature. Of the two that always go together only the one with the smaller `s` counts.
+fn Curve.signature(c: Curve, bytes: [u8]) -> Option<Signed> {
+  if bytes.len() != 64 { return .None }
+  let (r, s) = (from_big_endian(bytes[0..32]), from_big_endian(bytes[32..64]))
+  let n = c.order.m
+  if r == NOTHING || s == NOTHING || !is_below(r, n) || !is_below(s, n) || is_below(minus(n, s).0, s) { return .None }
+  .Some(Signed { r, s })
+}
+
+/// If the owner of a key has signed something with this hash.
+fn Curve.has_signed(c: Curve, key: Point, hash: [u8], signature: Signed) -> bool {
+  let n = c.order
+  let part = n.invert(n.enter(signature.s))
+  // one of them has entered and the other has not, so the product has not
+  let (u, v) = (n.mul(from_big_endian(hash), part), n.mul(signature.r, part))
+  let .Some(place) = c.place(c.add_times(u, v, key)) else { return false }
+  let x = place.0
+  signature.r == (if is_below(x, n.m) { x } else { minus(x, n.m).0 })
+}
+
+/// The key that has made a signature. `hint` says which of the four that are possible it is.
+fn Curve.signer(c: Curve, hash: [u8], signature: Signed, hint: u64) -> Option<([u64; 4], [u64; 4])> {
+  let n = c.order
+  let (x, is_too_large) = if hint & 2 == 2 { plus(signature.r, n.m) } else { (signature.r, false) }
+  if is_too_large { return .None }
+  let .Some(p) = c.point_above(x, hint & 1 == 1) else { return .None }
+  let part = n.invert(n.enter(signature.r))
+  let (u, v) = (n.mul(from_big_endian(hash), part), n.mul(signature.s, part))
+  c.place(c.add_times(n.sub(NOTHING, u), v, p))
+}

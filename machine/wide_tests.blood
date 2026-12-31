@@ -1,0 +1,96 @@
+namespace stellar.machine
+
+fn big(a: [u64; 4]) -> std.bigint.BigInt {
+  let sum = std.bigint.BigInt.zero()
+  for part in turn(a) { sum = sum.shl(PART_BITS).add(std.bigint.BigInt.from_u64(part)) }
+  sum
+}
+
+fn big_signed(a: [u64; 4]) -> std.bigint.BigInt { if is_negative(a) { big(size_of(a)).neg() } else { big(a) } }
+
+/// A number from a stream, short or long, or right at one of the ends.
+fn Stream.wide(mut s: Stream) -> [u64; 4] {
+  let ends = [NOTHING, UNIT, [std.u64.MAX; 4], LOWEST, minus(LOWEST, UNIT).0, [0, 0, 1, 0]]
+  let kind = s.below(8)
+  if kind == 0 { return ends[s.below(6)] }
+  let x = shift_down([s.long(), s.long(), s.long(), s.long()], s.below(256), 0)
+  if kind < 4 { negated(x) } else { x }
+}
+
+/// If a result is what it should be, and is only missing where it does not fit.
+fn is_right(found: Option<[u64; 4]>, wanted: std.bigint.BigInt, has_sign: bool) -> bool {
+  let top = std.bigint.BigInt.one().shl(if has_sign { 255 } else { 256 })
+  let bottom = if has_sign { top.neg() } else { std.bigint.BigInt.zero() }
+  let .Some(x) = found else { return wanted >= top || wanted < bottom }
+  (if has_sign { big_signed(x) } else { big(x) }) == wanted
+}
+
+test "wide numbers are counted right" {
+  let s = Stream { key: [1; 32] }
+  for _ in 0..3_000 {
+    let (a, b) = (s.wide(), s.wide())
+    let (x, y, p, q) = (big(a), big(b), big_signed(a), big_signed(b))
+    assert is_right(unless(plus(a, b)), x.add(y), false)
+    assert is_right(unless(minus(a, b)), x.sub(y), false)
+    assert is_right(times(a, b), x.mul(y), false)
+    assert is_right(plus_signed(a, b), p.add(q), true)
+    assert is_right(minus_signed(a, b), p.sub(q), true)
+    assert is_right(times_signed(a, b), p.mul(q), true)
+    if b == NOTHING {
+      assert split(a, b).is_none()
+      assert split_signed(a, b).is_none()
+      continue
+    }
+    let (often, rest) = x.div_rem(y)?
+    let .Some(found) = split(a, b) else { assert false }
+    assert big(found.0) == often
+    assert big(found.1) == rest
+    let (often, rest) = p.div_rem(q)?
+    match split_signed(a, b) {
+      .None => assert a == LOWEST && b == [std.u64.MAX; 4],
+      .Some(both) => {
+        assert big_signed(both.0) == often
+        assert big_signed(both.1) == (if rest.is_neg() { rest.add(q.abs()) } else { rest })
+      },
+    }
+  }
+}
+
+test "wide numbers are moved right" {
+  let s = Stream { key: [2; 32] }
+  let all = std.bigint.BigInt.one().shl(WIDE_BITS)
+  for _ in 0..2_000 {
+    let (a, n) = (s.wide(), s.below(256))
+    assert big(shift_up(a, n)) == big(a).shl(n).rem(all)?
+    assert big(shift_down(a, n, 0)) == big(a).shr(n)
+    if is_negative(a) { assert is_negative(shift_down(a, n, std.u64.MAX)) }
+  }
+  assert shift_down(LOWEST, 255, std.u64.MAX) == [std.u64.MAX; 4]
+  assert shift_down(LOWEST, 64, std.u64.MAX) == [0, 0, 0x8000000000000000, std.u64.MAX]
+}
+
+test "powers are only missing where they do not fit" {
+  assert power([2, 0, 0, 0], 255, false) == .Some(LOWEST)
+  assert power([2, 0, 0, 0], 256, false).is_none()
+  assert power([2, 0, 0, 0], 255, true).is_none()
+  assert power(negated([2, 0, 0, 0]), 255, true) == .Some(LOWEST)
+  assert power(NOTHING, 0, false) == .Some(UNIT)
+  assert power(negated(UNIT), std.u32.MAX.to_u64(), true) == .Some(negated(UNIT))
+}
+
+test "numbers that are counted by a modulus come out right" {
+  let s = Stream { key: [3; 32] }
+  for m in [EDWARDS_P, EDWARDS_ORDER, [0xffffffffffffffff, 0xfffffffffffffffe, 0xbaaedce6af48a03b, 0xbfd25e8cd0364141]] {
+    let n = Modulus.of(turn(m))
+    let whole = big(n.m)
+    for _ in 0..500 {
+      let (a, b) = (s.wide(), s.wide())
+      let (x, y) = (n.enter(a), n.enter(b))
+      assert big(n.leave(x)) == big(a).rem(whole)?
+      assert big(n.leave(n.mul(x, y))) == big(a).mul(big(b)).rem(whole)?
+      assert big(n.leave(n.add(x, y))) == big(a).add(big(b)).rem(whole)?
+      assert n.add(n.sub(x, y), y) == x
+      if x != NOTHING { assert n.mul(x, n.invert(x)) == n.one }
+    }
+  }
+}

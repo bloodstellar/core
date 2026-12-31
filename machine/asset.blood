@@ -71,7 +71,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       return h.vs.make_amount(left)?
     },
     "approve" => {
-      if is_negative(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail NEGATIVE }
       h.ask(shop, args[0])?
       h.keep_instance()?
       for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
@@ -93,7 +93,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       return if h.is_authorized(args[0])? { TRUE } else { FALSE }
     },
     "transfer" => {
-      if is_negative(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail NEGATIVE }
       let to = if type_of(args[1]) == MUXED_OBJECT { h.plain_address(args[1])? } else { args[1] }
       h.ask(shop, args[0])?
       h.keep_instance()?
@@ -103,7 +103,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say_transfer(args[0], to, id, amount)?
     },
     "transfer_from" => {
-      if is_negative(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail NEGATIVE }
       h.ask(shop, args[0])?
       h.keep_instance()?
       h.spend_allowance(args[1], args[0], amount)?
@@ -127,7 +127,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say_amount("burn", args[1], .None, amount)?
     },
     "clawback" => {
-      if is_negative(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail NEGATIVE }
       h.vs.b.pay(COPY, SHARED)?
       h.check_clawback(args[0])?
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
@@ -146,7 +146,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say(topics, args[1])?
     },
     "mint" => {
-      if is_negative(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail NEGATIVE }
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
       h.ask_admin(shop)?
       h.keep_instance()?
@@ -252,6 +252,7 @@ fn Host.about(mut h: Host) -> Vec<u64> fails { Fault } {
 fn Host.title(mut h: Host) -> u64 fails { Fault } { h.about()?[1] }
 
 /// Which asset the contract is for, as it has noted it itself.
+@derive(Copy)
 enum Noted {
   Native
   Credit { size: u64, code: u64, issuer: u64 }
@@ -297,7 +298,7 @@ fn Host.is_issuer(mut h: Host, address: u64) -> bool fails { Fault } {
 }
 
 fn Host.check_burn(mut h: Host, from: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
-  if is_negative(amount) { fail NEGATIVE }
+  if is_below_zero(amount) { fail NEGATIVE }
   if h.noted()? is .Native { fail NOT_SUPPORTED }
   if h.is_issuer(from)? { fail NOT_SUPPORTED }
 }
@@ -411,9 +412,9 @@ fn Host.say(mut h: Host, topics: u64, data: u64) fails { Fault } {
 }
 
 fn Host.topics(mut h: Host, name: str, address: u64) -> u64 fails { Fault } {
-  let name = h.name(name)?
+  let first = h.name(name)?
   let title = h.title()?
-  h.vs.new_list([name, address, title])?
+  h.vs.new_list([first, address, title])?
 }
 
 /// Tells that an amount came to an address or went away from it. The address may have come with a number.
@@ -424,13 +425,13 @@ fn Host.say_amount(mut h: Host, name: str, address: u64, id: Option<u64>, amount
 }
 
 fn Host.amount_with(mut h: Host, id: Option<u64>, amount: stellar.xdr.Int128Parts) -> u64 fails { Fault } {
-  let .Some(id) = id else { return h.vs.make_amount(amount)? }
+  let .Some(to_id) = id else { return h.vs.make_amount(amount)? }
   let table = h.vs.add(MAP_OBJECT, .Table([]))?
   h.vs.b.visit(1)?
   let v = h.vs.make_amount(amount)?
   table = h.with_pair(table, h.name("amount")?, v)?
   let name = h.name("to_muxed_id")?
-  let v = h.vs.make_number(.U64(id), U64_OBJECT)?
+  let v = h.vs.make_number(.U64(to_id), U64_OBJECT)?
   h.with_pair(table, name, v)?
 }
 

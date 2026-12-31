@@ -16,6 +16,7 @@ struct Host {
   // what the contract was last told that it may use
   given: u64 = 0
   fault: Option<Fault> = .None
+  source: Stream
 }
 
 impl stellar.engine.Env<Shop> for Host {
@@ -65,6 +66,10 @@ fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: 
     .Lists => h.on_list(f.import, a, mut memory)?,
     .Ledger => h.on_ledger(f.import, a)?,
     .Bytes => h.on_bytes(f.import, a, mut memory)?,
+    .Arithmetic => h.on_arithmetic(f.import, a)?,
+    .Chance => h.on_chance(f.import, a)?,
+    .Names => h.on_name(f.import, a)?,
+    .Proofs => h.on_proof(f.import, a)?,
   }
   let answer = result
   if !f.gives_raw {

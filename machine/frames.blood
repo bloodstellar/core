@@ -11,6 +11,8 @@ struct Frame {
   has_memory: bool = false
   // if it is fine that the contract does not have the function
   may_lack: bool = false
+  // the random numbers of the contract
+  chance: Chance = Chance {}
   // what the contract calls its objects by
   handles: Vec<u64> = []
   // the data in the entry of the contract itself, as it is in the ledger and as the contract sees it

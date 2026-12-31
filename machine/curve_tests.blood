@@ -1,0 +1,75 @@
+namespace stellar.machine
+
+/// If a key as a contract writes it has signed something.
+fn has_signed_r1(key: str, hash: str, signature: str) -> bool {
+  let bytes = hex(key)
+  let .Some(point) = SECP256R1.point(from_big_endian(bytes[0..32]), from_big_endian(bytes[32..64])) else { return false }
+  let .Some(signed) = SECP256R1.signature(hex(signature)) else { return false }
+  SECP256R1.has_signed(point, hex(hash), signed)
+}
+
+test "signatures of secp256r1 are right where the standard says so" {
+  // NIST, FIPS 186-3 test vectors, P-256 with SHA-256, with the smaller s of the two that fit
+  let cases: [(str, str, str, bool); 15] = [
+    ("87f8f2b218f49845f6f10eec3877136269f5c1a54736dbdf69f89940cad41555e15f369036f49842fac7a86c8a2b0557609776814448b8f5e84aa9f4395205e9", "a82c31412f537135d1c418bd7136fb5fde9426e70c70e7c2fb11f02f30fdeae2", "d19ff48b324915576416097d2544f7cbdf8768b1454ad20e0baac50e211f23b05c17e1a5cee32001d2b87b6b6085d34ab1403704877257749d2b6916587add8b", false),
+    ("5cf02a00d205bdfee2016f7421807fc38ae69e6b7ccd064ee689fc1a94a9f7d2ec530ce3cc5c9d1af463f264d685afe2b4db4b5828d7e61b748930f3ce622a85", "5984eab8854d0a9aa5f0c70f96deeb510e5f9ff8c51befcdc3c41bac53577f22", "dc23d130c6117fb5751201455e99f36f59aba1a6a21cf2d0e7481a97451d6693293188f63e7240cb2b07558dbf6dd2393aa7cc3d4e4bdd3ca3eef9695eae23c5", false),
+    ("2ddfd145767883ffbb0ac003ab4a44346d08fa2570b3120dcce94562422244cb5f70c7d11ac2b7a435ccfbbae02c3df1ea6b532cc0e9db74f93fffca7c6f9a64", "44b02ad3088076f997220a68ff0b27a58ecfa528b604427097cce5ca956274c5", "9913111cff6f20c5bf453a99cd2c2019a4e749a49724a08774d14e4c113edda86b9832b22de134aa4f354f565bac4bcc3662a654949d0960d1c4048ad3fc5f85", false),
+    ("e424dc61d4bb3cb7ef4344a7f8957a0c5134e16f7a67c074f82e6e12f49abf3c970eed7aa2bc48651545949de1dddaf0127e5965ac85d1243d6f60e7dfaee927", "d1b8ef21eb4182ee270638061063a3f3c16c114e33937f69fb232cc833965a94", "bf96b99aa49c705c910be33142017c642ff540c76349b9dab72f981fd9347f4f17c55095819089c2e03b9cd415abdf12444e323075d98f31920b9e0f57ec871c", true),
+    ("e0fc6a6f50e1c57475673ee54e3a57f9a49f3328e743bf52f335e3eeaa3d28647f59d689c91e463607d9194d99faf316e25432870816dde63f5d4b373f12f22a", "b9336a8d1f3e8ede001d19f41320bc7672d772a3d2cb0e435fff3c27d6804a2c", "1d75830cd36f4c9aa181b2c4221e87f176b7f05b7c87824e82e396c88315c40734d534fd25369104ac5cd2b5f27a2f3cd85da58c5f93b18fe96ac6ae594964f7", true),
+    ("a849bef575cac3c6920fbce675c3b787136209f855de19ffe2e8d29b31a5ad86bf5fe4f7858f9b805bd8dcc05ad5e7fb889de2f822f3d8b41694e6c55c16b471", "640c13e290147a48c83e0ea75a0f92723cda125ee21a747e34c8d1b36f16cf2d", "25acc3aa9d9e84c7abf08f73fa4195acc506491d6fc37cb9074528a7db87b9d664de2a49da612c0e10f820139336f2c585619d90c5f4f6294d1696cff490101a", false),
+    ("3dfb6f40f2471b29b77fdccba72d37c21bba019efa40c1c8f91ec405d7dcc5dff22f953f1e395a52ead7f3ae3fc47451b438117b1e04d613bc8555b7d6e6d1bb", "8a3e7ad7b9b1b0cdc48e58d1e651fe6d710fef1420addeb61582bdd982d2b44c", "548886278e5ec26bed811dbb72db1e154b6f17be70deb1b210107decb1ec2a5a16c40141d0eb0c28d835cd4b9b419196a4679bd1d1e9af355d602e8b26d436dc", false),
+    ("69b7667056e1e11d6caf6e45643f8b21e7a4bebda463c7fdbc13bc98efbd0214d3f9b12eb46c7c6fda0da3fc85bc1fd831557f9abc902a3be3cb3e8be7d1aa2f", "d80e9933e86769731ec16ff31e6821531bcf07fcbad9e2ac16ec9e6cb343a870", "288f7a1cd391842cce21f00e6f15471c04dc182fe4b14d92dc18910879799790247b3c4e89a3bcadfea73c7bfd361def43715fa382b8c3edf4ae15d6e55e9979", false),
+    ("bf02cbcf6d8cc26e91766d8af0b164fc5968535e84c158eb3bc4e2d79c3cc682069ba6cb06b49d60812066afa16ecf7b51352f2c03bd93ec220822b1f3dfba03", "7c1048884558961c7e178b3a9b22583fca0d17f355a9887e2f96d363d2a776a3", "f5acb06c59c2b4927fb852faa07faf4b1852bbb5d06840935e849c4d293d1bad049dab79c89cc02f1484c437f523e080a75f134917fda752f2d5ca397addfe5d", false),
+    ("224a4d65b958f6d6afb2904863efd2a734b31798884801fcab5a590f4d6da9de178d51fddada62806f097aa615d33b8f2404e6b1479f5fd4859d595734d6d2b9", "4c8d1afb724ad0c2ec458d866ac1dbb4497e273bbf05f88153102987e376fa75", "87b93ee2fecfda54deb8dff8e426f3c72c8864991f8ec2b3205bb3b416de93d24044a24df85be0cc76f21a4430b75b8e77b932a87f51e4eccbc45c263ebf8f66", false),
+    ("43691c7795a57ead8c5c68536fe934538d46f12889680a9cb6d055a066228369f8790110b3c3b281aa1eae037d4f1234aff587d903d93ba3af225c27ddc9ccac", "8581034ec7d7a6b163d71820923f616b362748f2846042c9896d8e4bf7577960", "8acd62e8c262fa50dd9840480969f4ef70f218ebf8ef9584f199031132c6b1ce3035812b2bcb804e5d61ad94bc3cb751a00034a062248569862b2720229a03fd", false),
+    ("9157dbfcf8cf385f5bb1568ad5c6e2a8652ba6dfc63bc1753edf5268cb7eb596972570f4313d47fc96f7c02d5594d77d46f91e949808825b3d31f029e8296405", "e5b30e0041a33281210644938d9aaa15ef2c1247b4178f7ca1ee935ce23daabc", "dfaea6f297fa320b707866125c2a7d5d515b51a503bee817de9faa343cc48eeb7087f527ec063c1b5b0805b3ae67cc1fcd20536a838deca0447391610bcbc05f", false),
+    ("072b10c081a4c1713a294f248aef850e297991aca47fa96a7470abe3b8acfdda9581145cca04a0fb94cedce752c8f0370861916d2a94e7c647c5373ce6a4c8f5", "edd72dc0aa91649e09e2489c37ec27efab3b61953762c6b4532a9b1cd08a500d", "09f5483eccec80f9d104815a1be9cc1a8e5b12b6eb482a65c6907b7480cf4f195b06f1a8f3a1b14896934d891ae9a4951f9e9767c837edf04c4b46802c3cedc4", false),
+    ("09308ea5bfad6e5adf408634b3d5ce9240d35442f7fe116452aaec0d25be8c24f40c93e023ef494b1c3079b2d10ef67f3170740495ce2cc57f8ee4b0618b8ee5", "0d06ba42d256062e16b319a0f3099109518a765f26bac3b9f56930d965617726", "5cc8aa7c35743ec0c23dde88dabd5e4fcd0192d2116f6926fef788cddb754e736363fba0455e47d83cd07d531f2e7250fd88e53eef4ba0c303c5912871d31a6a", false),
+    ("2d98ea01f754d34bbc3003df5050200abf445ec728556d7ed7d5c54c55552b6d9b52672742d637a32add056dfd6d8792f2a33c2e69dafabea09b960bc61e230a", "41007876926a20f821d72d9c6f2c9dae6c03954123ea6e6939d7e6e669438891", "06108e525f845d0155bf60193222b3219c98e3d49424c2fb2a0987f825c1795962b5cdd591e5b507e560167ba8f6f7cda74673eb315680cb89ccbc4eec477dce", true),
+  ]
+  for c in cases { assert has_signed_r1(c.0, c.1, c.2) == c.3 }
+}
+
+test "the signer of something is found on secp256k1" {
+  // from go-ethereum, crypto/secp256k1/secp256_test.go
+  let hash = hex("ce0677bb30baa8cf067c88db9811f4333d131bf8bcf12fe7065d211dce971008")
+  let .Some(signed) = SECP256K1.signature(hex("90f27b8b488db00b00606796d2987f6a5f59ae62ea05effe84fef5b8b0e549984a691139ad57a3f0b906637673aa2f63d1f55cb1a69199d4009eea23ceaddc93")) else { assert false }
+  let .Some(key) = SECP256K1.signer(hash, signed, 1) else { assert false }
+  assert big_endian(turn(key.0)) == hex("e32df42865e97135acfb65f3bae71bdc86f4d49150ad6a440b6f15878109880a")
+  assert big_endian(turn(key.1)) == hex("0a2b2667f7e725ceea70c673093bf67663e0312623c8e091b13cf2c0f11ef652")
+  let .Some(point) = SECP256K1.point(key.0, key.1) else { assert false }
+  assert SECP256K1.has_signed(point, hash, signed)
+  // there are hardly any points whose x is that large
+  assert SECP256K1.signer(hash, signed, 3).is_none()
+}
+
+test "a curve ends where its number of points says" {
+  for c in [SECP256K1, SECP256R1] {
+    assert c.point(c.field.leave(c.base.x), c.field.leave(c.base.y)).is_some()
+    assert c.place(c.add_times(c.order.m, NOTHING, c.base)).is_none()
+    let .Some(last) = c.place(c.add_times(minus(c.order.m, UNIT).0, NOTHING, c.base)) else { assert false }
+    assert last.0 == c.field.leave(c.base.x)
+    // both ways to multiply come together, also where a point meets itself or its opposite
+    for n in 0..20u64 {
+      let one = c.place(c.add_times([n, 0, 0, 0], [n + 1, 0, 0, 0], c.base))
+      assert one == c.place(c.add_times([2 * n + 1, 0, 0, 0], NOTHING, c.base))
+    }
+  }
+}
+
+test "a signature has one form only" {
+  let c = SECP256R1
+  let (n, half) = (c.order.m, shift_down(c.order.m, 1, 0))
+  assert c.signature(two(UNIT, half)).is_some()
+  assert c.signature(two(UNIT, plus(half, UNIT).0)).is_none()
+  assert c.signature(two(NOTHING, UNIT)).is_none()
+  assert c.signature(two(UNIT, NOTHING)).is_none()
+  assert c.signature(two(n, UNIT)).is_none()
+  assert c.signature(two(minus(n, UNIT).0, UNIT)).is_some()
+}
+
+fn two(r: [u64; 4], s: [u64; 4]) -> Vec<u8> {
+  let out = big_endian(turn(r))
+  out.push_bytes(big_endian(turn(s)))
+  out
+}

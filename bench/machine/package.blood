@@ -9,6 +9,7 @@ Package {
     Dep { name: "stellar.buckets" },
     Dep { name: "stellar.engine" },
     Dep { name: "stellar.machine" },
+    Dep { name: "stellar.strkey" },
     Dep { name: "stellar.host", allow_ffi: true },
   ]
 }

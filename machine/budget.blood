@@ -10,15 +10,26 @@ const VISIT: u64 = 5
 const WRITE: u64 = 6
 const READ: u64 = 7
 const SHA256: u64 = 8
-const ED25519_KEY: u64 = 9
-const ED25519: u64 = 10
+const EDWARDS_KEY: u64 = 9
+const EDWARDS_CHECK: u64 = 10
 const PARSE_OLD: u64 = 11
 const START_OLD: u64 = 12
 const INVOKE: u64 = 13
+const KECCAK: u64 = 14
+const CURVE_SIGNATURE: u64 = 15
+const RECOVER: u64 = 16
+const ADD_WIDE: u64 = 17
+const MULTIPLY_WIDE: u64 = 18
+const DIVIDE_WIDE: u64 = 19
+const POWER_WIDE: u64 = 20
+const SHIFT_WIDE: u64 = 21
+const DRAW: u64 = 22
 const PARSE: u64 = 23
 const START: u64 = 33
+const CURVE_KEY: u64 = 43
+const CURVE_CHECK: u64 = 44
 // those above are never used here
-const KINDS: u64 = 43
+const KINDS: u64 = 45
 
 /// How deep a call may go into itself or into a value.
 const MOST_DEPTH: u32 = 100

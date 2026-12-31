@@ -1,0 +1,272 @@
+namespace machine_bench
+
+// Keys, signatures and addresses that a made-up contract starts with. Most of them are right, and the
+// others are wrong in a way that is close to right.
+
+/// Bytes in the memory of the contract that stand for an argument.
+@derive(Copy)
+struct Exhibit { letter: u8, at: u64, size: u64 }
+
+struct Exhibits {
+  // where they start in the memory
+  from: u64
+  bytes: Vec<u8> = []
+  list: Vec<Exhibit> = []
+  // which of the four keys has signed
+  hint: u64 = 0
+}
+
+fn Exhibits.add(mut x: Exhibits, letter: u8, bytes: [u8]) {
+  x.list.push(Exhibit { letter, at: x.from + x.bytes.len(), size: bytes.len() })
+  x.bytes.push_bytes(bytes)
+}
+
+fn Exhibits.find(x: Exhibits, letter: u8) -> Option<Exhibit> {
+  for e in x.list { if e.letter == letter { return .Some(e) } }
+  .None
+}
+
+/// Where the argument for a letter is. It is made together with those that belong to it when it is first needed.
+fn Dice.exhibit(mut d: Dice, mut x: Exhibits, letter: u8) -> Option<Exhibit> {
+  if x.find(letter) is .Some(e) { return .Some(e) }
+  match letter {
+    'K' | 'X' | 'Z' => d.sign_ed25519(mut x),
+    'G' | 'D' | 'H' => d.sign_secp256r1(mut x),
+    'I' | 'J' => d.sign_secp256k1(mut x),
+    'L' => {
+      let seed = d.bytes(32)
+      x.add('L', d.bend(seed))
+    },
+    'T' => {
+      let text = d.address_text(false)
+      x.add('T', text)
+    },
+    'M' => {
+      let text = d.address_text(true)
+      x.add('M', text)
+    },
+    _ => { return .None },
+  }
+  x.find(letter)
+}
+
+/// Changes a bit or the size, but seldom.
+fn Dice.bend(mut d: Dice, bytes: [u8]) -> Vec<u8> {
+  let out = bytes.to_vec()
+  if d.often(93) || out.is_empty() { return out }
+  match d.below(4) {
+    0 => out.push(d.next().to_u8()),
+    1 => out.truncate(out.len() - 1),
+    _ => {
+      let at = d.below(out.len())
+      out[at] = out[at] ^ 1 << d.below(8).to_u8()
+    },
+  }
+  out
+}
+
+fn Dice.wide(mut d: Dice) -> [u64; 4] { [d.next(), d.next(), d.next(), d.next()] }
+
+/// A number that is counted by a modulus.
+fn Dice.within(mut d: Dice, n: stellar.machine.Modulus) -> [u64; 4] { n.leave(n.enter(d.wide())) }
+
+fn low_first(a: [u64; 4]) -> Vec<u8> {
+  let out: Vec<u8> = Vec.with_capacity(32)
+  for part in a { out.push_u64_le(part) }
+  out
+}
+
+fn high_first(a: [u64; 4]) -> Vec<u8> { stellar.machine.big_endian(stellar.machine.turn(a)) }
+
+/// Both parts of something behind each other.
+fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+  let out = a.to_vec()
+  out.push_bytes(b)
+  out
+}
+
+const TRIES_TO_SIGN: u64 = 24
+
+fn Dice.sign_ed25519(mut d: Dice, mut x: Exhibits) {
+  let e = stellar.machine.EDWARDS
+  let n = e.order
+  let message = d.bytes(d.length())
+  let (key, signature): (Vec<u8>, Vec<u8>) = match d.below(12) {
+    0 => (d.odd_point(), joined(d.odd_point(), low_first(if d.often(50) { stellar.machine.NOTHING } else { d.within(n) }))),
+    1 => {
+      let secret = d.hash()
+      (std.crypto.ed25519_public(secret).to_vec(), joined(d.odd_point(), low_first(d.within(n))))
+    },
+    2 | 3 | 4 => {
+      // a small point is added to the key and to the signature, which only cancel out each other sometimes
+      let secret = if d.often(80) { d.within(n) } else { stellar.machine.NOTHING }
+      let owner = e.add(e.add_times(secret, stellar.machine.NOTHING, e.base), d.small_point())
+      let name = e.write(owner).to_vec()
+      loop (left: u64 = TRIES_TO_SIGN) {
+        let nonce = if d.often(80) { d.within(n) } else { stellar.machine.NOTHING }
+        let point = e.add(e.add_times(nonce, stellar.machine.NOTHING, e.base), d.small_point())
+        let start = e.write(point)
+        let question = e.question(start, name, message)
+        let s = n.add(nonce, n.mul(n.enter(question), secret))
+        // the sum is right for points that are too small as well, which only their size can give away
+        let sum = e.add(point, e.add_times(stellar.machine.NOTHING, question, owner))
+        if left == 0 || e.write(sum) == e.write(e.add_times(s, stellar.machine.NOTHING, e.base)) { break (name, joined(start, low_first(s))) }
+        continue(left - 1)
+      }
+    },
+    kind => {
+      let secret = d.hash()
+      let signature = std.crypto.ed25519_sign_bytes(secret, message).to_vec()
+      if kind == 5 {
+        // the same number once more around
+        let s = stellar.machine.plus(stellar.machine.from_little_endian(signature[32..64]), n.m).0
+        signature = joined(signature[0..32], low_first(s))
+      }
+      (std.crypto.ed25519_public(secret).to_vec(), signature)
+    },
+  }
+  x.add('K', d.bend(key))
+  x.add('X', d.bend(message))
+  x.add('Z', d.bend(signature))
+}
+
+/// One of the eight points that are too small for a key.
+fn Dice.small_point(mut d: Dice) -> stellar.machine.EdwardsPoint {
+  let e = stellar.machine.EDWARDS
+  loop {
+    if e.read(low_first(d.wide())) is .Some(p) { break e.add_times(stellar.machine.NOTHING, e.order.m, p) }
+  }
+}
+
+/// A point that is small, or written in a way that it should not be.
+fn Dice.odd_point(mut d: Dice) -> Vec<u8> {
+  let e = stellar.machine.EDWARDS
+  let y = stellar.machine.from_little_endian(e.write(d.small_point()))
+  let sign = y[3] & 1 << 63
+  y[3] = y[3] ^ sign
+  if d.often(50) { y = [d.below(19), 0, 0, 0] }
+  if y[1] | y[2] | y[3] == 0 && y[0] < 19 && d.often(70) { y = stellar.machine.plus(y, e.field.m).0 }
+  if d.often(20) { sign = sign ^ 1 << 63 }
+  y[3] = y[3] | sign
+  low_first(y)
+}
+
+/// A signature and which key it belongs to, by a secret that is chosen for it.
+fn Dice.sign(mut d: Dice, c: stellar.machine.Curve, secret: [u64; 4], hash: [u8]) -> (stellar.machine.Signed, u64) {
+  let n = c.order
+  let nonce = d.within(n)
+  let (r, y) = c.place(c.add_times(nonce, stellar.machine.NOTHING, c.base)) ?? (stellar.machine.UNIT, stellar.machine.UNIT)
+  let sum = n.add(n.enter(stellar.machine.from_big_endian(hash)), n.mul(n.enter(r), n.enter(secret)))
+  let s = n.leave(n.mul(sum, n.invert(n.enter(nonce))))
+  let other = stellar.machine.minus(n.m, s).0
+  let is_high = stellar.machine.is_below(other, s)
+  let hint = y[0] & 1
+  // now and then the larger of both is left as it is
+  if is_high && d.often(95) { return (stellar.machine.Signed { r, s: other }, hint ^ 1) }
+  (stellar.machine.Signed { r, s }, hint)
+}
+
+fn Dice.digest(mut d: Dice) -> Vec<u8> {
+  match d.below(12) {
+    0 => Vec.filled(32, 0xFF),
+    1 => Vec.filled(32, 0),
+    _ => d.bytes(32),
+  }
+}
+
+/// Numbers that are too small or too large, in place of one of a signature.
+fn Dice.spoil(mut d: Dice, n: stellar.machine.Modulus, mut signed: stellar.machine.Signed) {
+  if d.often(94) { return }
+  let odd = [stellar.machine.NOTHING, n.m, stellar.machine.minus(n.m, stellar.machine.UNIT).0, [std.u64.MAX; 4], stellar.machine.UNIT][d.below(5)]
+  if d.often(50) { signed.r = odd } else { signed.s = odd }
+}
+
+/// The x of a point of secp256r1 whose y is 5.
+const LOW_X: [u64; 4] = [0xb176f692de8de1d7, 0x4cffaf35841022ca, 0x0a92738ceb345f84, 0xd7325d7646cd60d8]
+
+/// A signature by a key that is so far to the left or so low that it can also be written once more around.
+/// Nobody knows the secret, so the hash is chosen for the signature.
+fn Dice.sign_at_edge(mut d: Dice, mut x: Exhibits) {
+  let c = stellar.machine.SECP256R1
+  let n = c.order
+  let is_low = d.often(50)
+  let left: [u64; 4] = if is_low { LOW_X } else { [d.next(), d.next(), 0, 0] }
+  let .Some(key) = c.point_above(left, true) else { return d.sign_at_edge(mut x) }
+  let (_, up) = c.place(key) ?? (stellar.machine.UNIT, stellar.machine.UNIT)
+  let (u, v) = (d.within(n), d.within(n))
+  let (r, _) = c.place(c.add_times(u, v, key)) ?? (stellar.machine.UNIT, stellar.machine.UNIT)
+  let s = n.mul(n.enter(r), n.invert(n.enter(v)))
+  let digest = n.leave(n.mul(n.enter(u), s))
+  let s = n.leave(s)
+  let other = stellar.machine.minus(n.m, s).0
+  if stellar.machine.is_below(other, s) { s = other }
+  if d.often(50) { if is_low { up = stellar.machine.plus(up, c.field.m).0 } else { left = stellar.machine.plus(left, c.field.m).0 } }
+  x.add('G', joined([4], joined(high_first(left), high_first(up))))
+  x.add('D', high_first(digest))
+  x.add('H', joined(high_first(r), high_first(s)))
+}
+
+fn Dice.sign_secp256r1(mut d: Dice, mut x: Exhibits) {
+  if d.often(12) { return d.sign_at_edge(mut x) }
+  let c = stellar.machine.SECP256R1
+  let digest = d.digest()
+  let secret = d.within(c.order)
+  let (signed, _) = d.sign(c, secret, digest)
+  let place = c.place(c.add_times(secret, stellar.machine.NOTHING, c.base))
+  if d.often(20) {
+    // a point so far to the right that its x is larger than the number of points
+    signed.r = [d.next(), d.next(), 0, 0]
+    place = c.signer(digest, signed, 2)
+  }
+  let (left, up) = place ?? (stellar.machine.UNIT, stellar.machine.UNIT)
+  // now and then a letter for the shorter ways to write a key
+  let first: [u8; 1] = [if d.often(97) { 4 } else { d.below(8).to_u8() }]
+  let key = joined(first, joined(high_first(left), high_first(up)))
+  if d.below(80) == 0 { key = [0] }
+  if d.below(80) == 0 { key = [] }
+  d.spoil(c.order, mut signed)
+  x.add('G', d.bend(key))
+  x.add('D', d.bend(digest))
+  x.add('H', d.bend(joined(high_first(signed.r), high_first(signed.s))))
+}
+
+fn Dice.sign_secp256k1(mut d: Dice, mut x: Exhibits) {
+  let c = stellar.machine.SECP256K1
+  let digest = d.digest()
+  let secret = d.within(c.order)
+  let (signed, hint) = d.sign(c, secret, digest)
+  if d.often(20) {
+    signed.r = [d.next(), d.next(), if d.often(5) { 1 } else { 0 }, 0]
+    hint = d.below(4)
+  }
+  d.spoil(c.order, mut signed)
+  x.hint = hint
+  x.add('I', d.bend(digest))
+  x.add('J', d.bend(joined(high_first(signed.r), high_first(signed.s))))
+}
+
+/// The text of an address, of a kind that contracts can use most of the time.
+fn Dice.address_text(mut d: Dice, can_be_numbered: bool) -> Vec<u8> {
+  let id = d.number()
+  let key: stellar.strkey.Key = match (if can_be_numbered && d.often(75) { 8 + d.below(9) } else { d.below(24) }) {
+    0 => .Seed(d.hash()),
+    1 => .PreAuthTx(d.hash()),
+    2 => .LiquidityPool(d.hash()),
+    3 | 4 | 5 | 6 | 7 => .Account(d.hash()),
+    8 => .SignedPayload { key: d.hash(), payload: d.bytes(1 + d.below(5)) },
+    9 | 10 | 11 | 12 => .MuxedAccount { key: d.hash(), id },
+    13 | 14 | 15 | 16 => .MuxedContract { contract: d.hash(), id },
+    _ => .Contract(d.hash()),
+  }
+  let text = std.bytes.of_str(stellar.strkey.show(key))
+  if d.often(88) { return text }
+  let at = if d.often(40) { text.len() - 1 } else { d.below(text.len()) }
+  match d.below(5) {
+    // the last letter has bits that say nothing, and they have to be zero
+    0 | 1 => { text[text.len() - 1] = text[text.len() - 1] + 1 },
+    2 => { text[at] = '=' },
+    3 => { text[at] = d.next().to_u8() },
+    _ => { text[at] = text[at] | 32 },
+  }
+  text
+}

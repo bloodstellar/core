@@ -3,7 +3,6 @@ namespace stellar.machine
 // How an account that is not a contract allows something: with signatures of keys that it has named.
 
 const BAD_SIGNATURE: Fault = .Of(.Contract(5))
-const BAD_CRYPTO: Fault = .Of(.Crypto(.InvalidInput))
 const MOST_SIGNATURES: u64 = 20
 const ACCOUNT: u64 = 216
 const ACCOUNT_SIGNER: u64 = 72
@@ -27,7 +26,7 @@ fn Host.check_account(mut h: Host, key: [u8; 32], payload: u64, signature: u64) 
       if !(h.vs.order_inside(before, f[0])? is .Less) { fail BAD_SIGNATURE }
     }
     h.vs.b.visit(3)?
-    h.vs.check_signature(f[0], payload, f[1])?
+    h.vs.verify_ed25519(f[0], payload, f[1])?
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, HASH)?
     let at: u64 = 0
@@ -69,19 +68,4 @@ fn Host.account_at(mut h: Host, at: u64) -> stellar.xdr.AccountEntry fails { Fau
 fn Budget.account_key(mut b: Budget, key: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } {
   b.pay(ALLOC, KEY)?
   .Account(stellar.xdr.LedgerKeyAccount { account_id: .PublicKeyTypeEd25519(key) })
-}
-
-/// Fails if a key has not signed a message.
-fn Values.check_signature(mut vs: Values, key: u64, message: u64, signature: u64) fails { Fault } {
-  vs.b.visit(1)?
-  vs.b.pay(ED25519_KEY, 0)?
-  let at: u64 = 0
-  if vs.bytes(key)?.len() != HASH { fail BAD_CRYPTO }
-  let public = stellar.xdr.read_array32(vs.bytes(key)?, mut at) catch { _ => fail BAD_CRYPTO }
-  vs.b.visit(1)?
-  if vs.bytes(signature)?.len() != 2 * HASH { fail OTHER_SIZE }
-  vs.b.pay(COPY, 2 * HASH)?
-  vs.b.visit(1)?
-  vs.b.pay(ED25519, vs.bytes(message)?.len())?
-  if std.crypto.ed25519_verify_bytes(public, vs.bytes(message)?, vs.bytes(signature)?) != .Valid { fail BAD_CRYPTO }
 }

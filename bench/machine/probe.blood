@@ -152,7 +152,8 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   if d.often(10) && wire.len() > 4 { wire[d.below(if d.often(50) { 8 } else { wire.len() }) % wire.len()] = d.below(30).to_u8() }
   if d.often(3) { wire = d.high_tower() }
   // it brings in functions, and all others have to be counted after them
-  d.mix(mut p, args, wire.len())
+  let more = d.mix(mut p, args, wire.len())
+  wire.push_bytes(more)
   let hand: Vec<u8> = row([[0x20u8, 0, 0x20, 1].to_vec(), place(2).to_vec(), PUT.to_vec()])
   let drop = DROP.to_vec()
   p.add("put", THREE, hand)
@@ -222,9 +223,9 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
   section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
   if odd == 3 && std.slice.find_index(p.functions, |x| x == SILENT) is .Some(at) {
-    let start: Vec<u8> = []
-    leb(mut start, p.imports.len() + at)
-    section(mut file, 8, start)
+    let own: Vec<u8> = []
+    leb(mut own, p.imports.len() + at)
+    section(mut file, 8, own)
   }
   if odd == 4 || odd == 5 { section(mut file, 9, [1, 0, 0x41, odd.to_u8() - 4, 0x0B, 1, 0]) }
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
@@ -234,7 +235,8 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   section(mut file, 11, data)
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")
-  put(mut about, [0, 0, 0, 0, 0, 0, 0, version.to_u8(), 0, 0, 0, 0])
+  let said: [u8] = [0, 0, 0, 0, 0, 0, 0, version.to_u8(), 0, 0, 0, 0]
+  put(mut about, if odd == 7 { said[0..d.below(12)] } else { said })
   section(mut file, 0, about)
   file
 }
