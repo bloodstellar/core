@@ -69,7 +69,7 @@ Dep {
 | stellar-core 30.0.0 | 3,026 made-up networks that go through all versions, with 3,003,417 transactions | all the same |
 | Mainnet, single ledgers | 52,709 contract calls in versions 20 to 30: results, events and changes | the same, two of them but for rent. Another 8,390 cannot be judged, as what they read is not shown any more |
 | The consensus code of stellar-core | 600,000 recorded runs | all the same |
-| The official contract host of protocol 30 | 15,000,000 calls of made-up contracts in `stellar.machine`, half of them with contracts that call and make each other, assets and accounts that sign: results, changes, rent, instructions and memory | all the same |
+| The official contract host of protocol 30 | 2,160,000 made-up cases in `stellar.machine`, half of them with contracts that call and make each other, assets and accounts that sign. Each runs up to seven times, all but the first with less to spend, which makes 15,000,000 calls: errors, instructions and memory, and for the 4% that end well also results, changes and rent | all the same |
 | The same host, on mainnet | 158,762 calls of 2,520 ledgers in protocol 30, spread over five weeks | the same, 21 of them but for rent. Another 29,865 cannot be judged, as what they read is not shown any more |
 | The WebAssembly engine of the official host | 2,000,000 made-up files in `stellar.engine` | all the same |
 | stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
