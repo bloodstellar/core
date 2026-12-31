@@ -1,0 +1,353 @@
+namespace stellar.live
+
+const ENVELOPE_TYPE_SCP: u32 = 1
+
+// What is granted to a peer at first: how many messages that nodes pass on, and how many bytes
+// of them, it may send before it hears that they were taken in.
+const GRANTED_MESSAGES: u32 = 400
+const GRANTED_BYTES: u32 = 1_000_000
+
+// more is granted once this much was used up
+const REFILL_MESSAGES: u32 = 40
+const REFILL_BYTES: u32 = 100_000
+
+// the most hashes in one message
+const MOST_HASHES: u64 = 1000
+
+// how many hashes can wait until the peer takes another question
+const MOST_WANTED: u64 = 5000
+
+// how many transactions each of the two maps remembers
+const MOST_KNOWN: u64 = 50_000
+
+// ledgers this far behind the newest are not looked at any more
+const LEDGERS_BACK: u64 = 16
+
+const MOST_SLOTS: u64 = 32
+
+// a value holds two hashes, a signature and at most six upgrades of 128 bytes
+const MOST_VALUE: u64 = 2048
+
+const ASK_AGAIN: u64 = 2_000_000_000
+const MOST_TRIES: u32 = 6
+
+@derive(Copy, Eq)
+struct Id { hash: [u8; 32] }
+
+impl std.SipHash for Id {
+  fn sip_hash(id: Id, key: std.crypto.SipKey) -> u64 { key.hash13(id.hash) }
+}
+
+// What is known about a transaction. Peers advertise the hash of the whole envelope with its
+// signatures, so that is what `Asked` is kept under, and the others under the hash of the
+// transaction. The peer of `Asked` is given by its number, as another one has to be asked anew.
+@derive(Copy)
+enum Known {
+  Asked(u64)
+  Waiting(u64)
+  Closed
+}
+
+struct Final {
+  node: stellar.xdr.PublicKey
+  value: Vec<u8>
+}
+
+@derive(Copy)
+struct Agreed {
+  set: [u8; 32]
+  close_time: u64
+  at: u64
+  asked: u64
+  tries: u32
+}
+
+struct Slot {
+  index: u64
+  finals: Vec<Final>
+  agreed: Option<Agreed>
+  done: bool
+}
+
+/// Makes news out of the messages of peers. It does no input or output itself: `replies` is
+/// what the peer has to be sent.
+pub struct Ear {
+  network: [u8; 32]
+  trusted: stellar.xdr.ScpQuorumSet
+  // sorted
+  validators: Vec<stellar.xdr.PublicKey>
+  pub news: std.VecDeque<News>
+  pub replies: std.VecDeque<stellar.xdr.StellarMessage>
+  peer: u64
+  used_messages: u32
+  used_bytes: u32
+  left_messages: u64
+  left_bytes: u64
+  wanted: Vec<[u8; 32]>
+  // Peers choose the hashes, so the order in the map must not be theirs to choose.
+  secret: std.crypto.SipKey
+  young: std.SecureMap<Id, Known>
+  old: std.SecureMap<Id, Known>
+  // sorted by index
+  slots: Vec<Slot>
+  newest: u64
+}
+
+/// `trusted` is the quorum set that decides when a ledger counts as closed.
+pub fn Ear.new(network: [u8; 32], move trusted: stellar.xdr.ScpQuorumSet, secret: std.crypto.SipKey) -> Ear {
+  let validators = stellar.scp.members(trusted)
+  validators.sort()
+  Ear {
+    network,
+    trusted,
+    validators,
+    news: std.VecDeque.new(),
+    replies: std.VecDeque.new(),
+    peer: 0,
+    used_messages: 0,
+    used_bytes: 0,
+    left_messages: 0,
+    left_bytes: 0,
+    wanted: [],
+    secret,
+    young: std.SecureMap.with_key(secret),
+    old: std.SecureMap.with_key(secret),
+    slots: [],
+    newest: 0,
+  }
+}
+
+/// Starts over with another peer, which knows nothing of what the last one was asked.
+pub fn Ear.greet(mut ear: Ear) {
+  ear.peer += 1
+  ear.used_messages = 0
+  ear.used_bytes = 0
+  ear.left_messages = 0
+  ear.left_bytes = 0
+  ear.wanted.clear()
+  ear.replies.clear()
+  ear.replies.push_back(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: GRANTED_MESSAGES, num_bytes: GRANTED_BYTES }))
+  // the ledgers between two peers, as far as the new one still has them
+  if ear.newest > 0 { ear.replies.push_back(.GetScpState((ear.newest + 1).to_u32())) }
+  for i in 0..ear.slots.len() {
+    if ear.slots[i].done { continue }
+    if ear.slots[i].agreed is .Some(agreed) {
+      ear.slots[i].agreed = .Some(Agreed { asked: 0, tries: 0, ..agreed })
+    }
+  }
+}
+
+/// Takes in one message that came at `at`. `size` is how many bytes it has by itself.
+pub fn Ear.hear(mut ear: Ear, message: stellar.xdr.StellarMessage, size: u64, at: u64) {
+  match message {
+    .ScpMessage(envelope) => {
+      ear.vote(envelope, at)
+      ear.use_up(size)
+    },
+    .FloodAdvert(advert) => {
+      ear.want(advert.tx_hashes)
+      ear.use_up(size)
+    },
+    .Transaction(envelope) => {
+      ear.wait(envelope, at)
+      ear.use_up(size)
+    },
+    .FloodDemand(_) => ear.use_up(size),
+    .SendMoreExtended(more) => {
+      ear.left_messages = ear.left_messages.saturating_add(more.num_messages.to_u64())
+      ear.left_bytes = ear.left_bytes.saturating_add(more.num_bytes.to_u64())
+    },
+    .GeneralizedTxSet(set) => ear.close(set),
+    // whoever asks would else wait for the answer in vain before it asks another
+    .GetTxSet(hash) => ear.replies.push_back(.DontHave(stellar.xdr.DontHave { type_: .GeneralizedTxSet, req_hash: hash })),
+    .GetScpQuorumset(hash) => ear.replies.push_back(.DontHave(stellar.xdr.DontHave { type_: .ScpQuorumset, req_hash: hash })),
+    _ => {},
+  }
+  ear.demand()
+}
+
+/// Asks for the transaction sets that are missing, again if need be.
+pub fn Ear.tick(mut ear: Ear, now: u64) {
+  for i in 0..ear.slots.len() {
+    if ear.slots[i].done { continue }
+    let .Some(agreed) = ear.slots[i].agreed else { continue }
+    if agreed.tries > 0 && now < agreed.asked + ASK_AGAIN { continue }
+    if agreed.tries == MOST_TRIES {
+      ear.slots[i].done = true
+      continue
+    }
+    ear.replies.push_back(.GetTxSet(agreed.set))
+    ear.slots[i].agreed = .Some(Agreed { asked: now, tries: agreed.tries + 1, ..agreed })
+  }
+}
+
+fn Ear.use_up(mut ear: Ear, size: u64) {
+  ear.used_messages += 1
+  ear.used_bytes += size.to_u32()
+  if ear.used_messages < REFILL_MESSAGES && ear.used_bytes < REFILL_BYTES { return }
+  ear.replies.push_back(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: ear.used_messages, num_bytes: ear.used_bytes }))
+  ear.used_messages = 0
+  ear.used_bytes = 0
+}
+
+fn Ear.recall(ear: Ear, hash: [u8; 32]) -> Option<Known> {
+  if ear.young.get_cloned(Id { hash }) is .Some(known) { return .Some(known) }
+  ear.old.get_cloned(Id { hash })
+}
+
+fn Ear.note(mut ear: Ear, hash: [u8; 32], known: Known) {
+  if ear.young.len() >= MOST_KNOWN {
+    ear.old = std.mem.replace(mut ear.young, std.SecureMap.with_key(ear.secret))
+  }
+  ear.young.insert(Id { hash }, known)
+}
+
+fn Ear.want(mut ear: Ear, hashes: Vec<[u8; 32]>) {
+  for hash in hashes {
+    if ear.wanted.len() == MOST_WANTED { return }
+    let is_new = match ear.recall(hash) {
+      .None => true,
+      .Some(.Asked(peer)) => peer != ear.peer,
+      .Some(_) => false,
+    }
+    if !is_new { continue }
+    ear.note(hash, .Asked(ear.peer))
+    ear.wanted.push(hash)
+  }
+}
+
+fn Ear.demand(mut ear: Ear) {
+  while !ear.wanted.is_empty() {
+    let count = std.num.min(ear.wanted.len(), MOST_HASHES)
+    // the kind of the message and the length of the list come first
+    let size = 8 + 32 * count
+    if ear.left_messages == 0 || ear.left_bytes < size { return }
+    ear.left_messages -= 1
+    ear.left_bytes -= size
+    ear.replies.push_back(.FloodDemand(stellar.xdr.FloodDemand { tx_hashes: ear.wanted.slice(0, count) }))
+    ear.wanted.drop_front(count)
+  }
+}
+
+fn Ear.wait(mut ear: Ear, envelope: stellar.xdr.TransactionEnvelope, at: u64) {
+  let bytes: Vec<u8> = []
+  stellar.xdr.TransactionEnvelope.write(envelope, mut bytes) ?? return
+  if !(ear.recall(std.crypto.sha256(bytes)) is .Some(.Asked(_))) { return }
+  // the same transaction can go around with other signatures
+  let hash = stellar.tx.hash(ear.network, envelope) ?? return
+  if ear.recall(hash) is .Some(_) { return }
+  ear.note(hash, .Waiting(at))
+  ear.news.push_back(.Waiting(glimpse(envelope, hash, at)))
+}
+
+fn Ear.vote(mut ear: Ear, envelope: stellar.xdr.ScpEnvelope, at: u64) {
+  let good = is_signed(ear.network, envelope)
+  let index = envelope.statement.slot_index
+  let stage = match envelope.statement.pledges {
+    .Nominate(_) => "nominate",
+    .Prepare(_) => "prepare",
+    .Confirm(_) => "confirm",
+    .Externalize(_) => "externalize",
+  }
+  let node = envelope.statement.node_id
+  ear.news.push_back(.Voted(Vote { node: key(node), slot: index, stage, good, at }))
+  if !good { return }
+  if envelope.statement.pledges is .Externalize(last) { ear.settle(node, index, last.commit.value, at) }
+}
+
+// Who externalizes will not change its mind, so nodes that do need nobody else for it: a slice of
+// the trusted set that externalizes one value is a quorum. That is also when stellar-core, with
+// this quorum set, would hold the value for final.
+fn Ear.settle(mut ear: Ear, node: stellar.xdr.PublicKey, index: u64, value: Vec<u8>, at: u64) {
+  if value.len() > MOST_VALUE || index.saturating_add(LEDGERS_BACK) <= ear.newest { return }
+  if (try ear.validators.binary_search(node)).ok() is .None { return }
+  let place = ear.open(index)
+  if ear.slots[place].done || ear.slots[place].agreed is .Some(_) { return }
+  ear.slots[place].finals.retain { last => last.node != node }
+  ear.slots[place].finals.push(Final { node, value: value.clone() })
+  let same: Vec<stellar.xdr.PublicKey> = []
+  for last in ear.slots[place].finals {
+    if last.value == value { same.push(last.node) }
+  }
+  same.sort()
+  if !stellar.scp.has_slice(ear.trusted, same) { return }
+  let agreed = stellar.xdr.StellarValue.decode(value) ?? return
+  ear.newest = std.num.max(ear.newest, index)
+  // nobody has a set for the ledgers that the network agreed to leave empty
+  if agreed.ext is .EmptyTxSet(_) | .EmptyTxSetMs(_) {
+    ear.slots[place].done = true
+    ear.news.push_back(.Closed(Ledger { sequence: index, close_time: agreed.close_time, transactions: [], waited: 0, at }))
+    return
+  }
+  ear.slots[place].agreed = .Some(Agreed { set: agreed.tx_set_hash, close_time: agreed.close_time, at, asked: 0, tries: 0 })
+  ear.tick(at)
+}
+
+fn Ear.open(mut ear: Ear, index: u64) -> u64 {
+  let place = ear.slots.count { slot => slot.index < index }
+  if place < ear.slots.len() && ear.slots[place].index == index { return place }
+  ear.slots.insert(place, Slot { index, finals: [], agreed: .None, done: false }) ?? ()
+  if ear.slots.len() <= MOST_SLOTS || place == 0 { return place }
+  let _ = ear.slots.try_remove(0)
+  place - 1
+}
+
+fn Ear.close(mut ear: Ear, set: stellar.xdr.GeneralizedTransactionSet) {
+  let bytes: Vec<u8> = []
+  stellar.xdr.GeneralizedTransactionSet.write(set, mut bytes) ?? return
+  let hash = std.crypto.sha256(bytes)
+  let place = ear.slots.find_index { slot => !slot.done && slot.agreed is .Some(agreed) && agreed.set == hash } ?? return
+  let .Some(agreed) = ear.slots[place].agreed else { return }
+  let transactions: Vec<Glimpse> = []
+  let waited: u32 = 0
+  for envelope in envelopes(set) {
+    let id = stellar.tx.hash(ear.network, envelope) ?? return
+    let since = agreed.at
+    if ear.recall(id) is .Some(.Waiting(heard)) && heard < agreed.at {
+      since = heard
+      waited += 1
+    }
+    ear.note(id, .Closed)
+    transactions.push(glimpse(envelope, id, since))
+  }
+  ear.slots[place].done = true
+  ear.slots[place].finals.clear()
+  ear.news.push_back(.Closed(Ledger {
+    sequence: ear.slots[place].index,
+    close_time: agreed.close_time,
+    transactions,
+    waited,
+    at: agreed.at,
+  }))
+}
+
+fn envelopes(set: stellar.xdr.GeneralizedTransactionSet) -> Vec<stellar.xdr.TransactionEnvelope> {
+  let .V1(content) = set
+  let all: Vec<stellar.xdr.TransactionEnvelope> = []
+  for phase in content.phases {
+    match phase {
+      .V0(components) => {
+        for component in components {
+          let .TxsetCompTxsMaybeDiscountedFee(part) = component
+          all.append_cloned(part.txs)
+        }
+      },
+      .V1(parallel) => {
+        for stage in parallel.execution_stages {
+          for cluster in stage { all.append_cloned(cluster) }
+        }
+      },
+    }
+  }
+  all
+}
+
+/// Whether the node that a vote names has signed it for this network.
+pub fn is_signed(network: [u8; 32], envelope: stellar.xdr.ScpEnvelope) -> bool {
+  let bytes: Vec<u8> = []
+  bytes.push_bytes(network)
+  bytes.push_u32_be(ENVELOPE_TYPE_SCP)
+  stellar.xdr.ScpStatement.write(envelope.statement, mut bytes) ?? return false
+  let .PublicKeyTypeEd25519(node) = envelope.statement.node_id
+  envelope.signature.len() == 64 && std.crypto.ed25519_verify_bytes(node, bytes.view_of(), envelope.signature.view_of()) is .Valid
+}

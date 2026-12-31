@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `stellar.live` listens to a node of a public network as a peer and tells what it hears: waiting transactions, votes of validators, and ledgers as soon as the usual validators have signed them. `live` shows that in a terminal, or prints it as text.
+- `stellar.overlay` no longer fails on a message of which the last one to four bytes have yet to come.
 - `stellar.engine` runs WebAssembly in Blood, with the same results and the same count of instructions as the engine of the network. What a program asks of its host goes through the trait `Env<W>`, where `W` is whatever the host needs besides itself. The host also decides how large memory and tables may be.
 - `stellar.machine` runs contracts on it without the official host. It does calls of protocol 30, with every function that the host has: values, storage and lifetimes, contracts that call each other and make new ones, assets, permissions, random numbers, and all of the cryptography. `stellar.host` stays what ledgers are applied with.
 - `stellar.curves` has the points and pairings of BLS12-381 and BN254, and `stellar.lattice` checks ML-DSA signatures. Both are for public data only, as they do not take the same time for all numbers.

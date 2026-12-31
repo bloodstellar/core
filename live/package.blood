@@ -1,0 +1,15 @@
+Package {
+  name: "stellar.live"
+  version: "0.1.0"
+  deps: [
+    Dep { name: "stellar.xdr" }
+    Dep { name: "stellar.strkey" }
+    Dep { name: "stellar.values" }
+    Dep { name: "stellar.tx" }
+    Dep { name: "stellar.scp" }
+    Dep { name: "stellar.overlay" }
+  ]
+  caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty]
+  test_caps: [.Fs]
+  ffi: Ffi {}
+}

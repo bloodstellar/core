@@ -1,0 +1,383 @@
+namespace stellar.live
+
+// the range of the overlay protocol and the version of the ledger that stellar-core 30 speaks
+const OVERLAY_VERSION: u32 = 43
+const OVERLAY_MIN_VERSION: u32 = 42
+const LEDGER_VERSION: u32 = 30
+
+const FLOW_CONTROL_BYTES: i32 = 200
+
+// a node hangs up on callers without a port of their own, though nobody answers on this one
+const PORT_WE_NAME: i32 = 11625
+
+const SECOND: u64 = 1_000_000_000
+
+const REACH_WITHIN: u64 = 5 * SECOND
+const GREET_WITHIN: u64 = 10 * SECOND
+
+// how long a peer may send nothing, and how long it may leave us without a new ledger
+const SILENT_FOR: u64 = 30 * SECOND
+const STUCK_FOR: u64 = 60 * SECOND
+
+// the wait before the next peer, and before the first one is asked again
+const NEXT_AFTER: u64 = 2 * SECOND
+const ROUND_AFTER: u64 = 60 * SECOND
+
+const CHUNK: u64 = 65_536
+
+// the union, the counter and the code around each message
+const WRAPPING: u64 = 44
+
+const MOST_UNSENT: u64 = 1_000_000
+
+@derive(Copy, Eq)
+enum Phase {
+  Away
+  Reaching
+  Greeting
+  Joined
+}
+
+/// A connection to one node after another, which only listens. It never votes and never passes
+/// anything on.
+pub linear struct Feed {
+  network: [u8; 32]
+  peers: Vec<str>
+  turn: u64
+  // how many peers in a row did not let us in
+  failed: u64
+  phase: Phase
+  // when the phase is over: the next try, or the end of patience
+  until: u64
+  fd: Option<std.os.Fd>
+  session: Option<stellar.overlay.Session>
+  secret: [u8; 32]
+  nonce: [u8; 32]
+  about: Peer
+  input: Vec<u8>
+  at: u64
+  read_at: u64
+  output: Vec<u8>
+  moved_on: u64
+  newest: u64
+  ear: Ear
+}
+
+/// A feed that has yet to connect. `peers` are hosts with their ports, such as
+/// `node.example.com:11625`; without any it takes public ones.
+pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys.Random } {
+  let own = if peers.is_empty() { public_peers(network) } else { peers }
+  // not everybody should come to the first of the list
+  let chance = random()
+  let turn = if own.len() == 0 { 0 } else { std.bytes.load_u32_be(chance, 0).to_u64() % own.len() }
+  let key: [u8; 16] = [0; 16]
+  for i in 0u64..16 { key[i] = chance[16 + i] }
+  Feed {
+    network: network.id(),
+    peers: own,
+    turn,
+    failed: 0,
+    phase: .Away,
+    until: 0,
+    fd: .None,
+    session: .None,
+    secret: [0; 32],
+    nonce: [0; 32],
+    about: Peer { address: "", version: "", node: "" },
+    input: [],
+    at: 0,
+    read_at: 0,
+    output: [],
+    moved_on: 0,
+    newest: 0,
+    ear: Ear.new(network.id(), trusted(network), std.crypto.SipKey.from_bytes(key)),
+  }
+}
+
+/// The next piece of news, or `.None` if there is none within `wait` nanoseconds. It connects
+/// and reconnects by itself. Only looking up the name of a peer can take longer than `wait`.
+pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.os.Libc, std.sys.Dns, std.sys.Random } {
+  let deadline = std.perf.now_ns().saturating_add(wait)
+  loop {
+    if feed.ear.news.pop_front() is .Some(news) { return .Some(news) }
+    let moved = feed.step(std.perf.now_ns())
+    if moved || !feed.ear.news.is_empty() { continue }
+    let now = std.perf.now_ns()
+    if now >= deadline { return .None }
+    feed.rest(now, std.num.min(deadline, feed.until))
+  }
+}
+
+pub fn Feed.close(move feed: Feed) needs { std.os.Libc } {
+  let Feed { fd, .. } = feed
+  hang_up(move fd)
+}
+
+fn hang_up(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
+  match move fd {
+    .Some(open) => std.os.close_quiet(move open),
+    .None => {},
+  }
+}
+
+// Waits until the peer can be read or written, or until `until`.
+fn Feed.rest(feed: Feed, now: u64, until: u64) needs { std.os.Libc } {
+  // the retries of the ear come due without a sound from the peer
+  let most = std.num.min(until.saturating_sub(now), SECOND)
+  let time = ((most + 999_999) / 1_000_000).to_i32()
+  let events = if feed.phase is .Reaching || !feed.output.is_empty() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+  let raw = if std.os.borrow_fd_opt(feed.fd) is .Some(fd) { fd.raw_fd() } else { -1 }
+  let _ = std.os.term_poll(raw, events, time)
+}
+
+// Does what can be done without waiting, and tells whether there may be more to do at once.
+fn Feed.step(mut feed: Feed, now: u64) -> bool needs { std.os.Libc, std.sys.Dns, std.sys.Random } {
+  match feed.phase {
+    .Away => {
+      if now < feed.until { return false }
+      feed.reach(now)
+      true
+    },
+    .Reaching => {
+      if now >= feed.until {
+        feed.lose("does not answer", now)
+        return true
+      }
+      if !feed.is_ready(std.os.POLLOUT) { return false }
+      feed.greet(now)
+      true
+    },
+    .Greeting | .Joined => {
+      if now >= feed.until {
+        feed.lose(if feed.phase is .Greeting { "does not greet" } else { "has gone silent" }, now)
+        return true
+      }
+      if feed.phase is .Joined && now >= feed.moved_on + STUCK_FOR {
+        feed.lose("has no new ledgers", now)
+        return true
+      }
+      feed.ear.tick(now)
+      let moved = feed.read(now)
+      if feed.fd is .None { return true }
+      feed.answer(now)
+      moved
+    },
+  }
+}
+
+fn Feed.is_ready(feed: Feed, events: i16) -> bool needs { std.os.Libc } {
+  let .Some(fd) = std.os.borrow_fd_opt(feed.fd) else { return false }
+  std.os.term_poll(fd.raw_fd(), events, 0) > 0
+}
+
+fn Feed.reach(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Dns } {
+  if feed.peers.is_empty() {
+    feed.until = std.u64.MAX
+    return
+  }
+  let address = feed.peers[feed.turn % feed.peers.len()].clone()
+  feed.turn += 1
+  feed.about = Peer { address: address.clone(), version: "", node: "" }
+  let .Some(place) = look_up(address) else {
+    feed.lose("has no address", now)
+    return
+  }
+  let started = std.os.tcp_connect_start(place) catch {
+    e => {
+      feed.lose("cannot be reached (${e.name()})", now)
+      return
+    },
+  }
+  match started {
+    .Connected { fd } | .InProgress { fd } => {
+      hang_up(std.mem.replace(mut feed.fd, .Some(move fd)))
+    },
+  }
+  feed.phase = .Reaching
+  feed.until = now + REACH_WITHIN
+}
+
+fn look_up(address: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+  let parts = address.split(":")
+  if parts.len() != 2 { return .None }
+  let port = std.text.parse_u64(parts[1]) ?? return .None
+  if port == 0 || port > std.u16.MAX.to_u64() { return .None }
+  let found = std.sys.Dns.resolve(parts[0]) ?? return .None
+  // the nodes of the network find each other by the older kind of address
+  let ip = found.find({ ip => !ip.contains(":") }) ?? return .None
+  (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok()
+}
+
+fn Feed.greet(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Random } {
+  let .Some(fd) = feed.fd else { return }
+  std.os.tcp_connect_finish(fd) catch {
+    e => {
+      feed.lose("cannot be reached (${e.name()})", now)
+      return
+    },
+  }
+  // an identity for this connection only
+  let seed = random()
+  feed.secret = random()
+  feed.nonce = random()
+  feed.session = .None
+  feed.input.clear()
+  feed.output.clear()
+  feed.at = 0
+  feed.phase = .Greeting
+  feed.until = now + GREET_WITHIN
+  let hello: stellar.xdr.StellarMessage = .Hello(stellar.xdr.Hello {
+    ledger_version: LEDGER_VERSION,
+    overlay_version: OVERLAY_VERSION,
+    overlay_min_version: OVERLAY_MIN_VERSION,
+    network_id: feed.network,
+    version_str: b"blood-stellar".to_vec(),
+    listening_port: PORT_WE_NAME,
+    peer_id: .PublicKeyTypeEd25519(std.crypto.ed25519_public(seed)),
+    cert: stellar.overlay.make_cert(feed.network, std.crypto.x25519_public(feed.secret), std.u32.MAX.to_u64(), seed),
+    nonce: feed.nonce,
+  })
+  let zero = stellar.xdr.HmacSha256Mac { mac: [0; 32] }
+  stellar.overlay.frame(.V0(stellar.xdr.AuthenticatedMessageV0 { sequence: 0, message: hello, mac: zero }), mut feed.output) ?? ()
+  feed.flush(now)
+}
+
+// Takes in one message, or reads more bytes if none is whole yet.
+fn Feed.read(mut feed: Feed, now: u64) -> bool needs { std.os.Libc } {
+  let from = feed.at
+  let end = from
+  let framed = stellar.overlay.read_framed(feed.input, mut end, feed.session is .Some(_)) catch {
+    why => {
+      feed.lose("sent something that cannot be read ($why)", now)
+      return true
+    },
+  }
+  if framed is .Some(wrapped) {
+    feed.at = end
+    feed.take(wrapped, end - from - 4 - WRAPPING, now)
+    return true
+  }
+  feed.input.drop_front(feed.at)
+  feed.at = 0
+  let .Some(fd) = feed.fd else { return false }
+  let got = feed.input.read_from_fd(fd, CHUNK) catch {
+    e => {
+      if e.code == std.os.EAGAIN { return false }
+      feed.lose("broke off (${e.name()})", now)
+      return true
+    },
+  }
+  if got == 0 {
+    feed.lose("hung up", now)
+    return true
+  }
+  feed.read_at = now
+  if feed.phase is .Joined { feed.until = now + SILENT_FOR }
+  true
+}
+
+fn Feed.take(mut feed: Feed, move wrapped: stellar.xdr.AuthenticatedMessage, size: u64, now: u64) needs { std.os.Libc } {
+  let .Some(session) = std.mem.replace(mut feed.session, .None) else {
+    let .V0(body) = wrapped
+    match body.message {
+      .Hello(hello) => feed.meet(hello, now),
+      .ErrorMsg(e) => feed.lose("refused us: ${plain(e.msg)}", now),
+      _ => feed.lose("did not say hello", now),
+    }
+    return
+  }
+  let opened = session.open(wrapped) catch {
+    why => {
+      feed.lose("sent something that cannot be read ($why)", now)
+      return
+    },
+  }
+  feed.session = .Some(session)
+  let .Ok(message) = opened else {
+    feed.lose("sent a message that is not its own", now)
+    return
+  }
+  if message is .ErrorMsg(e) {
+    feed.lose("refused us: ${plain(e.msg)}", now)
+    return
+  }
+  // A full node still greets, and refuses after that. One that takes us in grants us messages.
+  if feed.phase is .Greeting && message is .SendMoreExtended(_) {
+    feed.phase = .Joined
+    feed.until = now + SILENT_FOR
+    feed.moved_on = now
+    feed.failed = 0
+    feed.ear.news.push_back(.Joined(feed.about.clone()))
+  }
+  feed.ear.hear(message, size, feed.read_at)
+  if feed.ear.newest > feed.newest {
+    feed.newest = feed.ear.newest
+    feed.moved_on = now
+  }
+}
+
+fn Feed.meet(mut feed: Feed, hello: stellar.xdr.Hello, now: u64) needs { std.os.Libc } {
+  if hello.network_id != feed.network {
+    feed.lose("is of another network", now)
+    return
+  }
+  // The time in the certificate is left alone, as the clock here may be wrong. Nothing that is
+  // believed rests on who the peer is.
+  if !stellar.overlay.verify_cert(feed.network, hello.peer_id, hello.cert, 0) {
+    feed.lose("cannot prove who it is", now)
+    return
+  }
+  feed.about.version = plain(hello.version_str)
+  feed.about.node = key(hello.peer_id)
+  feed.session = .Some(stellar.overlay.Session.new(
+    .Caller,
+    feed.secret,
+    std.crypto.x25519_public(feed.secret),
+    feed.nonce,
+    hello.cert.pubkey.key,
+    hello.nonce,
+  ))
+  feed.ear.greet()
+  feed.ear.replies.push_front(.Auth(stellar.xdr.Auth { flags: FLOW_CONTROL_BYTES }))
+}
+
+fn Feed.answer(mut feed: Feed, now: u64) needs { std.os.Libc } {
+  if feed.session is .None { return }
+  while feed.ear.replies.pop_front() is .Some(message) {
+    let sealed = feed.seal(message) ?? return
+    stellar.overlay.frame(sealed, mut feed.output) ?? ()
+  }
+  feed.flush(now)
+}
+
+fn Feed.seal(mut feed: Feed, move message: stellar.xdr.StellarMessage) -> Option<stellar.xdr.AuthenticatedMessage> {
+  let .Some(session) = std.mem.replace(mut feed.session, .None) else { return .None }
+  let sealed = (try session.seal(message)).ok()
+  feed.session = .Some(session)
+  sealed
+}
+
+fn Feed.flush(mut feed: Feed, now: u64) needs { std.os.Libc } {
+  while !feed.output.is_empty() {
+    let .Some(fd) = feed.fd else { return }
+    let sent = std.os.send(fd, feed.output) catch {
+      e => {
+        if e.code != std.os.EAGAIN || feed.output.len() > MOST_UNSENT { feed.lose("broke off (${e.name()})", now) }
+        return
+      },
+    }
+    feed.output.drop_front(sent)
+  }
+}
+
+fn Feed.lose(mut feed: Feed, why: str, now: u64) needs { std.os.Libc } {
+  hang_up(std.mem.replace(mut feed.fd, .None))
+  feed.session = .None
+  feed.output.clear()
+  feed.phase = .Away
+  feed.failed += 1
+  feed.until = now + (if feed.failed % feed.peers.len() == 0 { ROUND_AFTER } else { NEXT_AFTER })
+  feed.ear.news.push_back(.Lost("${feed.about.address} $why"))
+}
+
+fn random() -> [u8; 32] needs { std.sys.Random } { std.crypto.ed25519_keygen() ?? [0; 32] }

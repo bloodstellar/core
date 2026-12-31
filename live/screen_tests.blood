@@ -1,0 +1,283 @@
+namespace stellar.live
+
+const HOSTILE: str = "\x1b[2J\x1b]0;owned\x07\x1b[31mred\x1b[0m\r\n\tq\u{9b}5m\x7f\u{e9}\x1bPx\x1b\\!\x1b(Bok"
+
+fn tale(n: u64, at: u64) -> Glimpse {
+  let hash: [u8; 32] = [0; 32]
+  for i in 0..8 { hash[i] = (n >> (i * 8)).to_u8() }
+  Glimpse { hash, source: "GAAAAAAAAAAAAAAA$n", kind: "payment", words: "wants to pay $n XLM", operations: 1, contract: false, at }
+}
+
+fn ledger(sequence: u64, inside: Vec<u64>, at: u64) -> Ledger {
+  Ledger { sequence, close_time: 0, transactions: [tale(n, at) for n in inside], waited: 0, at }
+}
+
+fn vote(n: u64, slot: u64, good: bool) -> Vote { Vote { node: "GNODE$n", slot, stage: "nominate", good, at: A_SECOND } }
+
+/// Heard at the moment it happened.
+fn Sight.tell(mut s: Sight, news: News) {
+  let now = match news {
+    .Waiting(one) => one.at,
+    .Closed(one) => one.at,
+    _ => A_SECOND,
+  }
+  s.hear(news, now)
+}
+
+fn row_with(lines: Vec<str>, text: str) -> Option<u64> {
+  for i in 0..lines.len() { if lines[i].contains(text) { return .Some(i) } }
+  .None
+}
+
+test "text from the network loses its escape codes and what is not ASCII" {
+  assert clean(HOSTILE, 100) == "redq?5m?!ok"
+  assert clean("\x1b", 9) == "" && clean("\x1b[", 9) == "" && clean("\x1b[12;", 9) == "" && clean("\x1b]no end", 9) == ""
+  assert clean("\x1b\x1b[31mx", 9) == "x"
+  assert clean("abcdef", 3) == "abc"
+}
+
+test "hostile text cannot reach the picture" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Joined(Peer { address: HOSTILE, version: HOSTILE, node: HOSTILE }))
+  s.tell(.Waiting(Glimpse { source: HOSTILE, words: HOSTILE, ..tale(1, A_SECOND) }))
+  s.tell(.Waiting(Glimpse { source: "", words: "", kind: HOSTILE, ..tale(2, 2 * A_SECOND) }))
+  s.tell(.Voted(Vote { node: HOSTILE, ..vote(1, 5, true) }))
+  s.tell(.Closed(Ledger { transactions: [Glimpse { source: HOSTILE, words: HOSTILE, ..tale(3, A_SECOND) }], ..ledger(5, [], 3 * A_SECOND) }))
+  for trouble in [false, true] {
+    if trouble { s.tell(.Lost(HOSTILE)) }
+    for tenth in 0..60 {
+      let f = s.frame(100, 30, 3 * A_SECOND + tenth * A_SECOND / 10)
+      for byte in f.text { assert byte >= 0x20 && byte < 0x7f }
+    }
+  }
+}
+
+test "a transaction waits, and then it is in the ledger" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Waiting(tale(7, 10 * A_SECOND)))
+  s.tell(.Waiting(tale(8, 11 * A_SECOND)))
+  s.tell(.Waiting(tale(8, 11 * A_SECOND)))
+  let lines = s.frame(80, 24, 12 * A_SECOND).lines()
+  assert lines[row_with(lines, "pay 7 XLM") ?? 0].starts_with("  o  2 s")
+  assert row_with(lines, "Waiting for a ledger: 2 transactions") is .Some(_)
+
+  s.tell(.Closed(ledger(50, [7, 9], 13 * A_SECOND)))
+  // it first changes its mark where it is
+  let lines = s.frame(80, 24, 13 * A_SECOND + TURN / 2).lines()
+  let head = row_with(lines, "In ledger 50: 2 transactions") ?? 0
+  let row = row_with(lines, "pay 7 XLM") ?? 99
+  assert head > 0 && row < head && lines[row].starts_with("  #  3 s")
+
+  let lines = s.frame(80, 24, 16 * A_SECOND).lines()
+  assert (row_with(lines, "pay 7 XLM") ?? 0) > head && (row_with(lines, "pay 9 XLM") ?? 0) > head
+  assert (row_with(lines, "pay 8 XLM") ?? 99) < head
+  assert row_with(lines, "Waiting for a ledger: 1 transaction") is .Some(_)
+
+  // it was in a ledger already
+  s.tell(.Waiting(tale(9, 16 * A_SECOND)))
+  assert s.waiting == 1
+}
+
+test "a ledger that is known late still shows its transactions moving" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Waiting(tale(7, 10 * A_SECOND)))
+  s.hear(.Closed(ledger(50, [7], 13 * A_SECOND)), 15 * A_SECOND)
+  let lines = s.frame(80, 24, 15 * A_SECOND + TURN / 2).lines()
+  assert (row_with(lines, "pay 7 XLM") ?? 99) < (row_with(lines, "In ledger 50") ?? 0)
+  assert row_with(lines, "closed 2 seconds ago") is .Some(_)
+  let lines = s.frame(80, 24, 18 * A_SECOND).lines()
+  assert (row_with(lines, "pay 7 XLM") ?? 0) > (row_with(lines, "In ledger 50") ?? 99)
+}
+
+test "nothing is ever called a success" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Waiting(tale(1, A_SECOND)))
+  s.tell(.Closed(ledger(50, [1, 2], 2 * A_SECOND)))
+  for line in s.frame(200, 60, 9 * A_SECOND).lines() {
+    let low = std.text.ascii_lower_str(line)
+    assert !low.contains("succe") && !low.contains("confirmed") && !low.contains(" paid ")
+  }
+}
+
+test "a transaction that never gets in is forgotten" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Waiting(tale(1, A_SECOND)))
+  for n in 0..4 { s.tell(.Closed(ledger(50 + n, [], (2 + n) * A_SECOND))) }
+  assert s.waiting == 1
+  s.tell(.Closed(ledger(54, [], 9 * A_SECOND)))
+  assert s.waiting == 0 && s.wishes.is_empty() && s.known.len() == 0
+}
+
+test "an old ledger changes nothing" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Closed(ledger(50, [1], A_SECOND)))
+  s.tell(.Closed(ledger(50, [1, 2], 2 * A_SECOND)))
+  s.tell(.Closed(ledger(49, [3], 3 * A_SECOND)))
+  assert s.ledgers.len() == 1 && s.ledgers[0].count == 1
+}
+
+test "only checked votes count, each node once" {
+  let s = Sight.new("mainnet", false)
+  s.tell(.Voted(vote(0, std.u64.MAX, true)))
+  s.tell(.Closed(ledger(50, [], A_SECOND)))
+  assert s.voters.len() == 0
+  s.tell(.Voted(vote(1, 51, true)))
+  s.tell(.Voted(vote(1, 51, true)))
+  s.tell(.Voted(vote(2, 51, false)))
+  s.tell(.Voted(vote(3, 50, true)))
+  s.tell(.Voted(vote(4, 5000, true)))
+  s.tell(.Voted(vote(5, 1, true)))
+  assert s.voted(51) == 1 && s.voters.len() == 2 && s.ledgers[0].voters == 2
+}
+
+test "what is kept has an end" {
+  let s = Sight.new("mainnet", false)
+  for n in 0..10_000 { s.tell(.Waiting(tale(n, n))) }
+  for n in 0..2000 { s.tell(.Voted(vote(n, 100, true))) }
+  assert s.wishes.len() <= MOST_WISHES && s.known.len() == s.wishes.len() && s.waiting == s.wishes.len()
+  assert s.voters.len() == MOST_NODES
+  for n in 0..200 {
+    s.tell(.Closed(ledger(100 + n, [i for i in n * 300..n * 300 + 300], (n + 1) * A_SECOND)))
+    s.tell(.Waiting(tale(1_000_000 + n, (n + 1) * A_SECOND)))
+  }
+  assert s.ledgers.len() <= MOST_LEDGERS && s.done.len() <= 4 && s.strangers.len() <= MOST_STRANGERS && s.wishes.len() < 10
+  let long: Vec<u8> = Vec.filled(1_000_000, 'x')
+  s.tell(.Waiting(Glimpse { words: long.to_str()?, ..tale(77_777_777, 300 * A_SECOND) }))
+  assert s.wishes[s.wishes.len() - 1].words.len() == MOST_WORDS
+}
+
+test "every size has a picture that fits" {
+  let s = Sight.new("mainnet", true)
+  for full in [false, true] {
+    if full {
+      for n in 0..600 { s.tell(.Waiting(tale(n, A_SECOND + n * A_SECOND / 100))) }
+      for n in 0..20 { s.tell(.Closed(ledger(60_000_000 + n, [i for i in n * 20..n * 20 + 30], (8 + n * 5) * A_SECOND))) }
+    }
+    for size in [(0u64, 0u64), (1, 1), (20, 5), (49, 40), (50, 16), (69, 17), (70, 20), (80, 24), (99, 29), (100, 30), (120, 40), (200, 60), (400, 200)] {
+      let (width, height) = size
+      for tenth in 0..40 {
+        let f = s.frame(width, height, 103 * A_SECOND + tenth * A_SECOND / 10)
+        assert f.width <= width && f.height <= height && f.text.len() == f.width * f.height && f.inks.len() == f.text.len()
+        if width >= 20 && height >= 5 { assert row_with(f.lines(), "Made-up data") == .Some(0) }
+        if width >= LEAST_WIDTH && height >= LEAST_HEIGHT { assert f.lines()[f.height - 1].contains("o waiting") }
+      }
+    }
+  }
+}
+
+test "numbers and times" {
+  assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(61_234_567) == "61,234,567"
+  assert brief(99 * A_SECOND) == "99 s" && brief(100 * A_SECOND) == "1 min" && brief(std.u64.MAX) == "99 min"
+  assert mark_size(0, 45) == 1 && mark_size(45, 45) == 1 && mark_size(46, 45) == 2 && mark_size(226, 45) == 10
+  assert both_ends("GABCDEFGHIJKLMNOP") == "GABC..MNOP"
+}
+
+/// Does what a terminal does with the output of a painter.
+fn play(mut screen: Frame, bytes: [u8]) {
+  let at: u64 = 0
+  let place: u64 = 0
+  let ink: Ink = .Plain
+  while at < bytes.len() {
+    if bytes[at] != ESCAPE {
+      screen.text[place] = bytes[at]
+      screen.inks[place] = ink
+      place += 1
+      at += 1
+      continue
+    }
+    let end = after_escape(bytes, at)
+    let code = bytes[at + 2..end - 1].to_vec().to_str() ?? ""
+    match bytes[end - 1] {
+      'H' => {
+        let parts = code.split(";")
+        place = ((std.text.parse_u64(parts[0]) ?? 0) - 1) * screen.width + (std.text.parse_u64(parts[1]) ?? 0) - 1
+      },
+      'J' => { screen = Frame.new(screen.width, screen.height) },
+      'm' => {
+        ink = match code {
+          "0;1" => .Strong,
+          "0;7" => .Notice,
+          "0;38;5;243" => .Faint,
+          "0;38;5;166" => .Waiting,
+          "0;1;38;5;166" => .WaitingStrong,
+          "0;38;5;32" => .Settled,
+          "0;1;38;5;32" => .SettledStrong,
+          _ => .Plain,
+        }
+      },
+      _ => {},
+    }
+    at = end
+  }
+}
+
+test "the changes add up to the picture, and no change writes nothing" {
+  let s = Sight.new("mainnet", true)
+  let p = Painter.new(.Many)
+  let screen = Frame.new(90, 30)
+  for n in 0..300 {
+    let now = A_SECOND + n * A_SECOND / 20
+    s.tell(.Waiting(tale(n, now)))
+    if n % 100 == 99 { s.tell(.Closed(ledger(n, [i for i in n - 99..n - 9], now))) }
+    let f = s.frame(90, 30, now)
+    play(mut screen, p.paint(f.clone()))
+    assert screen.text == f.text
+    for i in 0..f.inks.len() { if f.text[i] != ' ' || f.inks[i] == .Notice { assert screen.inks[i] == f.inks[i] } }
+    assert p.paint(move f).is_empty()
+  }
+}
+
+test "without colors only bold and reverse are used" {
+  let s = Sight.new("mainnet", true)
+  s.tell(.Waiting(tale(1, A_SECOND)))
+  s.tell(.Closed(ledger(50, [1], 2 * A_SECOND)))
+  let p = Painter.new(.None)
+  let bytes = p.paint(s.frame(90, 30, 9 * A_SECOND))
+  assert !(bytes.to_str()?).contains("38;5")
+}
+
+/// A window of 60 columns and 16 rows, whose keys cannot be read.
+layer SmallWindow: std.sys.Tty {
+  fn winsize(_fd: std.os.Fd) -> std.sys.Winsize { std.sys.Winsize { rows: 16, cols: 60, x_pixels: 0, y_pixels: 0 } }
+  fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+  fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) {}
+}
+
+test "a terminal gets a screen of its own, and gets its old one back" {
+  let env = std.sys.EnvMap.from([("TERM", "xterm-256color")])?
+  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Fixed(move env), std.os.Libc } {
+    std.sys.Stdio.Capture.set_tty(true)
+    let stage = Stage.open("mainnet", true)?
+    stage.hear(.Closed(ledger(50, [1, 2], 2 * A_SECOND)))
+    let first = stage.turn(3 * A_SECOND) catch { std.sys.IoError { .. } => false }
+    let size = std.sys.Stdio.Capture.stdout_bytes().len()
+    // too early for the next picture
+    let second = stage.turn(3 * A_SECOND + 1) catch { std.sys.IoError { .. } => false }
+    let same = std.sys.Stdio.Capture.stdout_bytes().len() == size
+    std.sys.Signals.Test.inject(.Term)
+    let third = stage.turn(4 * A_SECOND) catch { std.sys.IoError { .. } => true }
+    stage.close()
+    assert first && second && same && !third
+    let all = std.sys.Stdio.Capture.stdout_text()?
+    assert all.starts_with(Painter.enter()) && all.ends_with(Painter.leave())
+    assert all.contains("Ledger 50 closed")
+    assert std.sys.Signals.Test.open_count() == 0
+  }
+}
+
+test "lines instead of pictures when nobody is at a terminal" {
+  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Empty, std.os.Libc } {
+    let stage = Stage.open("mainnet", true)?
+    stage.hear(.Lost("full\x1b[31m"))
+    stage.hear(.Waiting(tale(1, A_SECOND)))
+    stage.hear(.Closed(ledger(50, [1, 2], 2 * A_SECOND)))
+    stage.hear(.Closed(ledger(51, [], 7 * A_SECOND + A_SECOND / 2)))
+    let go_on = stage.turn(8 * A_SECOND) catch { std.sys.IoError { .. } => false }
+    std.sys.Signals.Test.inject(.Int)
+    let still = stage.turn(9 * A_SECOND) catch { std.sys.IoError { .. } => true }
+    stage.close()
+    assert go_on && !still
+    assert std.sys.Stdio.Capture.stdout_text()? == "Made-up data, not the real network.\nno connection: full\nledger 50 closed with 2 transactions, 0 of them heard before; 0 others wait\nledger 51 closed with 0 transactions, 0 of them heard before, 5.5 s after the last one; 0 others wait\n"
+    assert std.sys.Signals.Test.open_count() == 0
+  }
+}

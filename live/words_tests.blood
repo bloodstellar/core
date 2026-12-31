@@ -1,0 +1,81 @@
+namespace stellar.live
+
+fn doing(body: stellar.xdr.OperationBody) -> Glimpse { several([stellar.xdr.Operation { source_account: .None, body: body.clone() }]) }
+
+fn several(operations: Vec<stellar.xdr.Operation>) -> Glimpse {
+  let tx = stellar.xdr.Transaction {
+    source_account: .Ed25519([1; 32]),
+    fee: 100,
+    seq_num: 1,
+    cond: .None,
+    memo: .None,
+    operations: operations.clone(),
+    ext: .V0,
+  }
+  glimpse(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [0; 32], 5)
+}
+
+fn coin(code: [u8; 4]) -> stellar.xdr.Asset {
+  .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: code, issuer: .PublicKeyTypeEd25519([9; 32]) })
+}
+
+fn paying(units: i64, asset: stellar.xdr.Asset) -> stellar.xdr.OperationBody {
+  .Payment(stellar.xdr.PaymentOp { destination: .Ed25519([2; 32]), asset, amount: units })
+}
+
+test "amounts have no needless zeros" {
+  assert amount(125_000_000) == "12.5"
+  assert amount(10_000_000) == "1"
+  assert amount(1) == "0.0000001"
+  assert amount(0) == "0"
+  assert amount(-5_000_000) == "-0.5"
+  assert amount(std.i64.MAX) == "922337203685.4775807"
+  assert amount(std.i64.MIN) == "-922337203685.4775808"
+}
+
+test "a payment is told in one sentence" {
+  let to = short(stellar.strkey.show(.Account([2; 32])))
+  let tx = doing(paying(125_000_000, .Native))
+  assert tx.kind == "payment"
+  assert tx.words == "pays 12.5 XLM to $to"
+  assert tx.operations == 1
+  assert !tx.contract
+  assert doing(paying(1, coin([85, 83, 68, 0]))).words == "pays 0.0000001 USD to $to"
+}
+
+test "a lone operation is told of the account that it is for" {
+  let operation = stellar.xdr.Operation { source_account: .Some(.Ed25519([3; 32])), body: paying(1, .Native) }
+  assert several([operation]).source == stellar.strkey.show(.Account([3; 32]))
+}
+
+test "a path back to the same account is a swap" {
+  let swap = stellar.xdr.PathPaymentStrictSendOp {
+    send_asset: .Native,
+    send_amount: 20_000_000,
+    destination: .Ed25519([1; 32]),
+    dest_asset: coin([85, 83, 68, 67]),
+    dest_min: 1,
+    path: [],
+  }
+  assert doing(.PathPaymentStrictSend(swap)).words == "swaps 2 XLM for USDC"
+}
+
+test "many operations are counted by kind" {
+  let operations: Vec<stellar.xdr.Operation> = []
+  for _ in 0u64..3 { operations.push(stellar.xdr.Operation { source_account: .None, body: paying(1, .Native) }) }
+  for body in [stellar.xdr.OperationBody.Inflation, stellar.xdr.OperationBody.EndSponsoringFutureReserves, stellar.xdr.OperationBody.AccountMerge(.Ed25519([2; 32]))] {
+    operations.push(stellar.xdr.Operation { source_account: .None, body: body.clone() })
+  }
+  let tx = several(operations)
+  assert tx.kind == "6 operations"
+  assert tx.words == "asks for payment x3, inflation x1, sponsorship x1, other operations"
+  assert tx.operations == 6
+}
+
+test "a call names the function and the contract, without what a terminal would obey" {
+  let call = stellar.xdr.InvokeContractArgs { contract_address: .Contract([4; 32]), function_name: b"\x1b[2Jgo".to_vec(), args: [] }
+  let tx = doing(.InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(call), auth: [] }))
+  assert tx.contract
+  assert tx.kind == "contract call"
+  assert tx.words == "calls ?[2Jgo on ${short(stellar.strkey.show(.Contract([4; 32])))}"
+}

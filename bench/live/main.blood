@@ -1,0 +1,75 @@
+namespace live_demo
+
+const USAGE: str = "usage:
+  live-demo [SEED [SECONDS]]              plays a made-up network on this terminal
+  live-demo still WIDTH HEIGHT MS [SEED]  prints one picture of it as text"
+
+struct Problem { text: str }
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+  let args = std.os.args()
+  try {
+    if args.len() > 0 && args[0] == "still" {
+      still(number(args, 1, 0)?, number(args, 2, 0)?, number(args, 3, 0)?, number(args, 4, 1)?)?
+    } else {
+      play(number(args, 0, 1)?, number(args, 1, 0)?)?
+    }
+    0
+  } catch {
+    Problem { text } => {
+      std.sys.Stdio.eprintln(text)
+      2
+    },
+    std.sys.IoError { .. } => {
+      std.sys.Stdio.eprintln("cannot write to this output")
+      1
+    },
+  }
+}
+
+fn number(args: Vec<str>, i: u64, otherwise: u64) -> u64 fails { Problem } {
+  if i >= args.len() { return otherwise }
+  std.text.parse_u64(args[i]) catch { _ => fail Problem { text: USAGE } }
+}
+
+fn play(seed: u64, seconds: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+  let start = std.perf.now_ns()
+  let end = if seconds == 0 { std.u64.MAX } else { start + seconds * SECOND }
+  let story = Story.new(seed, start)
+  let stage = stellar.live.Stage.open("mainnet", true)?
+  defer stage.close()
+  while std.perf.now_ns() < end {
+    let now = std.perf.now_ns()
+    loop {
+      let .Some(news) = story.next(now) else { break }
+      stage.hear(news)
+    }
+    if !stage.turn(now)? { break }
+    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+  }
+}
+
+fn still(width: u64, height: u64, ms: u64, seed: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let now = SECOND + ms * MILLI
+  for line in picture(seed, now, width, height).lines() { std.sys.Stdio.write_out("$line\n")? }
+}
+
+/// What the story looks like at `now`, if it began at one second.
+fn picture(seed: u64, now: u64, width: u64, height: u64) -> stellar.live.Frame {
+  let story = Story.new(seed, SECOND)
+  let sight = stellar.live.Sight.new("mainnet", true)
+  loop {
+    let .Some(news) = story.next(now) else { break }
+    sight.hear(news, time_of(news, SECOND))
+  }
+  sight.frame(width, height, now)
+}
+
+fn time_of(news: stellar.live.News, otherwise: u64) -> u64 {
+  match news {
+    .Waiting(glimpse) => glimpse.at,
+    .Voted(vote) => vote.at,
+    .Closed(ledger) => ledger.at,
+    .Joined(_) | .Lost(_) => otherwise,
+  }
+}

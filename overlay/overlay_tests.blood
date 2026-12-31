@@ -93,7 +93,7 @@ test "a framed message reads back whole" {
   let wire = Vec.new<u8>()
   frame(sealed, mut wire)?
   // not all there yet
-  assert framed_len(wire.view_of()[0..4], 0, true)? is .None
+  for end in 0..wire.len() { assert framed_len(wire.view_of()[0..end], 0, true)? is .None }
   let pos: u64 = 0
   let .Some(again) = read_framed(wire.view_of(), mut pos, true)? else { assert false; return }
   let .V0(body) = again

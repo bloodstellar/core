@@ -34,9 +34,17 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.lattice` | Checks ML-DSA signatures |
 | `stellar.scp` | The Stellar Consensus Protocol |
 | `stellar.overlay` | Handshake and messages between nodes |
+| `stellar.live` | Listens to a node as a peer: waiting transactions, votes, and ledgers that the usual validators signed |
 | `stellar.archive` | Checks files of the history archive |
 
-And two programs: `rpc`, a server for the read side of Stellar's RPC, and `watch`, which listens to the votes of a live node.
+And three programs: `rpc`, a server for the read side of Stellar's RPC, `live`, which shows mainnet in a terminal as one of its nodes tells of it, without an RPC server, and `watch`, which listens to the votes of a live node.
+
+To see mainnet, with `q` to leave:
+
+```sh
+blood build view.main -o out/live --release --opt 2
+out/live
+```
 
 ## Try it
 

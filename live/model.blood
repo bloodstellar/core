@@ -1,0 +1,51 @@
+namespace stellar.live
+
+/// One thing that was heard from the peer. Times are nanoseconds of the
+/// steady clock, taken when the bytes came in.
+pub enum News {
+  Joined(Peer),
+  Waiting(Glimpse),
+  Voted(Vote),
+  Closed(Ledger),
+  Lost(str),
+}
+
+pub struct Peer {
+  pub address: str
+  pub version: str
+  pub node: str
+}
+
+/// A transaction. Before its ledger closes it is only a wish, and it can still
+/// fail once it is in one. `source` is the full address of the account that
+/// `words` are about. In a ledger, `at` is when the transaction was heard
+/// waiting, or the time of the ledger if it was not.
+pub struct Glimpse {
+  pub hash: [u8; 32]
+  pub source: str
+  pub kind: str
+  pub words: str
+  pub operations: u32
+  pub contract: bool
+  pub at: u64
+}
+
+pub struct Vote {
+  pub node: str
+  pub slot: u64
+  pub stage: str
+  pub good: bool
+  pub at: u64
+}
+
+/// A ledger that the trusted validators agreed on, with its transactions in the
+/// order of the set, which is not the order in which they are applied. `waited`
+/// of them were heard before. `at` is when that was known here, and
+/// `close_time` is what the network wrote in it, in seconds since 1970.
+pub struct Ledger {
+  pub sequence: u64
+  pub close_time: u64
+  pub transactions: Vec<Glimpse>
+  pub waited: u32
+  pub at: u64
+}

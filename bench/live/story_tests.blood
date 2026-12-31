@@ -1,0 +1,28 @@
+namespace live_demo
+
+test "the same seed tells the same story, and another one a different one" {
+  let first = picture(1, 20 * SECOND, 120, 40).lines()
+  assert first == picture(1, 20 * SECOND, 120, 40).lines()
+  assert first != picture(2, 20 * SECOND, 120, 40).lines()
+}
+
+test "news comes in the order of time and does not end" (seed: u64) {
+  let story = Story.new(seed, SECOND)
+  let last: u64 = 0
+  let ledgers: u64 = 0
+  loop {
+    let .Some(news) = story.next(60 * SECOND) else { break }
+    if news is .Closed(ledger) {
+      ledgers += 1
+      assert ledger.transactions.len() > 0
+    }
+    let at = time_of(news, last)
+    assert at >= last
+    last = at
+  }
+  assert ledgers >= 9 && ledgers <= 12
+}
+
+test "it is marked as made up at every moment" {
+  for n in 0..40 { assert picture(3, SECOND + n * SECOND / 4, 80, 24).lines()[0].ends_with("Made-up data, not the real network") }
+}

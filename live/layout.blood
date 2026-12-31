@@ -1,0 +1,276 @@
+namespace stellar.live
+
+const LEAST_WIDTH: u64 = 50
+const LEAST_HEIGHT: u64 = 16
+// more would only be emptier
+const MOST_WIDTH: u64 = 240
+const MOST_HEIGHT: u64 = 80
+
+const LEAST_CELL: u64 = 56
+
+// after a ledger is known, its transactions first change their mark, and then move one by one
+const TURN: u64 = 500_000_000
+const STEP_TIME: u64 = 70_000_000
+const MOST_MOVING: u64 = 1_200_000_000
+
+/// Where things are, for one size of the window.
+@derive(Copy)
+struct Plan {
+  left: u64
+  right: u64
+  columns: u64
+  waiting_rows: u64
+  settled_rows: u64
+  past_rows: u64
+  airy: bool
+}
+
+fn plan(width: u64, height: u64) -> Plan {
+  let left: u64 = if width >= 70 { 2 } else { 0 }
+  let right = width - left
+  let airy = height >= 30
+  let fixed: u64 = if airy { 15 } else { 12 }
+  let free = height - std.num.min(height, fixed)
+  let past_rows = std.num.clamp(free * 3 / 10, 2, 14)
+  let rest = free - std.num.min(free, past_rows)
+  let settled_rows = rest / 2
+  Plan { left, right, columns: std.num.max((right - left) / LEAST_CELL, 1), waiting_rows: rest - settled_rows, settled_rows, past_rows, airy }
+}
+
+/// The picture at the time `now` of the steady clock.
+pub fn Sight.frame(s: Sight, width: u64, height: u64, now: u64) -> Frame {
+  let f = Frame.new(std.num.min(width, MOST_WIDTH), std.num.min(height, MOST_HEIGHT))
+  if f.width < LEAST_WIDTH || f.height < LEAST_HEIGHT {
+    let _ = f.put(0, 0, .Plain, if s.made_up { "Made-up data." } else { "" })
+    let _ = f.put(1, 0, .Plain, "Please make this")
+    let _ = f.put(2, 0, .Plain, "window larger.")
+    return f
+  }
+  let p = plan(f.width, f.height)
+  let row: u64 = 0
+  s.draw_title(mut f, p, row)
+  row += 2
+  s.draw_clock(mut f, p, row, now)
+  row += 4
+  let moving = s.split(p, now)
+  s.draw_waiting(mut f, p, row, moving, now)
+  row += 2 + p.waiting_rows + if p.airy { 1 } else { 0 }
+  s.draw_settled(mut f, p, row, moving, now)
+  row += 2 + p.settled_rows + if p.airy { 1 } else { 0 }
+  s.draw_past(mut f, p, row, now)
+  let last = f.height - 1
+  let at = f.put(last, p.left, .Waiting, "o")
+  at = f.put(last, at, .Faint, " waiting, and may never get in     ")
+  at = f.put(last, at, .Settled, "#")
+  let _ = f.put(last, at, .Faint, " in a ledger, but may have failed")
+  f
+}
+
+fn Sight.draw_title(s: Sight, mut f: Frame, p: Plan, row: u64) {
+  let at = f.put(row, p.left, .Strong, "Stellar ${s.network}, live")
+  if s.made_up {
+    let note = " Made-up data, not the real network "
+    let _ = f.put(row, p.right - note.len(), .Notice, note)
+  } else if !s.peer.is_empty() {
+    let _ = f.put_within(row, at, p.right, .Faint, ", as heard from ${s.peer}")
+  }
+}
+
+fn Sight.draw_clock(s: Sight, mut f: Frame, p: Plan, row: u64, now: u64) {
+  let bar = std.num.min((p.right - p.left) / 2, 60)
+  if s.ledgers.is_empty() {
+    let _ = f.put(row, p.left, .Strong, "No ledger yet")
+    let _ = f.put(row + 1, p.left, .Plain, if s.peer.is_empty() { "Looking for a node that has room." } else { "The next one shows here as soon as it closes, in a few seconds." })
+  } else {
+    let ledger = s.ledgers[s.ledgers.len() - 1]
+    let past = since(now, ledger.at)
+    let seconds = past / A_SECOND
+    let when = if seconds == 0 { "just now" } else { "${counted(seconds, "second", "seconds")} ago" }
+    let _ = f.put(row, p.left, .Strong, "Ledger ${grouped(ledger.sequence)} closed $when")
+    let usual = s.usual_gap()
+    let full = std.num.min(past, usual) * bar / usual
+    let at = f.repeat(row + 1, p.left, .Plain, "=", full)
+    at = f.repeat(row + 1, at, .Faint, "-", bar - full)
+    let note = if past >= 4 * usual {
+      "nothing new for ${brief(past)}"
+    } else if past + A_SECOND / 2 >= usual {
+      "the next one any moment"
+    } else {
+      "the next one in about ${(usual - past + A_SECOND / 2) / A_SECOND} s"
+    }
+    let _ = f.put(row + 1, at + 2, .Plain, note)
+  }
+  if !s.trouble.is_empty() {
+    let _ = f.put_within(row + 2, p.left, p.right, .Notice, " No connection: ${s.trouble} ")
+  } else if !s.voters.is_empty() {
+    let next = s.newest_sequence() + 1
+    let line = if next == 1 {
+      "${counted(s.voters.len(), "node was", "nodes were")} heard voting"
+    } else {
+      "Of ${counted(s.voters.len(), "node", "nodes")} heard here, ${s.ledgers[s.ledgers.len() - 1].voters} voted on it, and ${s.voted(next)} on the next one so far"
+    }
+    let _ = f.put(row + 2, p.left, .Plain, line)
+  }
+}
+
+/// Which of the wishes are shown where, by their place in `wishes`.
+struct Split {
+  waiting: Vec<u64>
+  /// Those that were seen moving come first.
+  settled: Vec<u64>
+  seen: u64
+}
+
+fn Sight.newest_at(s: Sight) -> u64 {
+  if s.ledgers.is_empty() { 0 } else { s.ledgers[s.ledgers.len() - 1].at }
+}
+
+/// Shares the wishes out between the two lists. For a moment after a ledger is known, those that
+/// are in it are still in the upper list, and leave it from its end.
+fn Sight.split(s: Sight, p: Plan, now: u64) -> Split {
+  let room = p.waiting_rows * p.columns
+  let told = if s.ledgers.is_empty() { 0 } else { s.ledgers[s.ledgers.len() - 1].told }
+  let past = since(now, told)
+  let all = TURN + MOST_MOVING
+  if told == 0 || past >= all {
+    let settled = [i for i in s.pick(room, 2, true) if s.wishes[i].settled]
+    let seen = settled.len()
+    let next: u64 = 0
+    for i in 0..s.wishes.len() {
+      if next < seen && settled[next] == i {
+        next += 1
+      } else if s.wishes[i].settled {
+        settled.push(i)
+      }
+    }
+    return Split { waiting: s.pick(room, 1, false), settled, seen }
+  }
+  let before = s.pick(room, 2, true)
+  let leaving: u64 = 0
+  for i in before { if s.wishes[i].settled { leaving += 1 } }
+  let step = std.num.min(STEP_TIME, MOST_MOVING / std.num.max(leaving, 1))
+  let gone = std.num.min(since(past, TURN) / step, leaving)
+  let waiting: Vec<u64> = []
+  let moved: Vec<u64> = []
+  let rank = leaving
+  for i in before {
+    if !s.wishes[i].settled {
+      waiting.push(i)
+      continue
+    }
+    rank -= 1
+    if rank < gone { moved.push(i) } else { waiting.push(i) }
+  }
+  Split { waiting, settled: moved, seen: leaving }
+}
+
+/// The wishes for a list with `room` places, oldest first. There is one at most in each slice
+/// of time, so that the list fills up in about the time of a ledger and each one can be read.
+/// Those that missed `old` ledgers or more get a third of it.
+fn Sight.pick(s: Sight, room: u64, old: u32, with_settled: bool) -> Vec<u64> {
+  let slice = 4 * A_SECOND / std.num.max(room, 1)
+  let picked: Vec<u64> = []
+  let left_over: u64 = 0
+  for i in 0..s.wishes.len() {
+    if picked.len() >= room { break }
+    let wish = s.wishes[i]
+    if wish.at / slice == wish.before / slice || wish.settled && !with_settled { continue }
+    // one that settled missed one less than those that were left behind with it
+    let missed = if wish.settled { wish.missed + 1 } else { wish.missed }
+    if missed >= old {
+      if left_over >= (room + 2) / 3 { continue }
+      left_over += 1
+    }
+    picked.push(i)
+  }
+  picked
+}
+
+fn Sight.draw_waiting(s: Sight, mut f: Frame, p: Plan, row: u64, split: Split, now: u64) {
+  let at = f.put(row, p.left, .WaitingStrong, "Waiting for a ledger: ${counted(s.waiting, "transaction", "transactions")}")
+  if s.waiting > p.waiting_rows * p.columns { let _ = f.put(row, at, .Faint, ", some of them here") }
+  let closed = s.newest_at()
+  for place in 0..split.waiting.len() {
+    let wish = s.wishes[split.waiting[place]]
+    let column = p.column_of(place)
+    let until = if wish.settled { closed } else { now }
+    draw_one(mut f, p, row + 1 + place / p.columns, column, wish.settled, brief(since(until, wish.at)), wish.source, wish.words)
+  }
+}
+
+fn Sight.draw_settled(s: Sight, mut f: Frame, p: Plan, row: u64, split: Split, now: u64) {
+  if s.ledgers.is_empty() {
+    let _ = f.put(row, p.left, .SettledStrong, "In a ledger: none yet")
+    return
+  }
+  let ledger = s.ledgers[s.ledgers.len() - 1]
+  let at = f.put(row, p.left, .SettledStrong, "In ledger ${grouped(ledger.sequence)}: ${counted(ledger.count, "transaction", "transactions")}")
+  if ledger.waited > 0 { let _ = f.put(row, at, .Faint, ", and how long they waited") }
+  // the others come row by row after those that were seen moving
+  let late = since(now, ledger.told + TURN + MOST_MOVING) / STEP_TIME * p.columns
+  let room = std.num.min(p.settled_rows * p.columns, split.seen + late)
+  for place in 0..std.num.min(room, split.settled.len() + s.strangers.len()) {
+    let line = row + 1 + place / p.columns
+    let column = p.column_of(place)
+    if place < split.settled.len() {
+      let wish = s.wishes[split.settled[place]]
+      draw_one(mut f, p, line, column, true, brief(since(ledger.at, wish.at)), wish.source, wish.words)
+    } else if late > 0 {
+      let stranger = s.strangers[place - split.settled.len()]
+      draw_one(mut f, p, line, column, true, "", stranger.source, stranger.words)
+    }
+  }
+}
+
+fn Plan.column_of(p: Plan, place: u64) -> u64 { p.left + place % p.columns * p.cell() }
+
+fn Plan.cell(p: Plan) -> u64 { (p.right - p.left) / p.columns }
+
+fn draw_one(mut f: Frame, p: Plan, row: u64, column: u64, settled: bool, age: str, source: str, words: str) {
+  let end = column + p.cell() - if p.columns > 1 { 2 } else { 0 }
+  let (ink, mark): (Ink, str) = if settled { (.Settled, "#") } else { (.Waiting, "o") }
+  let _ = f.put(row, column, ink, mark)
+  let _ = f.put(row, column + 1 + since(5, age.len()), .Faint, age)
+  let _ = f.put(row, column + 8, ink, source)
+  let _ = f.put_within(row, column + 19, end, .Plain, words)
+}
+
+fn Sight.draw_past(s: Sight, mut f: Frame, p: Plan, row: u64, now: u64) {
+  let start = p.left + 33
+  let room = p.right - start
+  let shown = std.num.min(p.past_rows - 1, s.ledgers.len())
+  let most = s.waiting
+  for i in s.ledgers.len() - shown..s.ledgers.len() { most = std.num.max(most, s.ledgers[i].count) }
+  let each = mark_size(most, room)
+  let _ = f.put(row, p.left, .Strong, "The last ledgers")
+  if each > 1 { let _ = f.put(row, start, .Faint, "each mark is $each transactions") }
+
+  let _ = f.put(row + 1, p.left, .Waiting, "waiting")
+  put_right(mut f, row + 1, p.left + 20, .Plain, grouped(s.waiting))
+  let _ = f.repeat(row + 1, start, .Waiting, "o", marks(s.waiting, each))
+  for k in 0..shown {
+    let ledger = s.ledgers[s.ledgers.len() - 1 - k]
+    let _ = f.put(row + 2 + k, p.left, .Settled, grouped(ledger.sequence))
+    put_right(mut f, row + 2 + k, p.left + 20, .Plain, grouped(ledger.count))
+    put_right(mut f, row + 2 + k, p.left + 31, .Faint, "${brief(since(now, ledger.at))} ago")
+    let _ = f.repeat(row + 2 + k, start, .Settled, "#", marks(ledger.count, each))
+  }
+}
+
+fn put_right(mut f: Frame, row: u64, end: u64, ink: Ink, text: str) {
+  let _ = f.put(row, since(end, text.len()), ink, text)
+}
+
+/// How many transactions one mark stands for, as a round number.
+fn mark_size(most: u64, room: u64) -> u64 {
+  let size: u64 = 1
+  loop {
+    for factor in [1u64, 2, 5] { if most <= size * factor * room { return size * factor } }
+    size *= 10
+  }
+}
+
+/// A few are not nothing.
+fn marks(count: u64, each: u64) -> u64 { (count + each - 1) / each }
+
+fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
