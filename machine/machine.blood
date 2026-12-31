@@ -161,6 +161,7 @@ fn Job.run(
     now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl },
     temporary_until: j.until(j.archival.min_temporary_ttl),
     persistent_until,
+    source: Stream.of_call(scene.seed),
   }
   let value = try { h.invoke(shop, ask)? }
   h.free()

@@ -1,0 +1,35 @@
+namespace stellar.machine
+
+fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+test "a stream is that of ChaCha20" {
+  // RFC 8439, A.1, test vectors 1 and 2
+  let s = Stream { key: [0; 32] }
+  assert s.take(64) == hex("76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586")
+  assert s.take(64) == hex("9f07e7be5551387a98ba977c732d080dcb0f29a048e3656912c6533e32ee7aed29b721769ce64e43d57133b074d839d531ed1f28510afb45ace10a1f4b794d6f")
+}
+
+test "what is left of a word is lost" {
+  let s = Stream { key: [0; 32] }
+  assert s.take(5) == hex("76b8e0ada0")
+  assert s.take(1) == hex("40")
+  assert s.word() == 0x28bd8653
+}
+
+test "the key that seeds are mixed with is the network's" {
+  assert std.crypto.sha256(b"Public Global Stellar Network ; September 2015").to_vec() == hex("7ac33997544e3175d266bd022439b22cdb16508c01163f26e5cb2a3e1045a979")
+}
+
+test "a number is never outside of what was asked for" {
+  let s = Stream { key: [4; 32] }
+  let seen: [u64; 6] = [0; 6]
+  for _ in 0..6_000 {
+    let x = s.between(10, 15)
+    assert x >= 10 && x <= 15
+    seen[x - 10] += 1
+  }
+  for n in seen { assert n > 850 && n < 1_150 }
+  assert s.between(7, 7) == 7
+  assert s.between(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+  for _ in 0..100 { assert s.below(3) < 3 }
+}

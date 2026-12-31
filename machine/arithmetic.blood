@@ -1,0 +1,82 @@
+namespace stellar.machine
+
+const NO_NUMBER: Fault = .Of(.Object(.ArithDomain))
+const MOST_SHIFT: u64 = 255
+
+/// The parts of a number of 256 bits. The network asks an object for each of them on its own.
+fn Values.wide(mut vs: Values, v: u64) -> [u64; 4] fails { Fault } {
+  if is_object(v) {
+    vs.b.visit(8)?
+    return turn(vs.pieces(v)?)
+  }
+  if type_of(v) == U256_SMALL { return [body(v), 0, 0, 0] }
+  let (low, sign) = (signed_body(v), (signed_body(v) >> 63).to_u64())
+  [low.to_u64(), sign, sign, sign]
+}
+
+fn is_signed(v: u64) -> bool { type_of(v) == I256_SMALL || type_of(v) == I256_OBJECT }
+
+/// Calculates with large numbers. `gives_void` is for the functions that have an answer for contracts
+/// where there is no such number.
+fn Host.on_arithmetic(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  let (kind, gives_void): (u64, bool) = match import {
+    .U256Add | .U256Sub | .I256Add | .I256Sub => (ADD_WIDE, false),
+    .U256CheckedAdd | .U256CheckedSub | .I256CheckedAdd | .I256CheckedSub => (ADD_WIDE, true),
+    .U256Mul | .I256Mul => (MULTIPLY_WIDE, false),
+    .U256CheckedMul | .I256CheckedMul => (MULTIPLY_WIDE, true),
+    .U256Div | .U256RemEuclid | .I256Div | .I256RemEuclid => (DIVIDE_WIDE, false),
+    .U256Pow | .I256Pow => (POWER_WIDE, false),
+    .U256CheckedPow | .I256CheckedPow => (POWER_WIDE, true),
+    _ => (SHIFT_WIDE, false),
+  }
+  h.vs.b.pay(kind, 0)?
+  let has_sign = is_signed(a[0])
+  let x = h.vs.wide(a[0])?
+  let result: Option<[u64; 4]> = if kind == POWER_WIDE || kind == SHIFT_WIDE {
+    let n = index(a[1])
+    match import {
+      .U256Shl | .I256Shl => if n > MOST_SHIFT { .None } else { .Some(shift_up(x, n)) },
+      .U256Shr | .I256Shr => if n > MOST_SHIFT { .None } else { .Some(shift_down(x, n, if has_sign && is_negative(x) { std.u64.MAX } else { 0 })) },
+      _ => power(x, n, has_sign),
+    }
+  } else {
+    let y = h.vs.wide(a[1])?
+    match import {
+      .U256Add | .U256CheckedAdd => unless(plus(x, y)),
+      .U256Sub | .U256CheckedSub => unless(minus(x, y)),
+      .U256Mul | .U256CheckedMul => times(x, y),
+      .U256Div => split(x, y).map({ move both => both.0 }),
+      .U256RemEuclid => split(x, y).map({ move both => both.1 }),
+      .I256Add | .I256CheckedAdd => plus_signed(x, y),
+      .I256Sub | .I256CheckedSub => minus_signed(x, y),
+      .I256Mul | .I256CheckedMul => times_signed(x, y),
+      .I256Div => split_signed(x, y).map({ move both => both.0 }),
+      _ => split_signed(x, y).map({ move both => both.1 }),
+    }
+  }
+  let .Some(number) = result else {
+    if gives_void { return VOID }
+    fail NO_NUMBER
+  }
+  if has_sign { h.vs.make_number(signed_256(turn(number)), I256_OBJECT)? } else { h.vs.make_number(unsigned_256(turn(number)), U256_OBJECT)? }
+}
+
+/// A result that only counts if nothing was left over.
+fn unless(result: ([u64; 4], bool)) -> Option<[u64; 4]> { if result.1 { .None } else { .Some(result.0) } }
+
+fn power(x: [u64; 4], n: u64, has_sign: bool) -> Option<[u64; 4]> {
+  let (result, base, left) = (UNIT, x, n)
+  while left > 0 {
+    if left & 1 == 1 {
+      let .Some(next) = product(result, base, has_sign) else { return .None }
+      result = next
+    }
+    left >>= 1
+    if left == 0 { break }
+    let .Some(square) = product(base, base, has_sign) else { return .None }
+    base = square
+  }
+  .Some(result)
+}
+
+fn product(a: [u64; 4], b: [u64; 4], has_sign: bool) -> Option<[u64; 4]> { if has_sign { times_signed(a, b) } else { times(a, b) } }

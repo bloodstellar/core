@@ -147,7 +147,8 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   if d.often(10) && wire.len() > 4 { wire[d.below(if d.often(50) { 8 } else { wire.len() }) % wire.len()] = d.below(30).to_u8() }
   if d.often(3) { wire = d.high_tower() }
   // it brings in functions, and all others have to be counted after them
-  d.mix(mut p, args, wire.len())
+  let more = d.mix(mut p, args, wire.len())
+  wire.push_bytes(more)
   let hand: Vec<u8> = row([[0x20u8, 0, 0x20, 1].to_vec(), place(2).to_vec(), PUT.to_vec()])
   let drop = DROP.to_vec()
   p.add("put", THREE, hand)

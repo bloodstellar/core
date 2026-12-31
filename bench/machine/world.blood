@@ -158,7 +158,7 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     tx,
     scene: stellar.apply.Scene { network: [7; 32], source: .PublicKeyTypeEd25519([1; 32]), seed: d.hash(), held, restored },
     code,
-    steps,
+    steps: if is_mix { steps } else { [] },
     is_ready: d.often(75),
   }
 }
@@ -193,7 +193,7 @@ fn Dice.change_prices(mut d: Dice, wire: [u8]) -> Vec<u8> {
   let out: Vec<u8> = wire.to_vec()
   // every price is three numbers of 4, 8 and 8 bytes
   for _ in 0..d.below(12) {
-    let at = 4 + d.below(43) * 20
+    let at = 4 + d.below(45) * 20
     let (base, slope) = if d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
     let entry: Vec<u8> = []
     stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: base.to_i64(), linear_term: slope.to_i64() }, mut entry)

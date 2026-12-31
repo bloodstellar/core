@@ -24,6 +24,8 @@ struct Host {
   // memory that is given back when the contract is done
   memory: u64 = 0
   fault: Option<Fault> = .None
+  source: Stream
+  chance: Chance = Chance {}
 }
 
 impl stellar.engine.Env for Host {
@@ -72,6 +74,10 @@ fn Host.dispatch(mut h: Host, f: Function, args: [u64], mut memory: [u8], mut fu
     .Lists => h.on_list(f.import, a, mut memory)?,
     .Ledger => h.on_ledger(f.import, a)?,
     .Bytes => h.on_bytes(f.import, a, mut memory)?,
+    .Arithmetic => h.on_arithmetic(f.import, a)?,
+    .Chance => h.on_chance(f.import, a)?,
+    .Names => h.on_name(f.import, a)?,
+    .Proofs => h.on_proof(f.import, a)?,
   }
   let answer = result
   if !f.gives_raw {

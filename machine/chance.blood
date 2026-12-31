@@ -1,0 +1,127 @@
+namespace stellar.machine
+
+/// Numbers that nobody can guess who does not know the key: the stream of the cipher ChaCha20.
+struct Stream {
+  key: [u8; 32]
+  // how many words of the stream are used up
+  words: u64 = 0
+  block: [u8; 64] = [0; 64]
+}
+
+/// What a running contract has of it. It only gets a stream of its own when it first asks for something.
+struct Chance { stream: Option<Stream> = .None }
+
+const BLOCK_WORDS: u64 = 16
+const WORD: u64 = 4
+const SEED: u64 = 32
+
+/// Mixes a seed that may be easy to guess. The key is sha256("Public Global Stellar Network ; September 2015").
+fn even_out(seed: [u8]) -> [u8; 32] { std.crypto.hmac_sha256(std.crypto.sha256(b"Public Global Stellar Network ; September 2015"), seed) }
+
+/// The stream that every contract of a call gets the start of its own from.
+fn Stream.of_call(seed: [u8; 32]) -> Stream {
+  let s = Stream { key: even_out(seed) }
+  // two more are always taken from it before any contract runs
+  let _ = s.take(2 * SEED)
+  s
+}
+
+@overflow(wrap)
+fn Stream.word(mut s: Stream) -> u32 {
+  let at = s.words % BLOCK_WORDS
+  if at == 0 { std.crypto.chacha20_block(s.key, (s.words / BLOCK_WORDS).to_u32(), [0; 12], mut s.block) }
+  s.words += 1
+  std.bytes.load_u32_le(s.block, at * WORD)
+}
+
+fn Stream.long(mut s: Stream) -> u64 {
+  let low = s.word().to_u64()
+  s.word().to_u64() << 32 | low
+}
+
+/// The next `n` bytes. What is left of the last word is lost.
+fn Stream.take(mut s: Stream, n: u64) -> Vec<u8> {
+  let out: Vec<u8> = Vec.with_capacity(n)
+  while out.len() < n {
+    let word = s.word()
+    for i in 0..std.num.min(WORD, n - out.len()) { out.push((word >> 8 * i.to_u32()).to_u8()) }
+  }
+  out
+}
+
+/// A number from `low` to `high`. A draw that would make some of them likelier is thrown away.
+@overflow(wrap)
+fn Stream.between(mut s: Stream, low: u64, high: u64) -> u64 {
+  let range = high - low + 1
+  // a range of nothing stands for all numbers
+  if range == 0 { return s.long() }
+  let most = std.u64.MAX - (std.u64.MAX - range + 1) % range
+  loop {
+    let w = std.u64.mul_wide(s.long(), range)
+    if w.lo <= most { break low + w.hi }
+  }
+}
+
+/// A number below `range`, by the way that the network has for short lists.
+@overflow(wrap)
+fn Stream.below(mut s: Stream, range: u32) -> u64 {
+  let most = (range << range.leading_zeros()) - 1
+  loop {
+    let both = s.word().to_u64() * range.to_u64()
+    if both.to_u32() <= most { break both >> 32 }
+  }
+}
+
+/// Gives a contract a stream of its own, unless it has one.
+fn Host.need_chance(mut h: Host) fails { Fault } {
+  if h.chance.stream.is_some() { return }
+  h.vs.b.pay(DRAW, SEED)?
+  let key: [u8; 32] = [0; 32]
+  let _ = std.slice.copy_from(mut key, h.source.take(SEED))
+  h.vs.b.pay(COPY, SEED)?
+  h.chance.stream = .Some(Stream { key })
+}
+
+fn Host.on_chance(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
+  if import == .PrngReseed {
+    h.vs.b.visit(1)?
+    h.vs.b.pay(COPY, SEED)?
+    let seed = h.vs.bytes(a[0])?.to_vec()
+    if seed.len() != SEED { fail .Of(.Value(.UnexpectedSize)) }
+    h.need_chance()?
+    h.vs.b.pay_for(SHA256, 2, SEED_SIZE)?
+    h.chance.stream = .Some(Stream { key: even_out(seed) })
+    return VOID
+  }
+  if import == .PrngVecShuffle { h.vs.b.visit(1)? }
+  h.need_chance()?
+  let .Some(stream) = h.chance.stream.take() else { fail .Of(.Context(.InternalError)) }
+  let result = try { h.draw(import, a, mut stream)? }
+  h.chance.stream = .Some(move stream)
+  result?
+}
+
+fn Host.draw(mut h: Host, import: Import, a: [u64], mut stream: Stream) -> u64 fails { Fault } {
+  match import {
+    .PrngBytesNew => {
+      let n = index(a[0])
+      h.vs.b.pay_list(LIST, 1, n)?
+      h.vs.b.pay(DRAW, n)?
+      h.vs.add_bytes(stream.take(n))?
+    },
+    .PrngU64InInclusiveRange => {
+      if a[0] > a[1] { fail BAD_VALUE }
+      h.vs.b.pay(DRAW, 2 * HANDLE)?
+      stream.between(a[0], a[1])
+    },
+    _ => {
+      let list = h.vs.list(a[0])?.to_owned()
+      let n = list.len()
+      h.vs.b.pay_list(LIST, HANDLE, n)?
+      h.vs.b.pay(DRAW, 2 * HANDLE * n)?
+      h.vs.b.pay(COPY, n)?
+      for i in 1..std.num.max(n, 1) { list.swap(n - i, stream.below((n - i + 1).to_u32())) }
+      h.vs.add(VEC_OBJECT, .List(move list))?
+    },
+  }
+}

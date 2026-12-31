@@ -1,0 +1,131 @@
+namespace stellar.machine
+
+/// The curve y^2 - x^2 = 1 + d * x^2 * y^2 that accounts have their keys on. It has eight times as many
+/// points as those that keys should be: for each of them, adding one of the eight small ones gives another.
+struct Edwards {
+  field: Modulus
+  order: Modulus
+  d: [u64; 4]
+  // a square root of -1
+  root: [u64; 4]
+  base: EdwardsPoint
+}
+
+/// A point as x / z and y / z, with x * y / z, all of them numbers that have entered.
+struct EdwardsPoint { x: [u64; 4], y: [u64; 4], z: [u64; 4], t: [u64; 4] }
+
+const EDWARDS_P: [u64; 4] = [0x7fffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffed]
+const EDWARDS_ORDER: [u64; 4] = [0x1000000000000000, 0, 0x14def9dea2f79cd6, 0x5812631a5cf5d3ed]
+
+const EDWARDS: Edwards = Edwards.new()
+
+fn Edwards.new() -> Edwards {
+  let f = Modulus.of(turn(EDWARDS_P))
+  let e = Edwards {
+    d: f.sub(NOTHING, f.fraction(121_665, 121_666)),
+    order: Modulus.of(turn(EDWARDS_ORDER)),
+    // two is no square here, so this is no square root of 1
+    root: f.power(f.enter([2, 0, 0, 0]), shift_down(f.m, 2, 0)),
+    base: EdwardsPoint { x: NOTHING, y: f.one, z: f.one, t: NOTHING },
+    field: f,
+  }
+  if e.point(e.field.leave(e.field.fraction(4, 5)), false) is .Some(base) { e.base = base.clone() }
+  e
+}
+
+fn Modulus.fraction(n: Modulus, over: u64, under: u64) -> [u64; 4] { n.mul(n.enter([over, 0, 0, 0]), n.invert(n.enter([under, 0, 0, 0]))) }
+
+/// The point that is at a certain height, if there is one. A height that is too large for the field goes on
+/// from the bottom, and nobody minds an x of zero that says it is odd.
+fn Edwards.point(e: Edwards, height: [u64; 4], is_odd: bool) -> Option<EdwardsPoint> {
+  let f = e.field
+  let y = f.enter(height)
+  let yy = f.mul(y, y)
+  let (u, v) = (f.sub(yy, f.one), f.add(f.mul(e.d, yy), f.one))
+  // a square root of u / v without dividing, or of that times -1
+  let cube = f.mul(f.mul(v, v), v)
+  let seventh = f.mul(f.mul(cube, cube), v)
+  let x = f.mul(f.mul(u, cube), f.power(f.mul(u, seventh), shift_down(f.m, 3, 0)))
+  if f.mul(v, f.mul(x, x)) != u { x = f.mul(x, e.root) }
+  if f.mul(v, f.mul(x, x)) != u { return .None }
+  if (f.leave(x)[0] & 1 == 1) != is_odd { x = f.sub(NOTHING, x) }
+  .Some(EdwardsPoint { x, y, z: f.one, t: f.mul(x, y) })
+}
+
+/// Reads a point, whose highest bit says if x is odd.
+fn Edwards.read(e: Edwards, bytes: [u8]) -> Option<EdwardsPoint> {
+  let y = from_little_endian(bytes)
+  e.point([y[0], y[1], y[2], y[3] & std.i64.MAX.to_u64()], is_negative(y))
+}
+
+/// The only form of a point that counts.
+fn Edwards.write(e: Edwards, p: EdwardsPoint) -> [u8; 32] {
+  let f = e.field
+  let part = f.invert(p.z)
+  let (x, y) = (f.leave(f.mul(p.x, part)), f.leave(f.mul(p.y, part)))
+  let out: [u8; 32] = [0; 32]
+  for i in 0..HASH { out[i] = (y[i / 8] >> i % 8 * 8).to_u8() }
+  out[31] = out[31] | (x[0] & 1).to_u8() << 7
+  out
+}
+
+/// The sum of any two points, also of a point and itself. By Hisil, Wong, Carter and Dawson,
+/// "Twisted Edwards curves revisited", 2008.
+fn Edwards.add(e: Edwards, p: EdwardsPoint, q: EdwardsPoint) -> EdwardsPoint {
+  let f = e.field
+  let low = f.mul(f.sub(p.y, p.x), f.sub(q.y, q.x))
+  let high = f.mul(f.add(p.y, p.x), f.add(q.y, q.x))
+  let t = f.mul(f.mul(p.t, q.t), e.d)
+  let z = f.mul(p.z, q.z)
+  let (c, d) = (f.add(t, t), f.add(z, z))
+  let (wide, tall) = (f.sub(high, low), f.add(high, low))
+  let (less, more) = (f.sub(d, c), f.add(d, c))
+  EdwardsPoint { x: f.mul(wide, less), y: f.mul(more, tall), z: f.mul(less, more), t: f.mul(wide, tall) }
+}
+
+/// `m` times the base and `n` times another point, together.
+fn Edwards.add_times(e: Edwards, m: [u64; 4], n: [u64; 4], p: EdwardsPoint) -> EdwardsPoint {
+  // all sums of up to three times each, so that two bits of both numbers are done at once
+  let sums: Vec<EdwardsPoint> = [EdwardsPoint { x: NOTHING, y: e.field.one, z: e.field.one, t: NOTHING }]
+  for i in 1..4 { sums.push(e.add(sums[i - 1], p)) }
+  for i in 4..16 { sums.push(e.add(sums[i - 4], e.base)) }
+  let sum = sums[0].clone()
+  for i in 0..WIDE_BITS / 2 {
+    let twice = e.add(sum, sum)
+    twice = e.add(twice, twice)
+    sum = e.add(twice, sums[two_bits(m, n, WIDE_BITS / 2 - 1 - i)])
+  }
+  sum
+}
+
+/// If a point is one of the eight that eight times over are nowhere.
+fn Edwards.is_small(e: Edwards, p: EdwardsPoint) -> bool {
+  let twice = e.add(p, p)
+  let four = e.add(twice, twice)
+  let eight = e.add(four, four)
+  eight.x == NOTHING && eight.y == eight.z
+}
+
+/// The number that a signature answers to.
+fn Edwards.question(e: Edwards, r: [u8], key: [u8], message: [u8]) -> [u64; 4] {
+  let hash = std.crypto.Sha512.new()
+  hash.update(r)
+  hash.update(key)
+  hash.update(message)
+  let all = hash.finish()
+  let n = e.order
+  // entering a number is the same as multiplying it by 2^256
+  n.add(n.leave(n.enter(from_little_endian(all[0..32]))), n.enter(from_little_endian(all[32..64])))
+}
+
+/// If the owner of a key has signed a message. Of all the rules that there are for this, these are the ones
+/// of the network: no small points, only the one form of a number, and nothing is multiplied by eight.
+fn Edwards.has_signed(e: Edwards, key: [u8], point: EdwardsPoint, message: [u8], signature: [u8]) -> bool {
+  let (r, s) = (signature[0..32], from_little_endian(signature[32..64]))
+  if !is_below(s, e.order.m) { return false }
+  let .Some(start) = e.read(r) else { return false }
+  if e.is_small(start) || e.is_small(point) { return false }
+  let f = e.field
+  let other = EdwardsPoint { x: f.sub(NOTHING, point.x), y: point.y, z: point.z, t: f.sub(NOTHING, point.t) }
+  e.write(e.add_times(s, e.question(r, key, message), other)) == r
+}
