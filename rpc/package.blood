@@ -1,5 +1,6 @@
 Package {
   name: "rpc"
+  version: "0.1.0"
   entry: "rpc.main"
   deps: [
     Dep { name: "stellar.xdr" }

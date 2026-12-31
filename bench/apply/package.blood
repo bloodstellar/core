@@ -1,5 +1,6 @@
 Package {
   name: "apply_bench"
+  version: "0.1.0"
   entry: "apply_bench.main"
   deps: [
     Dep { name: "stellar.xdr" },
