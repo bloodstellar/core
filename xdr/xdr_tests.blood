@@ -1,0 +1,70 @@
+namespace stellar.xdr
+
+test "every way in which bytes can be wrong has its own error" {
+  assert why_not(b"") == .Some(.End)
+  assert why_not(b"\x00\x00\x00") == .Some(.End)
+  assert why_not(b"\x00\x00\x00\x01\x00\x00\x00\x00") == .Some(.Trailing)
+  assert why_not(b"\x00\x00\x00\x00\x00\x00\x00\x02") == .Some(.Flag)
+  assert why_not(b"\x00\x00\x00\x63") == .Some(.Value)
+  assert why_not(b"\x00\x00\x00\x0f\x00\x00\x00\x21") == .Some(.Length)
+  assert why_not(b"\x00\x00\x00\x0f\x00\x00\x00\x02ab\x00\x01") == .Some(.Padding)
+  assert why_not(b"\x00\x00\x00\x0f\x00\x00\x00\x02ab\x00\x00") == .None
+}
+
+test "a list cannot promise more items than bytes are left" {
+  assert why_not(b"\x00\x00\x00\x10\x00\x00\x00\x01\xff\xff\xff\xff") == .Some(.End)
+}
+
+test "values inside values end at the limit" {
+  assert why_not(nested(MAX_DEPTH)) == .None
+  assert why_not(nested(MAX_DEPTH + 1)) == .Some(.Depth)
+  let at: u64 = 0
+  let skipped = try { ScVal.skip(nested(MAX_DEPTH + 1), mut at)?; false } catch { e => e == .Depth }
+  assert skipped
+}
+
+test "a value comes back from its bytes" {
+  let entry = ScMapEntry { key: .Symbol(b"amount".to_vec()), val: .I128(Int128Parts { hi: -1, lo: 7 }) }
+  let value = ScVal.Vec(.Some([
+    .Void,
+    .Bool(true),
+    .U32(4_294_967_295),
+    .Timepoint(1_798_491_490),
+    .Bytes(b"12345".to_vec()),
+    .Address(.Contract([9; 32])),
+    .Map(.Some([entry])),
+    .Map(.None),
+  ]))
+  let bytes = Vec.new<u8>()
+  value.write(mut bytes)?
+  let again = Vec.new<u8>()
+  ScVal.decode(bytes)?.write(mut again)?
+  assert again == bytes
+  let at: u64 = 0
+  ScVal.skip(bytes, mut at)?
+  assert at == bytes.len()
+}
+
+test "a name that is too long is not written" {
+  let out = Vec.new<u8>()
+  let long = ScVal.Symbol(b"a_name_of_thirty_three_characters".to_vec())
+  let refused = try { long.write(mut out)?; false } catch { e => e == .Length }
+  assert refused
+}
+
+priv fn why_not(bytes: [u8]) -> Option<Error> {
+  try {
+    let _ = ScVal.decode(bytes)?
+    .None
+  } catch {
+    e => .Some(e)
+  }
+}
+
+/// A vector in a vector and so on, `levels` times below the first value.
+priv fn nested(levels: u64) -> Vec<u8> {
+  let bytes = Vec.new<u8>()
+  for _ in 0..levels { bytes.push_bytes(b"\x00\x00\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01") }
+  bytes.push_bytes(b"\x00\x00\x00\x01")
+  bytes
+}

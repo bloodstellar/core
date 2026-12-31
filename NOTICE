@@ -1,0 +1,15 @@
+Blood Stellar
+Copyright 2026 The Blood Stellar authors
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The consensus, overlay and apply engine follow the behavior and the structure of stellar-core,
+Copyright Stellar Development Foundation and contributors, licensed under the Apache License 2.0.
+https://github.com/stellar/stellar-core
+
+The types in xdr/ and bench/rust/src/twin are generated from the definitions in stellar-xdr,
+Copyright Stellar Development Foundation, licensed under the Apache License 2.0.
+https://github.com/stellar/rs-stellar-xdr
+
+host/ builds and links soroban-env-host, Copyright Stellar Development Foundation, licensed under
+the Apache License 2.0. https://github.com/stellar/rs-soroban-env

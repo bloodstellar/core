@@ -1,0 +1,103 @@
+namespace scp_bench
+
+// A tiny driver that keeps what a node sends and answers every value Valid.
+struct Pad {
+  sets: Vec<stellar.xdr.ScpQuorumSet>
+  sent: Vec<stellar.xdr.ScpEnvelope>
+  clock: bool
+}
+
+impl stellar.scp.Driver for Pad {
+  fn quorum_set(pad: Self, hash: [u8; 32]) -> Option<view stellar.xdr.ScpQuorumSet> {
+    for set in pad.sets {
+      if (try stellar.scp.hash(set)).ok() == .Some(hash) { return .Some(set) }
+    }
+    .None
+  }
+  fn validate(_pad: Self, _slot: u64, _value: Vec<u8>, _nomination: bool) -> stellar.scp.Validity { .Valid }
+  fn combine(_pad: Self, _slot: u64, _candidates: Vec<Vec<u8>>) -> Vec<u8> { [] }
+  fn sign(_pad: Self, _statement: stellar.xdr.ScpStatement) -> Vec<u8> { [] }
+  fn emit(mut pad: Self, envelope: stellar.xdr.ScpEnvelope) { pad.sent.push(envelope.clone()) }
+  fn set_timer(mut pad: Self, _slot: u64, _timer: stellar.scp.Timer, after: Option<u64>) { pad.clock = after is .Some(_) }
+}
+
+fn key(seat: u8) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519([seat; 32]) }
+
+fn set_of(threshold: u32, seats: Vec<u8>) -> stellar.xdr.ScpQuorumSet {
+  stellar.xdr.ScpQuorumSet { threshold, validators: [key(s) for s in seats], inner_sets: [] }
+}
+
+fn ballot(counter: u32, move value: Vec<u8>) -> stellar.xdr.ScpBallot {
+  stellar.xdr.ScpBallot { counter, value }
+}
+
+fn envelope(from: u8, move pledges: stellar.xdr.ScpStatementPledges) -> stellar.xdr.ScpEnvelope {
+  stellar.xdr.ScpEnvelope {
+    statement: stellar.xdr.ScpStatement { node_id: key(from), slot_index: 1, pledges },
+    signature: [],
+  }
+}
+
+// These are concrete sequences the exhaustive explorer surfaced. Each one was
+// replayed against the official stellar-core v30.0.0 consensus code, which does
+// the same: the first two leave the node running, the third stops it on the
+// same invariant (its own ballot would carry counter 0).
+
+test "a liar's confirm after the node started leaves it running" {
+  let mine = set_of(3, [1, 2, 3, 5])
+  let liar = set_of(1, [5])
+  let me = stellar.scp.Local.new(key(3), true, mine.clone())?
+  let pad = Pad { sets: [mine.clone(), liar.clone()], sent: [], clock: false }
+  let slot = stellar.scp.Slot.new(1, me)
+
+  let _ = slot.bump(me, mut pad, b"x".to_vec(), false)?
+  let _ = slot.receive(me, mut pad, envelope(5, .Confirm(stellar.xdr.ScpStatementConfirm {
+    ballot: ballot(1, b"x".to_vec()), n_prepared: 0, n_commit: 0, n_h: 0, quorum_set_hash: stellar.scp.hash(liar)?,
+  })))?
+  let _ = slot.receive(me, mut pad, envelope(2, .Prepare(stellar.xdr.ScpStatementPrepare {
+    quorum_set_hash: stellar.scp.hash(mine)?, ballot: ballot(1, b"x".to_vec()),
+    prepared: .Some(ballot(1, b"x".to_vec())), prepared_prime: .None, n_c: 0, n_h: 0,
+  })))?
+
+  assert slot.phase() is .Prepare
+}
+
+test "a liar's prepare then confirm after the node started leaves it running" {
+  let mine = set_of(2, [1, 2, 5])
+  let liar = set_of(1, [5])
+  let me = stellar.scp.Local.new(key(1), true, mine.clone())?
+  let pad = Pad { sets: [mine.clone(), liar.clone()], sent: [], clock: false }
+  let slot = stellar.scp.Slot.new(1, me)
+
+  let _ = slot.bump(me, mut pad, b"x".to_vec(), false)?
+  let _ = slot.receive(me, mut pad, envelope(5, .Prepare(stellar.xdr.ScpStatementPrepare {
+    quorum_set_hash: stellar.scp.hash(liar)?, ballot: ballot(1, b"x".to_vec()),
+    prepared: .None, prepared_prime: .None, n_c: 0, n_h: 0,
+  })))?
+  let _ = slot.receive(me, mut pad, envelope(5, .Confirm(stellar.xdr.ScpStatementConfirm {
+    ballot: ballot(1, b"x".to_vec()), n_prepared: 0, n_commit: 0, n_h: 0, quorum_set_hash: stellar.scp.hash(liar)?,
+  })))?
+
+  assert slot.phase() is .Prepare
+}
+
+test "a crafted confirm then a prepare stop a fresh node, as in the official code" {
+  let mine = set_of(2, [1, 2, 5])
+  let liar = set_of(1, [5])
+  let me = stellar.scp.Local.new(key(2), true, mine.clone())?
+  let pad = Pad { sets: [mine.clone(), liar.clone()], sent: [], clock: false }
+  let slot = stellar.scp.Slot.new(1, me)
+
+  let _ = slot.receive(me, mut pad, envelope(5, .Confirm(stellar.xdr.ScpStatementConfirm {
+    ballot: ballot(1, b"x".to_vec()), n_prepared: 0, n_commit: 0, n_h: 0, quorum_set_hash: stellar.scp.hash(liar)?,
+  })))?
+  let from_one = envelope(1, .Prepare(stellar.xdr.ScpStatementPrepare {
+    quorum_set_hash: stellar.scp.hash(mine)?, ballot: ballot(1, b"x".to_vec()),
+    prepared: .None, prepared_prime: .None, n_c: 0, n_h: 0,
+  }))
+  let stopped = try {
+    let _ = slot.receive(me, mut pad, from_one)?
+    false
+  } catch { fault => fault is stellar.scp.Fault.Contradiction }
+  assert stopped
+}

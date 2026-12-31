@@ -1,0 +1,161 @@
+namespace stellar.values
+
+/// A value as JSON. Numbers of more than 32 bits are texts, because many readers of JSON
+/// round them.
+pub fn show(value: stellar.xdr.ScVal) -> str {
+  let out = ""
+  put(mut out, value)
+  out
+}
+
+/// The text of an address.
+pub fn show_address(address: stellar.xdr.ScAddress) -> str {
+  stellar.strkey.show(match address {
+    .Account(id) => {
+      let .PublicKeyTypeEd25519(key) = id
+      .Account(key)
+    },
+    .Contract(id) => .Contract(id),
+    .MuxedAccount(m) => .MuxedAccount { key: m.ed25519, id: m.id },
+    .ClaimableBalance(id) => {
+      let .ClaimableBalanceIdTypeV0(hash) = id
+      .ClaimableBalance(hash)
+    },
+    .LiquidityPool(id) => .LiquidityPool(id),
+    .MuxedContract(m) => .MuxedContract { contract: m.contract_id, id: m.id },
+  })
+}
+
+/// What an address in text stands for.
+pub fn read_address(text: str) -> Option<stellar.xdr.ScAddress> {
+  let .Some(key) = stellar.strkey.read(text) else { return .None }
+  match key {
+    .Account(key) => .Some(.Account(.PublicKeyTypeEd25519(key))),
+    .Contract(id) => .Some(.Contract(id)),
+    .MuxedAccount { key, id } => .Some(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id, ed25519: key })),
+    .MuxedContract { contract, id } => .Some(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id: contract })),
+    .LiquidityPool(id) => .Some(.LiquidityPool(id)),
+    .ClaimableBalance(hash) => .Some(.ClaimableBalance(.ClaimableBalanceIdTypeV0(hash))),
+    _ => .None,
+  }
+}
+
+/// The asset that `text` stands for: its code and its issuer, such as `USDC:G...`, or `native`
+/// for lumens.
+pub fn read_asset(text: str) -> Option<stellar.xdr.Asset> {
+  if text == "native" { return .Some(.Native) }
+  let parts = text.split(":")
+  if parts.len() != 2 { return .None }
+  let .Some(.Account(issuer)) = read_address(parts[1]) else { return .None }
+  asset(parts[0], issuer)
+}
+
+/// The asset of `issuer` with this code, if a code can be like that.
+pub fn asset(code: str, issuer: stellar.xdr.PublicKey) -> Option<stellar.xdr.Asset> {
+  let letters = std.bytes.of_str(code)
+  if letters.is_empty() || letters.len() > 12 || letters.any({ b => !std.text.is_ascii_alnum(b) }) { return .None }
+  if letters.len() > 4 {
+    let asset_code: [u8; 12] = [0; 12]
+    for i in 0..letters.len() { asset_code[i] = letters[i] }
+    return .Some(.CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code, issuer }))
+  }
+  let asset_code: [u8; 4] = [0; 4]
+  for i in 0..letters.len() { asset_code[i] = letters[i] }
+  .Some(.CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code, issuer }))
+}
+
+fn put(mut out: str, value: stellar.xdr.ScVal) {
+  match value {
+    .Bool(x) => out.push("$x"),
+    .Void => out.push("null"),
+    .SError(why) => out.push("{\"error\":${std.json.encode(explain(why))}}"),
+    .U32(x) => out.push("$x"),
+    .I32(x) => out.push("$x"),
+    .U64(x) | .Timepoint(x) | .Duration(x) => out.push("\"$x\""),
+    .I64(x) => out.push("\"$x\""),
+    .U128(x) => out.push("\"${whole([x.hi, x.lo], false)}\""),
+    .I128(x) => out.push("\"${whole([x.hi.cast_unsigned(), x.lo], true)}\""),
+    .U256(x) => out.push("\"${whole([x.hi_hi, x.hi_lo, x.lo_hi, x.lo_lo], false)}\""),
+    .I256(x) => out.push("\"${whole([x.hi_hi.cast_unsigned(), x.hi_lo, x.lo_hi, x.lo_lo], true)}\""),
+    .Bytes(bytes) => out.push("\"${std.enc.hex_str(bytes)}\""),
+    .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => out.push(std.json.encode(std.text.from_utf8_lossy(bytes))),
+    .Vec(items) => {
+      out.push("[")
+      if items is .Some(items) {
+        for i in 0..items.len() {
+          if i > 0 { out.push(",") }
+          put(mut out, items[i])
+        }
+      }
+      out.push("]")
+    },
+    .Map(entries) => put_map(mut out, if entries is .Some(entries) { entries.clone() } else { [] }),
+    .Address(address) => out.push("\"${show_address(address)}\""),
+    .ContractInstance(instance) => {
+      let kind = match instance.executable {
+        .Wasm(hash) => std.enc.hex_str(hash),
+        .StellarAsset => "the asset contract of the network",
+        .ExternalRef(from) => "the one that ${show_address(from.executable_owner)} calls ${std.text.from_utf8_lossy(from.tag)}",
+      }
+      out.push("{\"code\":${std.json.encode(kind)},\"storage\":")
+      put_map(mut out, if instance.storage is .Some(entries) { entries.clone() } else { [] })
+      out.push("}")
+    },
+    .LedgerKeyContractInstance => out.push("\"the contract itself\""),
+    .LedgerKeyNonce(key) => out.push("{\"nonce\":\"${key.nonce}\"}"),
+  }
+}
+
+// an object if all keys are texts, and else a list of pairs
+fn put_map(mut out: str, entries: Vec<stellar.xdr.ScMapEntry>) {
+  let is_object = !entries.any({ e => !(e.key is .Symbol(_) || e.key is .String(_)) })
+  out.push(if is_object { "{" } else { "[" })
+  for i in 0..entries.len() {
+    if i > 0 { out.push(",") }
+    if !is_object { out.push("[") }
+    put(mut out, entries[i].key)
+    out.push(if is_object { ":" } else { "," })
+    put(mut out, entries[i].val)
+    if !is_object { out.push("]") }
+  }
+  out.push(if is_object { "}" } else { "]" })
+}
+
+// the number that words make, the highest first
+fn whole(words: [u64], signed: bool) -> str {
+  let x = std.bigint.BigInt.zero()
+  for word in words { x = x.shl(64).add(std.bigint.BigInt.from_u64(word)) }
+  if signed && words[0] >> 63 == 1 { x = x.sub(std.bigint.BigInt.one().shl(64 * words.len())) }
+  x.to_str()
+}
+
+/// What went wrong, for people.
+pub fn explain(why: stellar.xdr.ScError) -> str {
+  match why {
+    .Contract(code) => "error $code of the contract",
+    .WasmVm(code) => "the code stopped: ${in_words(code)}",
+    .Context(code) => "the call: ${in_words(code)}",
+    .Storage(code) => "the storage: ${in_words(code)}",
+    .Object(code) => "an object: ${in_words(code)}",
+    .Crypto(code) => "the cryptography: ${in_words(code)}",
+    .Events(code) => "the events: ${in_words(code)}",
+    .Budget(code) => "the budget: ${in_words(code)}",
+    .Value(code) => "a value: ${in_words(code)}",
+    .Auth(code) => "the permissions: ${in_words(code)}",
+  }
+}
+
+fn in_words(code: stellar.xdr.ScErrorCode) -> str {
+  match code {
+    .ArithDomain => "a number is out of range",
+    .IndexBounds => "there is nothing at that index",
+    .InvalidInput => "the input is not valid",
+    .MissingValue => "something is missing",
+    .ExistingValue => "it is there already",
+    .ExceededLimit => "a limit was reached",
+    .InvalidAction => "that is not allowed",
+    .InternalError => "an internal error",
+    .UnexpectedType => "a value is of another type",
+    .UnexpectedSize => "something has another size",
+  }
+}

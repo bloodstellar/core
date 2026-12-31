@@ -1,0 +1,47 @@
+namespace town
+
+/// Something about programs that contracts keep for each other, which came with version 28.
+fn Town.lending(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.OperationBody {
+  let .Some(shop) = t.shop(.Lender) else {
+    for hash in t.sight.codes { if t.file_of(hash) == .Some(.Lender) { return t.creation(by, .Wasm(hash)) } }
+    return t.upload(.Lender)
+  }
+  if t.chance(20) {
+    let (executable_owner, tag) = t.loan(shop)
+    return t.creation(by, .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag }))
+  }
+  call_of(t.visit_lender(shop))
+}
+
+/// Mostly a program that is there.
+fn Town.loan(mut t: Town, shop: Shop) -> (stellar.xdr.ScAddress, Vec<u8>) {
+  if t.sight.loans.is_empty() || t.chance(15) { return (if t.chance(80) { shop.address } else { t.address() }, t.tag()) }
+  let loan = t.sight.loans[t.below(t.sight.loans.len())].clone()
+  (.Contract(loan.owner), loan.tag)
+}
+
+fn Town.tag(mut t: Town) -> Vec<u8> { std.bytes.of_str(["a", "b", "a longer name"][t.below(3)]) }
+
+fn Town.visit_lender(mut t: Town, shop: Shop) -> Visit {
+  let contract = shop.address
+  let roll = t.below(100)
+  if roll < 35 {
+    let hash: [u8; 32] = if t.sight.codes.is_empty() || t.chance(5) { [9; 32] } else { t.sight.codes[t.below(t.sight.codes.len())] }
+    return Visit { contract, name: "offer", args: [.String(t.tag()), .Bytes(hash.to_vec())] }
+  }
+  if roll < 40 { return Visit { contract, name: "take_back", args: [.String(t.tag())] } }
+  if roll < 55 {
+    let (owner, tag) = t.loan(shop)
+    return Visit { contract, name: "hire", args: [.Address(owner), .String(tag), .Bytes([t.below(256).to_u8() for _ in 0..32])] }
+  }
+  if roll < 62 {
+    let (owner, tag) = t.loan(shop)
+    return Visit { contract, name: "follow", args: [.Address(owner), .String(tag)] }
+  }
+  let (to, least) = (t.while_long(), if t.chance(60) { 1 } else { t.below(200) })
+  let most = if t.chance(60) { to } else { least + t.below(200) }
+  if roll < 78 { return Visit { contract, name: "prolong", args: [.String(t.tag()), number_of(to), number_of(least), number_of(most)] } }
+  let other = if t.chance(90) { t.sight.shops[t.below(t.sight.shops.len())].address } else { t.address() }
+  if roll < 92 { return Visit { contract, name: "prolong_contract", args: [.Address(other), number_of(to), number_of(least), number_of(most)] } }
+  Visit { contract, name: "runs", args: [.Address(other)] }
+}

@@ -1,0 +1,136 @@
+namespace stellar.apply
+
+const MOST_OPERATIONS: u64 = 100
+
+/// A transaction and its place among those that could run at the same time,
+/// which nobody can know before the set is complete.
+priv struct Drawn {
+  lot: Name
+  tx: Tx
+}
+
+@derive(Copy)
+priv struct Lottery {
+  network: [u8; 32]
+  set: [u8; 32]
+}
+
+priv fn Lottery.draw(
+  lottery: Lottery,
+  envelope: stellar.xdr.TransactionEnvelope,
+  base_fee: Option<i64>,
+) -> Drawn fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  stellar.xdr.TransactionEnvelope.write(envelope, mut bytes)?
+  let hash = std.crypto.sha256(bytes)
+  for i in 0..32 { hash[i] = hash[i] ^ lottery.set[i] }
+  let tx = Tx.of(lottery.network, envelope)?
+  Drawn { lot: Name { hash }, tx: Tx { base_fee, ..tx } }
+}
+
+/// All transactions of a set in the order in which they run.
+pub fn plan(
+  network: [u8; 32],
+  set: stellar.xdr.GeneralizedTransactionSet,
+) -> Vec<Tx> fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  stellar.xdr.GeneralizedTransactionSet.write(set, mut bytes)?
+  let lottery = Lottery { network, set: std.crypto.sha256(bytes) }
+  let .V1(v1) = set
+  let order: Vec<Tx> = []
+  for phase in v1.phases {
+    match phase {
+      .V0(components) => {
+        let drawn: Vec<Drawn> = []
+        for component in components {
+          let .TxsetCompTxsMaybeDiscountedFee(c) = component
+          for envelope in c.txs { drawn.push(lottery.draw(envelope, c.base_fee)?) }
+        }
+        in_turns(drawn, mut order)
+      },
+      .V1(parallel) => {
+        let stages: Vec<Vec<Drawn>> = []
+        for stage in parallel.execution_stages {
+          let clusters: Vec<Drawn> = []
+          for cluster in stage {
+            let drawn = [lottery.draw(envelope, parallel.base_fee)? for envelope in cluster]
+            drawn.sort_by({ a, b => a.lot.cmp(b.lot) })
+            clusters.append_move(drawn)
+          }
+          stages.push(clusters)
+        }
+        stages.sort_by({ a, b => a[0].lot.cmp(b[0].lot) })
+        for n in 0..stages.len() {
+          for d in stages[n] { order.push(Tx { stage: n.to_u32(), ..d.tx.clone() }) }
+        }
+      },
+    }
+  }
+  order
+}
+
+/// The same for the sets that were in use before version 20. `header` is that
+/// of the ledger before.
+pub fn plan_old(
+  network: [u8; 32],
+  header: stellar.xdr.LedgerHeader,
+  set: stellar.xdr.TransactionSet,
+) -> Vec<Tx> fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  bytes.push_bytes(set.previous_ledger_hash)
+  for envelope in set.txs { stellar.xdr.TransactionEnvelope.write(envelope, mut bytes)? }
+  let lottery = Lottery { network, set: std.crypto.sha256(bytes) }
+  let base_fee = Option.Some(old_base_fee(header, set))
+  let drawn = [lottery.draw(envelope, base_fee)? for envelope in set.txs]
+  let order: Vec<Tx> = []
+  in_turns(drawn, mut order)
+  order
+}
+
+/// Since version 11 everyone in a full ledger pays what the lowest bidder pays.
+priv fn old_base_fee(header: stellar.xdr.LedgerHeader, set: stellar.xdr.TransactionSet) -> i64 {
+  let usual = header.base_fee.to_i64()
+  if header.ledger_version < 11 { return usual }
+  let operations: u64 = 0
+  let lowest = std.i64.MAX
+  for envelope in set.txs {
+    let (fee, count) = bid(envelope)
+    operations += count
+    let count = std.num.max(count, 1).to_i64()
+    lowest = std.num.min(lowest, (fee + count - 1) / count)
+  }
+  let most = header.max_tx_set_size.to_u64()
+  let room = if most >= MOST_OPERATIONS { most - MOST_OPERATIONS } else { 0 }
+  if operations > room { lowest } else { usual }
+}
+
+/// What a transaction offers, and for how many operations.
+priv fn bid(envelope: stellar.xdr.TransactionEnvelope) -> (i64, u64) {
+  match envelope {
+    .TxV0(e) => (e.tx.fee.to_i64(), e.tx.operations.len()),
+    .Tx(e) => (e.tx.fee.to_i64(), e.tx.operations.len()),
+    .TxFeeBump(e) => {
+      let .Tx(inner) = e.tx.inner_tx
+      (e.tx.fee, inner.tx.operations.len() + 1)
+    },
+  }
+}
+
+/// First runs the first transaction of every account, then the second one of
+/// those that have two, and so on.
+priv fn in_turns(move drawn: Vec<Drawn>, mut order: Vec<Tx>) {
+  drawn.sort_by({ a, b => a.tx.body.seq_num.cmp(b.tx.body.seq_num) })
+  let taken: Map<stellar.xdr.PublicKey, u64> = Map.new()
+  let turns: Vec<Vec<Drawn>> = []
+  for d in move drawn {
+    let source = d.tx.source()
+    let turn = taken.get(source) ?? 0
+    taken.insert(source, turn + 1)
+    if turn == turns.len() { turns.push([]) }
+    turns[turn].push(d)
+  }
+  for turn in move turns {
+    turn.sort_by({ a, b => a.lot.cmp(b.lot) })
+    for d in move turn { order.push(d.tx) }
+  }
+}

@@ -1,0 +1,60 @@
+name: Weekly
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # new towns each time, judged by the official stellar-core
+  towns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - run: sh host/native/build.sh
+      - run: |
+          blood build town.main -o out/town --release
+          blood build apply_bench.main -o out/apply-bench --release --opt 2
+      - name: Make a town for each step between two versions
+        run: |
+          for from in $(seq 0 29); do
+            out/town "data/towns/v$from" "$((GITHUB_RUN_NUMBER * 100 + from))" 60 "$from" "$((from + 1))"
+          done
+      - run: RECORDS=1 LIVE=1 sh bench/town.sh data/towns | tee out/towns.txt
+      - name: Fail if one of them differs
+        run: |
+          test "$(grep -c ': same, ' out/towns.txt)" = 30
+          test "$(grep -c ': same records' out/towns.txt)" = 30
+
+  # the whole of futurenet from its first ledger
+  futurenet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - run: sh host/native/build.sh
+      - run: blood build apply_bench.main -o out/apply-bench --release --opt 2
+      - run: sh bench/history.sh data/futurenet 602239
+      - run: out/apply-bench replay data/futurenet
+
+  # tells early if the next version of Blood does not take this code any more
+  newest-blood:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use the newest version
+        run: |
+          newest=$(gh release view --repo anomalyco/blood --json tagName --jq '.tagName | ltrimstr("v")')
+          sed -i '' "s/toolchain: \".*\"/toolchain: \"$newest\"/" workspace.blood
+          echo "Blood $newest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - run: sh host/native/build.sh
+      - run: blood pkg update
+      - run: blood check --all-errors
+      - run: blood test --timeout=500

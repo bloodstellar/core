@@ -1,0 +1,202 @@
+namespace stellar.scp
+
+/// How deep a quorum set may hold other sets.
+const MOST_LEVELS: u64 = 4
+
+/// How many nodes a quorum set may name, those of its inner sets included.
+const MOST_NODES: u64 = 1000
+
+/// Whether a quorum set can be used at all. `strict` also asks for more than
+/// half of the entries on each level, so that any two slices share one.
+pub fn is_sane(set: stellar.xdr.ScpQuorumSet, strict: bool) -> bool {
+  let nodes: Vec<stellar.xdr.PublicKey> = []
+  if !is_sane_level(set, strict, 0, mut nodes) || nodes.len() == 0 { return false }
+  nodes.sort()
+  for i in 1..nodes.len() {
+    if nodes[i] == nodes[i - 1] { return false }
+  }
+  true
+}
+
+fn is_sane_level(
+  set: stellar.xdr.ScpQuorumSet,
+  strict: bool,
+  level: u64,
+  mut nodes: Vec<stellar.xdr.PublicKey>,
+) -> bool {
+  let entries = set.validators.len() + set.inner_sets.len()
+  let threshold = set.threshold.to_u64()
+  if level > MOST_LEVELS || threshold == 0 || threshold > entries { return false }
+  if strict && threshold < entries - threshold + 1 { return false }
+  if nodes.len() + set.validators.len() > MOST_NODES { return false }
+  for node in set.validators { nodes.push(node) }
+  for inner in set.inner_sets {
+    if !is_sane_level(inner, strict, level + 1, mut nodes) { return false }
+  }
+  true
+}
+
+/// Brings a sane quorum set into the form that all nodes hash and compare: an
+/// inner set of one node becomes that node, and every list is sorted. `without`
+/// first takes a node out of every list, and out of its threshold.
+pub fn normalize(mut set: stellar.xdr.ScpQuorumSet, without: Option<stellar.xdr.PublicKey>) {
+  simplify(mut set, without)
+  sort(mut set)
+}
+
+fn simplify(mut set: stellar.xdr.ScpQuorumSet, without: Option<stellar.xdr.PublicKey>) {
+  if without is .Some(node) {
+    let before = set.validators.len()
+    set.validators.retain { validator => validator != node }
+    set.threshold -= (before - set.validators.len()).to_u32()
+  }
+  let inner_sets = std.mem.take(mut set.inner_sets)
+  for inner in move inner_sets {
+    simplify(mut inner, without)
+    if inner.threshold == 1 && inner.validators.len() == 1 && inner.inner_sets.len() == 0 {
+      set.validators.push(inner.validators[0])
+    } else {
+      set.inner_sets.push(inner)
+    }
+  }
+  if set.threshold == 1 && set.validators.len() == 0 && set.inner_sets.len() == 1 {
+    if set.inner_sets.try_pop() is .Some(only) { set = only }
+  }
+}
+
+fn sort(mut set: stellar.xdr.ScpQuorumSet) {
+  set.validators.sort()
+  for inner in mut set.inner_sets { sort(mut inner) }
+  set.inner_sets.sort_by { a, b => compare(a, b) }
+}
+
+fn compare(a: stellar.xdr.ScpQuorumSet, b: stellar.xdr.ScpQuorumSet) -> std.Ordering {
+  let validators = a.validators.cmp(b.validators)
+  if !(validators is .Equal) { return validators }
+  for i in 0..std.num.min(a.inner_sets.len(), b.inner_sets.len()) {
+    let inner = compare(a.inner_sets[i], b.inner_sets[i])
+    if !(inner is .Equal) { return inner }
+  }
+  a.inner_sets.len().cmp(b.inner_sets.len()).then(a.threshold.cmp(b.threshold))
+}
+
+/// Whether `nodes` hold one of the slices of `set`. They must be sorted.
+pub fn has_slice(set: stellar.xdr.ScpQuorumSet, nodes: Vec<stellar.xdr.PublicKey>) -> bool {
+  let missing = set.threshold
+  if missing == 0 { return false }
+  for node in set.validators {
+    if contains(nodes, node) {
+      missing -= 1
+      if missing == 0 { return true }
+    }
+  }
+  for inner in set.inner_sets {
+    if has_slice(inner, nodes) {
+      missing -= 1
+      if missing == 0 { return true }
+    }
+  }
+  false
+}
+
+/// Whether every slice of `set` needs one of `nodes`, so that nothing can be
+/// decided without them. They must be sorted.
+pub fn is_blocking(set: stellar.xdr.ScpQuorumSet, nodes: Vec<stellar.xdr.PublicKey>) -> bool {
+  let entries = set.validators.len() + set.inner_sets.len()
+  let threshold = set.threshold.to_u64()
+  if threshold == 0 || threshold > entries { return false }
+  let missing = entries - threshold + 1
+  for node in set.validators {
+    if contains(nodes, node) {
+      missing -= 1
+      if missing == 0 { return true }
+    }
+  }
+  for inner in set.inner_sets {
+    if is_blocking(inner, nodes) {
+      missing -= 1
+      if missing == 0 { return true }
+    }
+  }
+  false
+}
+
+/// The smallest group of `nodes` that stops `set` from being met once they
+/// fail, when all other nodes have failed already. They must be sorted.
+pub fn closest_blocking(
+  set: stellar.xdr.ScpQuorumSet,
+  nodes: Vec<stellar.xdr.PublicKey>,
+  except: Option<stellar.xdr.PublicKey>,
+) -> Vec<stellar.xdr.PublicKey> {
+  let missing = set.validators.len() + set.inner_sets.len() + 1 - set.threshold.to_u64()
+  let found: Vec<stellar.xdr.PublicKey> = []
+  for node in set.validators {
+    if except == .Some(node) { continue }
+    if contains(nodes, node) {
+      found.push(node)
+    } else {
+      missing -= 1
+      if missing == 0 { return [] }
+    }
+  }
+  let groups: Vec<Vec<stellar.xdr.PublicKey>> = []
+  for inner in set.inner_sets {
+    let group = closest_blocking(inner, nodes, except)
+    if group.len() > 0 {
+      groups.push(group)
+    } else {
+      missing -= 1
+      if missing == 0 { return [] }
+    }
+  }
+  found.truncate(missing)
+  missing -= found.len()
+  groups.sort_by { a, b => a.len().cmp(b.len()) }
+  for group in groups {
+    if missing == 0 { break }
+    found.append_copy(group)
+    missing -= 1
+  }
+  found
+}
+
+/// How often a node is part of a slice of `set`, where `std.u64.MAX` is always.
+pub fn weight(node: stellar.xdr.PublicKey, set: stellar.xdr.ScpQuorumSet) -> u64 {
+  let entries = set.validators.len() + set.inner_sets.len()
+  let threshold = set.threshold.to_u64()
+  if set.validators.contains(node) { return share(std.u64.MAX, threshold, entries) }
+  for inner in set.inner_sets {
+    let within = weight(node, inner)
+    if within > 0 { return share(within, threshold, entries) }
+  }
+  0
+}
+
+// `whole` times `part` divided by `of`, rounded up, for a part of at most `of`
+fn share(whole: u64, part: u64, of: u64) -> u64 {
+  whole / of * part + (whole % of * part + of - 1) / of
+}
+
+/// Every node that `set` names.
+pub fn members(set: stellar.xdr.ScpQuorumSet) -> Vec<stellar.xdr.PublicKey> {
+  let nodes = set.validators.clone()
+  for inner in set.inner_sets { nodes.append_move(members(inner)) }
+  nodes
+}
+
+/// The name under which statements refer to a quorum set.
+pub fn hash(set: stellar.xdr.ScpQuorumSet) -> [u8; 32] fails { stellar.xdr.Error } {
+  let bytes = Vec.new<u8>()
+  stellar.xdr.ScpQuorumSet.write(set, mut bytes)?
+  std.crypto.sha256(bytes)
+}
+
+fn contains(sorted: Vec<stellar.xdr.PublicKey>, node: stellar.xdr.PublicKey) -> bool {
+  let from: u64 = 0
+  let to = sorted.len()
+  while from < to {
+    let middle = (from + to) / 2
+    if sorted[middle] < node { from = middle + 1 } else { to = middle }
+  }
+  from < sorted.len() && sorted[from] == node
+}

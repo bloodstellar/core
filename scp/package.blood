@@ -1,0 +1,5 @@
+Package {
+  name: "stellar.scp"
+  deps: [Dep { name: "stellar.xdr" }]
+  caps: []
+}

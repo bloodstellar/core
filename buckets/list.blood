@@ -1,0 +1,145 @@
+namespace stellar.buckets
+
+pub const LEVELS: u64 = 11
+
+/// Two buckets of about the same age, and the one that is made meanwhile.
+pub struct Level {
+  pub curr: Bucket
+  pub snap: Bucket
+  /// What `curr` becomes when the level above hands down its entries again.
+  next: Option<Bucket>
+}
+
+/// All entries of the ledger, in eleven levels that grow with their age. Every
+/// level is four times as old as the one above it.
+pub struct BucketList {
+  pub levels: Vec<Level>
+  kind: stellar.xdr.BucketListType
+}
+
+pub fn BucketList.new(kind: stellar.xdr.BucketListType) -> BucketList {
+  BucketList { levels: [Level { curr: Bucket.new(), snap: Bucket.new(), next: .None } for _ in 0..LEVELS], kind }
+}
+
+/// How many ledgers fill one bucket of a level.
+fn half(level: u64) -> u32 { 2 << (2 * level).to_u32() }
+
+/// If a level hands down its entries when this ledger closes.
+pub fn spills(ledger: u32, level: u64) -> bool { level < LEVELS - 1 && ledger % half(level) == 0 }
+
+/// If `curr` of a level will be handed down itself before the merge that starts
+/// at this ledger is due.
+priv fn leaves_first(ledger: u32, level: u64) -> bool {
+  let step = half(level - 1)
+  spills(ledger - ledger % step + step, level)
+}
+
+/// Adds what a ledger did.
+pub fn BucketList.add(mut l: BucketList, ledger: u32, version: u32, batch: Batch) fails { Error } {
+  for step in 1..LEVELS {
+    // the oldest level first, so that nothing moves twice
+    let level = LEVELS - step
+    if !spills(ledger, level - 1) { continue }
+    let full = std.mem.replace(mut l.levels[level - 1].curr, Bucket.new())
+    l.levels[level - 1].snap = full
+    if l.levels[level].next.take() is .Some(next) { l.levels[level].curr = next }
+    l.prepare(ledger, level)?
+  }
+  let fresh = try { Bucket.fresh(version, l.kind, batch)? } catch { e => fail .Wire(e) }
+  let merged = merge(l.levels[0].curr, fresh, [], false)?
+  l.levels[0].curr = merged
+}
+
+/// Starts to merge what the level above has handed down.
+priv fn BucketList.prepare(mut l: BucketList, ledger: u32, level: u64) fails { Error } {
+  let last = level == LEVELS - 1
+  let newer = l.levels[level - 1].snap
+  let young = l.levels[..level - 1]
+  let next = if leaves_first(ledger, level) {
+    merge(Bucket.new(), newer, young, last)?
+  } else {
+    merge(l.levels[level].curr, newer, young, last)?
+  }
+  l.levels[level].next = .Some(next)
+}
+
+/// Says what a merge will give that is still going on, for a list whose buckets
+/// come from somewhere else.
+pub fn BucketList.expect(mut l: BucketList, level: u64, move bucket: Bucket) { l.levels[level].next = .Some(bucket) }
+
+/// The hash of what the merge at a level will give, if there is one that nobody could start
+/// again from the buckets of this list alone. An archive has to say it then.
+pub fn BucketList.owed(l: BucketList, level: u64) -> Option<[u8; 32]> {
+  let .Some(next) = l.levels[level].next else { return .None }
+  if l.levels[level - 1].snap.version() >= NO_SHADOWS { .None } else { .Some(next.hash) }
+}
+
+/// All buckets that someone needs who goes on from here, with those that are owed.
+pub fn BucketList.all(l: BucketList) -> Vec<Bucket> {
+  let found: Vec<Bucket> = []
+  for i in 0..LEVELS {
+    let level = l.levels[i]
+    found.push(level.curr.clone())
+    found.push(level.snap.clone())
+    if l.owed(i) is .Some(_) && level.next is .Some(next) { found.push(next.clone()) }
+  }
+  found.retain({ bucket => !bucket.bytes.is_empty() })
+  found
+}
+
+/// Starts again what was going on when `ledger` had closed, for a list whose
+/// buckets come from somewhere else. What it already expects stays as it is.
+pub fn BucketList.resume(mut l: BucketList, ledger: u32) fails { Error } {
+  for level in 1..LEVELS {
+    if l.levels[level].next is .Some(_) { continue }
+    if l.levels[level - 1].snap.bytes.is_empty() { return }
+    if l.levels[level - 1].snap.version() < NO_SHADOWS { fail .Broken("a merge that depends on younger levels") }
+    l.prepare(ledger, level)?
+  }
+}
+
+/// How many bytes all buckets take up.
+pub fn BucketList.stored(l: BucketList) -> u64 {
+  let sum: u64 = 0
+  for level in l.levels { sum += level.curr.bytes.len() + level.snap.bytes.len() }
+  sum
+}
+
+pub fn BucketList.hash(l: BucketList) -> [u8; 32] {
+  let whole: Vec<u8> = []
+  for level in l.levels { whole.push_bytes(pair(level.curr.hash, level.snap.hash)) }
+  std.crypto.sha256(whole)
+}
+
+/// The hash of two hashes.
+fn pair(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+  let both: Vec<u8> = []
+  both.push_bytes(a)
+  both.push_bytes(b)
+  std.crypto.sha256(both)
+}
+
+/// The whole state of the network: what is in the ledger, and since version 23
+/// also what was put away because nobody paid for it.
+pub struct Buckets {
+  pub live: BucketList
+  pub archive: BucketList
+}
+
+pub fn Buckets.new() -> Buckets { Buckets { live: BucketList.new(.Live), archive: BucketList.new(.HotArchive) } }
+
+/// How often everything that moves in the buckets begins again. When nothing happens in so
+/// many ledgers, or a multiple of that, the buckets go on as if the ledgers had not been.
+pub fn Buckets.rhythm(b: Buckets) -> u32 { half(std.num.max(b.live.oldest(), b.archive.oldest())) }
+
+// the last level that anything is in
+priv fn BucketList.oldest(l: BucketList) -> u64 {
+  let oldest: u64 = 0
+  for i in 0..LEVELS { if !(l.levels[i].curr.bytes.is_empty() && l.levels[i].snap.bytes.is_empty() && l.levels[i].next is .None) { oldest = i } }
+  oldest
+}
+
+/// What a header says the state is.
+pub fn Buckets.hash(b: Buckets, version: u32) -> [u8; 32] {
+  if version < TWO_LISTS { b.live.hash() } else { pair(b.live.hash(), b.archive.hash()) }
+}

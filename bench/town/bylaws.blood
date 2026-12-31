@@ -1,0 +1,362 @@
+namespace town
+
+/// If contracts can do next to nothing yet, as in a network that has just begun to run them.
+fn Town.is_narrow(t: Town) -> bool fails { Problem } {
+  let s = t.ledger.all_settings() catch { why => fail broken(why) }
+  let entries = if s.writes is .Some(later) { later.tx_max_footprint_entries } else { 100 }
+  s.code_size < 4_000 || s.compute.tx_max_instructions < 20_000_000 || s.storage.tx_max_write_ledger_entries < 5 || s.storage.tx_max_disk_read_entries < 5 || entries < 10
+}
+
+/// Terms that leave room for everything that people here do, and let what nobody pays for go soon.
+fn Town.wide_terms(mut t: Town) -> Vec<stellar.xdr.ConfigSettingEntry> fails { Problem } {
+  let version = t.ledger.version()
+  let s = t.ledger.all_settings() catch { why => fail broken(why) }
+  let terms: Vec<stellar.xdr.ConfigSettingEntry> = [
+    .ContractMaxSizeBytes(65_536),
+    .ContractComputeV0(stellar.xdr.ConfigSettingContractComputeV0 { ledger_max_instructions: 1_000_000_000, tx_max_instructions: 100_000_000, fee_rate_per_instructions_increment: 25, tx_memory_limit: 41_943_040 }),
+    .ContractLedgerCostV0(stellar.xdr.ConfigSettingContractLedgerCostV0 {
+      ledger_max_disk_read_entries: 1_000,
+      ledger_max_disk_read_bytes: 3_000_000,
+      ledger_max_write_ledger_entries: 1_000,
+      ledger_max_write_bytes: 2_000_000,
+      tx_max_disk_read_entries: 60,
+      tx_max_disk_read_bytes: 300_000,
+      tx_max_write_ledger_entries: 40,
+      tx_max_write_bytes: 132_096,
+      ..s.storage
+    }),
+    .ContractEventsV0(stellar.xdr.ConfigSettingContractEventsV0 { tx_max_contract_events_size_bytes: 8_198, fee_contract_events1_kb: 10_000 }),
+    .ContractBandwidthV0(stellar.xdr.ConfigSettingContractBandwidthV0 { ledger_max_txs_size_bytes: 1_000_000, tx_max_size_bytes: 70_000, fee_tx_size1_kb: 1_624 }),
+    .ContractDataKeySizeBytes(250),
+    .ContractDataEntrySizeBytes(65_536),
+    .StateArchival(t.some_archival(s.archival)),
+    .ContractExecutionLanes(stellar.xdr.ConfigSettingContractExecutionLanesV0 { ledger_max_tx_count: 100 }),
+  ]
+  if version >= 23 {
+    terms.push(.ContractParallelComputeV0(stellar.xdr.ConfigSettingContractParallelComputeV0 { ledger_max_dependent_tx_clusters: 1 + t.below(8).to_u32() }))
+    terms.push(.ContractLedgerCostExtV0(stellar.xdr.ConfigSettingContractLedgerCostExtV0 { tx_max_footprint_entries: 100, fee_write1_kb: 875 }))
+  }
+  terms
+}
+
+fn Town.some_archival(mut t: Town, now: stellar.xdr.StateArchivalSettings) -> stellar.xdr.StateArchivalSettings {
+  stellar.xdr.StateArchivalSettings {
+    max_entry_ttl: if t.chance(80) { 1_054_080 } else { 3_110_400 },
+    min_temporary_ttl: 16 + t.below(20).to_u32(),
+    min_persistent_ttl: 10 + t.below(60).to_u32(),
+    persistent_rent_rate_denominator: [1_215i64, 1_402, 252_480][t.below(3)],
+    temp_rent_rate_denominator: [2_430i64, 2_804, 2_524_800][t.below(3)],
+    max_entries_to_archive: [0u32, 1, 2, 5, 100, 1_000][t.below(6)],
+    live_soroban_state_size_window_sample_size: [1u32, 3, 30, now.live_soroban_state_size_window_sample_size][t.below(4)],
+    live_soroban_state_size_window_sample_period: [1u32, 2, 5, 64][t.below(4)],
+    eviction_scan_size: [0u32, 1, 500, 5_000, 100_000, 5_000_000][t.below(6)],
+    starting_eviction_scan_level: 1 + t.below(if t.chance(90) { 3 } else { 10 }).to_u32(),
+  }
+}
+
+/// One or more settings that are different from now on. Some of them nobody may choose.
+fn Town.other_terms(mut t: Town) -> Vec<stellar.xdr.ConfigSettingEntry> fails { Problem } {
+  let version = t.ledger.version()
+  let s = t.ledger.all_settings() catch { why => fail broken(why) }
+  let chosen: Vec<stellar.xdr.ConfigSettingEntry> = []
+  let last = if version < 23 { 12u64 } else if version < 26 { 15 } else { 17 }
+  let percent = 8 + t.below(30)
+  for n in 0..last {
+    if !t.chance(percent) { continue }
+    chosen.push(match n {
+      0 => .ContractMaxSizeBytes([2_000u32, 3_000, 5_000, 65_536, 131_072, 1_999][if t.chance(97) { t.below(5) } else { 5 }]),
+      1 => {
+        let most = [2_500_000i64, 10_000_000, 50_000_000, 400_000_000][t.below(4)]
+        .ContractComputeV0(stellar.xdr.ConfigSettingContractComputeV0 { ledger_max_instructions: most * (1 + t.below(5).to_i64()), tx_max_instructions: most, fee_rate_per_instructions_increment: [0i64, 3, 25, 100, 5_000][t.below(5)], tx_memory_limit: [2_000_000u32, 10_000_000, 41_943_040][t.below(3)] })
+      },
+      2 => {
+        let (reads, writes) = (3 + t.below(80).to_u32(), 2 + t.below(50).to_u32())
+        let (read_bytes, write_bytes) = (3_200 + t.below(200_000).to_u32(), 3_200 + t.below(130_000).to_u32())
+        .ContractLedgerCostV0(stellar.xdr.ConfigSettingContractLedgerCostV0 {
+          ledger_max_disk_read_entries: reads * 20,
+          ledger_max_disk_read_bytes: read_bytes * 10,
+          ledger_max_write_ledger_entries: writes * 20,
+          ledger_max_write_bytes: write_bytes * 10,
+          tx_max_disk_read_entries: reads,
+          tx_max_disk_read_bytes: read_bytes,
+          tx_max_write_ledger_entries: writes,
+          tx_max_write_bytes: write_bytes,
+          fee_disk_read_ledger_entry: t.below(10_000).to_i64(),
+          fee_write_ledger_entry: t.below(20_000).to_i64(),
+          fee_disk_read1_kb: t.below(3_000).to_i64(),
+          soroban_state_target_size_bytes: [1i64, 20_000, 200_000, 3_000_000_000][t.below(4)],
+          rent_fee1_kb_soroban_state_size_low: [-17_000i64, 0, 1_000, 30_000][t.below(4)],
+          rent_fee1_kb_soroban_state_size_high: [0i64, 10_000, 40_000][t.below(3)],
+          soroban_state_rent_fee_growth_factor: [0u32, 1, 100, 5_000][t.below(4)],
+        })
+      },
+      3 => .ContractHistoricalDataV0(stellar.xdr.ConfigSettingContractHistoricalDataV0 { fee_historical1_kb: [0i64, 100, 2_029, 16_235][t.below(4)] }),
+      4 => .ContractEventsV0(stellar.xdr.ConfigSettingContractEventsV0 { tx_max_contract_events_size_bytes: [200u32, 500, 2_000, 16_384][t.below(4)], fee_contract_events1_kb: t.below(12_000).to_i64() }),
+      5 => {
+        let most = 10_000 + t.below(100_000).to_u32()
+        .ContractBandwidthV0(stellar.xdr.ConfigSettingContractBandwidthV0 { ledger_max_txs_size_bytes: most * 10, tx_max_size_bytes: most, fee_tx_size1_kb: t.below(3_000).to_i64() })
+      },
+      6 => .ContractCostParamsCpuInstructions(t.other_prices(s.work, 300)),
+      7 => .ContractCostParamsMemoryBytes(t.other_prices(s.memory, 100)),
+      8 => .ContractDataKeySizeBytes([200u32, 210, 250, 300][t.below(4)]),
+      9 => .ContractDataEntrySizeBytes([2_000u32, 5_000, 30_000, 65_536][t.below(4)]),
+      10 => .StateArchival(t.some_archival(s.archival)),
+      11 => .ContractExecutionLanes(stellar.xdr.ConfigSettingContractExecutionLanesV0 { ledger_max_tx_count: 1 + t.below(200).to_u32() }),
+      12 => .ContractParallelComputeV0(stellar.xdr.ConfigSettingContractParallelComputeV0 { ledger_max_dependent_tx_clusters: if t.chance(95) { 1 + t.below(8).to_u32() } else { 0 } }),
+      13 => .ContractLedgerCostExtV0(stellar.xdr.ConfigSettingContractLedgerCostExtV0 { tx_max_footprint_entries: 3 + t.below(150).to_u32(), fee_write1_kb: t.below(5_000).to_i64() }),
+      14 => .ScpTiming(stellar.xdr.ConfigSettingScpTiming { ledger_target_close_time_milliseconds: 4_000 + t.below(1_000).to_u32(), nomination_timeout_initial_milliseconds: 1_000, nomination_timeout_increment_milliseconds: 1_000, ballot_timeout_initial_milliseconds: 1_000, ballot_timeout_increment_milliseconds: 1_000 }),
+      15 => .FrozenLedgerKeysDelta(t.freeze()?),
+      _ => .FreezeBypassTxsDelta(t.pardons()?),
+    })
+  }
+  if chosen.is_empty() { chosen.push(.StateArchival(t.some_archival(s.archival))) }
+  chosen
+}
+
+/// Prices for work of which a few are a little different.
+fn Town.other_prices(mut t: Town, now: Vec<stellar.xdr.ContractCostParamEntry>, more: u64) -> Vec<stellar.xdr.ContractCostParamEntry> {
+  let prices = now.clone()
+  for _ in 0..1 + t.below(6) {
+    let n = t.below(prices.len())
+    prices[n].const_term = std.num.max(prices[n].const_term, 1).saturating_add(t.below(more).to_i64())
+    if t.chance(30) { prices[n].linear_term = std.num.max(prices[n].linear_term, 1).saturating_add(t.below(more).to_i64()) }
+  }
+  if t.chance(3) { let _ = prices.try_pop() }
+  prices
+}
+
+/// Someone may no longer use what they have, and someone else may again.
+fn Town.freeze(mut t: Town) -> stellar.xdr.FrozenLedgerKeysDelta fails { Problem } {
+  let frozen: Vec<Vec<u8>> = []
+  let held = t.ledger.read(.ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: .FrozenLedgerKeys })) catch { why => fail unwritable(why) }
+  if held is .Some(entry) && entry.data is .ConfigSetting(setting) && setting is .FrozenLedgerKeys(now) { frozen = now.keys.clone() }
+  let keys_to_unfreeze = [key.clone() for key in frozen if t.chance(60)]
+  let keys_to_freeze: Vec<Vec<u8>> = []
+  for _ in 0..t.below(4) {
+    let key: stellar.xdr.LedgerKey = match t.below(5) {
+      0 | 1 => {
+        let who = t.resident()
+        if who == t.id(0) { continue }
+        .Account(stellar.xdr.LedgerKeyAccount { account_id: who })
+      },
+      2 | 3 => {
+        // some lines are in use where nobody sees them at first
+        let holder = if t.chance(40) { t.holder_of_shares() } else { Option<Holder>.None }
+        let own: Option<stellar.apply.LineKey> = if holder is .Some(h) {
+          .Some(stellar.apply.LineKey { owner: h.who, asset: line_of(h.goods[t.below(2)]) })
+        } else if t.chance(40) && t.one_of(t.sight.offers.clone()) is .Some(at) {
+          let offer = t.ledger.offers.rows[at].value
+          .Some(stellar.apply.LineKey { owner: offer.seller_id, asset: line_of(if t.chance(50) { offer.selling } else { offer.buying }) })
+        } else if t.one_of(t.sight.lines.clone()) is .Some(at) {
+          let line = t.ledger.lines.rows[at].value
+          .Some(stellar.apply.LineKey { owner: line.owner, asset: line.asset })
+        } else { .None }
+        let .Some(line) = own else { continue }
+        .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: line.owner, asset: line.asset })
+      },
+      _ => {
+        if t.sight.kept.is_empty() { continue }
+        t.sight.kept[t.below(t.sight.kept.len())].clone()
+      },
+    }
+    // without those who write proposals nothing would ever change again
+    if key is .ContractData(k) && k.contract is .Contract(id) && t.sight.shops.any({ shop => shop.id == id && shop.kind == .Some(.Scribe) }) { continue }
+    let raw: Vec<u8> = []
+    stellar.xdr.LedgerKey.write(key, mut raw) catch { why => fail unwritable(why) }
+    keys_to_freeze.push(raw)
+  }
+  stellar.xdr.FrozenLedgerKeysDelta { keys_to_freeze, keys_to_unfreeze }
+}
+
+/// Lets a contract write down what is to change, for the validators to agree on later.
+fn Town.proposal(mut t: Town, changes: Vec<stellar.xdr.ConfigSettingEntry>) -> Option<stellar.xdr.OperationBody> fails { Problem } {
+  let .Some(shop) = t.shop(.Scribe) else { return .None }
+  let sorted = changes.clone()
+  if t.chance(98) { sorted.sort_by({ a, b => stellar.state.config_id(a).code().cmp(stellar.state.config_id(b).code()) }) } else { t.luck.shuffle(mut sorted) }
+  // nobody can agree on nothing, on the same thing twice, or on what cannot be read
+  let slip = t.below(if t.lawful { 25 } else { 100 })
+  if slip == 0 { sorted = [] }
+  if slip == 1 && !sorted.is_empty() { sorted.push(sorted[0].clone()) }
+  let text: Vec<u8> = []
+  stellar.xdr.ConfigUpgradeSet.write(stellar.xdr.ConfigUpgradeSet { updated_entry: sorted }, mut text) catch { why => fail unwritable(why) }
+  if slip == 2 { for _ in 0..4 { text.push(0) } }
+  if slip == 3 { for _ in 0..4 { let _ = text.try_pop() } }
+  let content_hash = std.crypto.sha256(text)
+  if slip == 4 { content_hash[0] ^= 1 }
+  t.proposals.push(stellar.xdr.ConfigUpgradeSetKey { contract_id: shop.id, content_hash })
+  let visit = if slip == 4 || t.chance(10) {
+    Visit { contract: shop.address, name: "write_as", args: [.Bytes(content_hash.to_vec()), .Bytes(text)] }
+  } else {
+    Visit { contract: shop.address, name: "write_down", args: [.Bytes(text)] }
+  }
+  .Some(call_of(visit))
+}
+
+/// The validators agree on some of the proposals that they have found, and on some that nobody
+/// ever wrote down.
+fn Town.agree_on_proposals(mut t: Town) {
+  let left: Vec<stellar.xdr.ConfigUpgradeSetKey> = []
+  for key in t.proposals.clone() {
+    if !t.chance(60) {
+      left.push(key)
+      continue
+    }
+    t.wishes.push(.Config(key))
+    if t.chance(5) { left.push(key) }
+  }
+  t.proposals = left
+  if t.ledger.version() >= 20 && t.chance(1) { t.wishes.push(.MaxSorobanTxSetSize(1 + t.below(100).to_u32())) }
+  if t.chance(1) { t.wishes.push(.Config(stellar.xdr.ConfigUpgradeSetKey { contract_id: [1; 32], content_hash: [2; 32] })) }
+}
+
+/// One of the numbers, or one below it that nobody may choose.
+fn Town.at_edge(mut t: Town, least: i64) -> i64 { if t.chance(50) { least } else { least - 1 } }
+
+/// One of the two ends of a range, or right outside of it.
+fn Town.at_ends(mut t: Town, least: u32, most: u32) -> u32 {
+  let off = t.below(2).to_u32()
+  if t.chance(50) { least - off } else { most + off }
+}
+
+/// A single setting that is as low or as high as it may be, or just beyond that. Now and then it is
+/// one that only a later version knows, or that nobody can choose at all.
+fn Town.edge_terms(mut t: Town) -> Vec<stellar.xdr.ConfigSettingEntry> fails { Problem } {
+  let version = t.ledger.version()
+  let s = t.ledger.all_settings() catch { why => fail broken(why) }
+  let kinds: u64 = if t.chance(30) { 20 } else if version < 23 { 11 } else if version < 26 { 14 } else { 16 }
+  [match t.below(kinds) {
+    0 => .ContractMaxSizeBytes(t.at_edge(2_000).to_u32()),
+    1 => .ContractDataKeySizeBytes(t.at_edge(200).to_u32()),
+    2 => .ContractDataEntrySizeBytes(t.at_edge(2_000).to_u32()),
+    3 => .ContractCostParamsCpuInstructions(t.edge_prices(s.work)),
+    4 => .ContractCostParamsMemoryBytes(t.edge_prices(s.memory)),
+    5 => {
+      let own = s.bandwidth
+      match t.below(3) {
+        0 => { own.fee_tx_size1_kb = t.at_edge(0) },
+        1 => { own.tx_max_size_bytes = t.at_edge(10_000).to_u32() },
+        _ => { own.ledger_max_txs_size_bytes = t.at_edge(own.tx_max_size_bytes.to_i64()).to_u32() },
+      }
+      .ContractBandwidthV0(own)
+    },
+    6 => {
+      let own = s.compute
+      match t.below(4) {
+        0 => { own.fee_rate_per_instructions_increment = t.at_edge(0) },
+        1 => { own.tx_max_instructions = t.at_edge(2_500_000) },
+        2 => { own.ledger_max_instructions = t.at_edge(own.tx_max_instructions) },
+        _ => { own.tx_memory_limit = t.at_edge(2_000_000).to_u32() },
+      }
+      .ContractComputeV0(own)
+    },
+    7 => .ContractHistoricalDataV0(stellar.xdr.ConfigSettingContractHistoricalDataV0 { fee_historical1_kb: t.at_edge(0) }),
+    8 => .ContractLedgerCostV0(t.edge_costs(s.storage)),
+    9 => if t.chance(50) {
+      .ContractEventsV0(stellar.xdr.ConfigSettingContractEventsV0 { tx_max_contract_events_size_bytes: t.at_edge(200).to_u32(), fee_contract_events1_kb: 10_000 })
+    } else {
+      .ContractEventsV0(stellar.xdr.ConfigSettingContractEventsV0 { tx_max_contract_events_size_bytes: 8_198, fee_contract_events1_kb: t.at_edge(0) })
+    },
+    10 => .StateArchival(t.edge_archival(s.archival)),
+    11 => .ContractParallelComputeV0(stellar.xdr.ConfigSettingContractParallelComputeV0 { ledger_max_dependent_tx_clusters: [0u32, 1, 127, 128][t.below(4)] }),
+    12 => .ContractLedgerCostExtV0(stellar.xdr.ConfigSettingContractLedgerCostExtV0 {
+      tx_max_footprint_entries: if t.chance(50) { t.at_edge(3).to_u32() } else { 100 },
+      fee_write1_kb: if t.chance(50) { t.at_edge(0) } else { 875 },
+    }),
+    13 => .ScpTiming(t.edge_timing()),
+    14 => .FrozenLedgerKeysDelta(t.edge_freeze()?),
+    15 => .FreezeBypassTxsDelta(t.pardons()?),
+    16 => .LiveSorobanStateSizeWindow([1]),
+    17 => .EvictionIterator(stellar.xdr.EvictionIterator { bucket_list_level: 1, is_curr_bucket: true, bucket_file_offset: 0 }),
+    18 => .FrozenLedgerKeys(stellar.xdr.FrozenLedgerKeys { keys: [] }),
+    _ => .FreezeBypassTxs(stellar.xdr.FreezeBypassTxs { tx_hashes: [] }),
+  }]
+}
+
+fn Town.edge_prices(mut t: Town, now: Vec<stellar.xdr.ContractCostParamEntry>) -> Vec<stellar.xdr.ContractCostParamEntry> {
+  let prices = now.clone()
+  let n = t.below(prices.len())
+  match t.below(4) {
+    0 => { prices[n].const_term = t.at_edge(0) },
+    1 => { prices[n].linear_term = t.at_edge(0) },
+    2 => { let _ = prices.try_pop() },
+    _ => { prices.push(prices[n]) },
+  }
+  prices
+}
+
+fn Town.edge_costs(mut t: Town, now: stellar.xdr.ConfigSettingContractLedgerCostV0) -> stellar.xdr.ConfigSettingContractLedgerCostV0 {
+  let own = now
+  match t.below(14) {
+    0 => { own.tx_max_disk_read_entries = t.at_edge(3).to_u32() },
+    1 => { own.ledger_max_disk_read_entries = t.at_edge(own.tx_max_disk_read_entries.to_i64()).to_u32() },
+    2 => { own.tx_max_disk_read_bytes = t.at_edge(3_200).to_u32() },
+    3 => { own.ledger_max_disk_read_bytes = t.at_edge(own.tx_max_disk_read_bytes.to_i64()).to_u32() },
+    4 => { own.tx_max_write_ledger_entries = t.at_edge(2).to_u32() },
+    5 => { own.ledger_max_write_ledger_entries = t.at_edge(own.tx_max_write_ledger_entries.to_i64()).to_u32() },
+    6 => { own.tx_max_write_bytes = t.at_edge(3_200).to_u32() },
+    7 => { own.ledger_max_write_bytes = t.at_edge(own.tx_max_write_bytes.to_i64()).to_u32() },
+    8 => { own.fee_disk_read_ledger_entry = t.at_edge(0) },
+    9 => { own.fee_write_ledger_entry = t.at_edge(0) },
+    10 => { own.fee_disk_read1_kb = t.at_edge(0) },
+    11 => { own.soroban_state_target_size_bytes = t.at_edge(1) },
+    12 => { own.rent_fee1_kb_soroban_state_size_high = t.at_edge(0) },
+    _ => { own.rent_fee1_kb_soroban_state_size_low = - t.below(100_000).to_i64() },
+  }
+  own
+}
+
+fn Town.edge_archival(mut t: Town, now: stellar.xdr.StateArchivalSettings) -> stellar.xdr.StateArchivalSettings {
+  let own = now
+  match t.below(11) {
+    0 => { own.max_entry_ttl = t.at_edge(1_054_080).to_u32() },
+    1 => { own.min_temporary_ttl = t.at_edge(16).to_u32() },
+    2 => { own.min_persistent_ttl = t.at_edge(10).to_u32() },
+    3 => { own.persistent_rent_rate_denominator = t.at_edge(1) },
+    4 => { own.temp_rent_rate_denominator = t.at_edge(1) },
+    5 => { own.live_soroban_state_size_window_sample_size = t.at_edge(1).to_u32() },
+    6 => { own.live_soroban_state_size_window_sample_period = t.at_edge(1).to_u32() },
+    7 => { own.starting_eviction_scan_level = t.at_edge(1).to_u32() },
+    8 => { own.starting_eviction_scan_level = 10 + t.below(2).to_u32() },
+    9 => { own.min_temporary_ttl = own.max_entry_ttl - t.below(2).to_u32() },
+    _ => { own.min_persistent_ttl = own.max_entry_ttl - t.below(2).to_u32() },
+  }
+  own
+}
+
+fn Town.edge_timing(mut t: Town) -> stellar.xdr.ConfigSettingScpTiming {
+  let own = stellar.xdr.ConfigSettingScpTiming {
+    ledger_target_close_time_milliseconds: [4_000u32, 4_500, 4_501, 5_000][t.below(4)],
+    nomination_timeout_initial_milliseconds: 1_000,
+    nomination_timeout_increment_milliseconds: 1_000,
+    ballot_timeout_initial_milliseconds: 1_000,
+    ballot_timeout_increment_milliseconds: 1_000,
+  }
+  match t.below(6) {
+    0 => { own.ledger_target_close_time_milliseconds = t.at_ends(4_000, 5_000) },
+    1 => { own.nomination_timeout_initial_milliseconds = t.at_ends(750, 2_500) },
+    2 => { own.nomination_timeout_increment_milliseconds = t.at_ends(750, 2_000) },
+    3 => { own.ballot_timeout_initial_milliseconds = t.at_ends(750, 2_500) },
+    4 => { own.ballot_timeout_increment_milliseconds = t.at_ends(750, 2_000) },
+    _ => {},
+  }
+  own
+}
+
+/// Something that cannot be frozen, or that is no name of anything.
+fn Town.edge_freeze(mut t: Town) -> stellar.xdr.FrozenLedgerKeysDelta fails { Problem } {
+  let who = t.resident()
+  let key: Option<stellar.xdr.LedgerKey> = match t.below(9) {
+    0 => .Some(.Offer(stellar.xdr.LedgerKeyOffer { seller_id: who, offer_id: 1 })),
+    1 => .Some(.Data(stellar.xdr.LedgerKeyData { account_id: who, data_name: [97] })),
+    2 => .Some(.LiquidityPool(stellar.xdr.LedgerKeyLiquidityPool { liquidity_pool_id: t.salt() })),
+    3 => .Some(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: t.salt() })),
+    4 => .Some(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: who, asset: .PoolShare(t.salt()) })),
+    5 => .Some(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: who, asset: .Native })),
+    6 => .Some(.ContractCode(stellar.xdr.LedgerKeyContractCode { hash: t.salt() })),
+    7 => .Some(.Account(stellar.xdr.LedgerKeyAccount { account_id: t.anyone() })),
+    _ => .None,
+  }
+  let raw: Vec<u8> = []
+  if key is .Some(name) { stellar.xdr.LedgerKey.write(name, mut raw) catch { why => fail unwritable(why) } } else { raw = [1, 2, 3] }
+  if t.chance(70) { stellar.xdr.FrozenLedgerKeysDelta { keys_to_freeze: [raw], keys_to_unfreeze: [] } } else { stellar.xdr.FrozenLedgerKeysDelta { keys_to_freeze: [], keys_to_unfreeze: [raw] } }
+}

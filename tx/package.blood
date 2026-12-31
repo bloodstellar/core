@@ -1,0 +1,5 @@
+Package {
+  name: "stellar.tx"
+  deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.strkey" }]
+  caps: []
+}

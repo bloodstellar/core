@@ -1,0 +1,167 @@
+namespace town
+
+/// How many levels something may have that has `above` others above it, or a few more or less.
+fn Town.depth_below(mut t: Town, above: u64) -> u64 { t.levels(500, 1_000) - above - 6 + t.below(10) }
+
+/// Until version 28 the network counted only what has parts.
+fn Town.levels(t: Town, old: u64, new: u64) -> u64 { if t.ledger.version() < 28 { old } else { new } }
+
+/// A value within a value within a value, about as deep as it can be under `above` levels.
+fn Town.deep_value(mut t: Town, above: u64) -> stellar.xdr.ScVal {
+  let most = t.depth_below(above)
+  let who = t.people[t.below(PEOPLE)].public
+  let value: stellar.xdr.ScVal = match t.below(16) {
+    0 => .U32(1),
+    1 => .Void,
+    2 => .Address(.Account(.PublicKeyTypeEd25519(who))),
+    3 => .Address(.Contract([5; 32])),
+    4 => .I128(stellar.xdr.Int128Parts { hi: 0, lo: 1 }),
+    5 => .Symbol([97]),
+    6 => .Vec(.None),
+    7 => .Vec(.Some([])),
+    8 => .Map(.Some([])),
+    9 => .SError(.Contract(1)),
+    10 => .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: 1 }),
+    11 => .ContractInstance(stellar.xdr.ScContractInstance { executable: .StellarAsset, storage: .None }),
+    12 => .Timepoint(1),
+    13 => .LedgerKeyContractInstance,
+    14 if t.ledger.version() >= 23 => .Address(.ClaimableBalance(.ClaimableBalanceIdTypeV0([3; 32]))),
+    15 if t.ledger.version() >= 30 => .Address(.MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: [5; 32] })),
+    _ => .Bytes([1]),
+  }
+  let deep = t.levels(1, 3)
+  let mixed = t.chance(50)
+  while deep < most {
+    if !mixed || t.chance(90) {
+      value = .Vec(.Some([value]))
+      deep += t.levels(3, 4)
+      continue
+    }
+    match t.below(3) {
+      0 => {
+        value = .Map(.Some([stellar.xdr.ScMapEntry { key: value, val: .Void }]))
+        deep += t.levels(4, 5)
+      },
+      1 => {
+        value = .Map(.Some([stellar.xdr.ScMapEntry { key: .Void, val: value }]))
+        deep += t.levels(4, 5)
+      },
+      _ => {
+        value = .ContractInstance(stellar.xdr.ScContractInstance { executable: .StellarAsset, storage: .Some([stellar.xdr.ScMapEntry { key: .Void, val: value }]) })
+        deep += t.levels(6, 7)
+      },
+    }
+  }
+  value
+}
+
+/// Someone allows a call that leads to a call that leads to a call.
+fn Town.deep_calls(mut t: Town, by: stellar.xdr.PublicKey, above: u64) -> stellar.xdr.SorobanAuthorizedInvocation {
+  let most = t.depth_below(above)
+  let from: stellar.xdr.ContractIdPreimage = match t.below(3) {
+    0 => .Address(stellar.xdr.ContractIdPreimageFromAddress { address: .Account(by), salt: [1; 32] }),
+    1 => .Asset(.Native),
+    _ => .Asset(.CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [65; 4], issuer: by })),
+  }
+  let plain: stellar.xdr.SorobanAuthorizedFunction = .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: .Contract([5; 32]), function_name: [97], args: [] })
+  let last: stellar.xdr.SorobanAuthorizedFunction = match t.below(4) {
+    0 => .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: from, executable: .StellarAsset }),
+    1 if t.ledger.version() >= 22 => .CreateContractV2HostFn(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: from, executable: .StellarAsset, constructor_args: [.Void] }),
+    2 => .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: .Contract([5; 32]), function_name: [97], args: [.Vec(.None)] }),
+    _ => plain.clone(),
+  }
+  let call = stellar.xdr.SorobanAuthorizedInvocation { function: last, sub_invocations: [] }
+  let deep = 4
+  while deep < most {
+    call = stellar.xdr.SorobanAuthorizedInvocation { function: plain.clone(), sub_invocations: [call] }
+    deep += 2
+  }
+  call
+}
+
+/// Someone lets someone sign for them, who lets someone else, who lets someone else.
+fn Town.deep_trust(mut t: Town, above: u64) -> stellar.xdr.SorobanDelegateSignature {
+  let most = t.depth_below(above)
+  let one = stellar.xdr.SorobanDelegateSignature { address: .Contract([5; 32]), signature: if t.chance(50) { .Void } else { .Vec(.Some([.U32(1)])) }, nested_delegates: [] }
+  let deep = 4
+  while deep < most {
+    one = stellar.xdr.SorobanDelegateSignature { address: .Contract([5; 32]), signature: .Void, nested_delegates: [one] }
+    deep += 2
+  }
+  one
+}
+
+fn Town.deep_predicate(mut t: Town, above: u64) -> stellar.xdr.ClaimPredicate {
+  let most = t.depth_below(above)
+  let one: stellar.xdr.ClaimPredicate = match t.below(4) {
+    0 => .Unconditional,
+    1 => .BeforeAbsoluteTime(5),
+    2 => .Not(.None),
+    _ => .And([]),
+  }
+  let deep = t.levels(1, 3)
+  while deep < most {
+    match t.below(3) {
+      0 => { one = .And([one, .Unconditional]) },
+      1 => { one = .Or([.Unconditional, one]) },
+      _ => {
+        one = .Not(.Some(std.Box.new(one)))
+        deep += t.levels(0, 1)
+      },
+    }
+    deep += 2
+  }
+  one
+}
+
+/// Something nested about as deep as the network reads, in a call or in what comes with it.
+fn Town.go_deep(mut t: Town, by: stellar.xdr.PublicKey, mut draft: stellar.xdr.Transaction, mut order: Order) {
+  let .InvokeHostFunction(op) = draft.operations[0].body else {
+    order.data.resources.footprint.read_only.push(t.deep_key(10))
+    return
+  }
+  let form = stellar.xdr.SorobanAddressCredentials { address: .Account(by), nonce: t.below(1_000_000).to_i64(), signature_expiration_ledger: t.ledger.header.ledger_seq + 5, signature: .Void }
+  let plain = stellar.xdr.SorobanAuthorizedInvocation {
+    function: .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: .Contract([5; 32]), function_name: [97], args: [] }),
+    sub_invocations: [],
+  }
+  match t.below(6) {
+    0 | 1 => {
+      let function: stellar.xdr.HostFunction = match op.host_function {
+        .InvokeContract(call) => .InvokeContract(stellar.xdr.InvokeContractArgs { args: [t.deep_value(10)], ..call.clone() }),
+        .CreateContractV2(new) => .CreateContractV2(stellar.xdr.CreateContractArgsV2 { constructor_args: [t.deep_value(10)], ..new.clone() }),
+        .CreateContract(new) => if t.ledger.version() < 22 { op.host_function } else {
+          .CreateContractV2(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: new.contract_id_preimage.clone(), executable: new.executable.clone(), constructor_args: [t.deep_value(10)] })
+        },
+        .UploadContractWasm(_) => op.host_function,
+      }
+      draft.operations[0].body = invoke(function, [])
+    },
+    2 => order.data.resources.footprint.read_only.push(t.deep_key(10)),
+    3 => {
+      form.signature = t.deep_value(11)
+      order.auth.push(stellar.xdr.SorobanAuthorizationEntry { credentials: .Address(form), root_invocation: plain })
+    },
+    4 => order.auth.push(stellar.xdr.SorobanAuthorizationEntry { credentials: .Address(form), root_invocation: t.deep_calls(by, 9) }),
+    _ => {
+      let all = stellar.xdr.SorobanAddressCredentialsWithDelegates { address_credentials: form, delegates: [t.deep_trust(12)] }
+      order.auth.push(stellar.xdr.SorobanAuthorizationEntry { credentials: .AddressWithDelegates(all), root_invocation: plain })
+    },
+  }
+}
+
+fn Town.deep_key(mut t: Town, above: u64) -> stellar.xdr.LedgerKey {
+  .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract([5; 32]), key: t.deep_value(above), durability: .Persistent })
+}
+
+/// The same without contracts.
+fn Town.deep_letter(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let body: stellar.xdr.OperationBody = if t.chance(70) {
+    let claimant: stellar.xdr.Claimant = .ClaimantTypeV0(stellar.xdr.ClaimantV0 { destination: t.resident(), predicate: t.deep_predicate(10) })
+    .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset: .Native, amount: 1, claimants: [claimant] })
+  } else {
+    .RevokeSponsorship(.LedgerEntry(t.deep_key(9)))
+  }
+  let number = t.next_number(by)
+  t.sealed(by, number, [stellar.xdr.Operation { source_account: .None, body }])?
+}

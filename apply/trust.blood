@@ -1,0 +1,267 @@
+namespace stellar.apply
+
+fn no_change(why: stellar.xdr.ChangeTrustResult) -> Stop { .Refused(.ChangeTrust(why)) }
+
+/// How many reserves a line counts for.
+pub fn Line.units(line: Line) -> u32 { if line.asset is .PoolShare(_) { 2 } else { 1 } }
+
+pub fn Ledger.change_trust(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.ChangeTrustOp,
+) -> stellar.xdr.ChangeTrustResult fails { Stop } {
+  let asset: stellar.xdr.TrustLineAsset = match op.line {
+    .Native => fail .Broken("native asset has no trustline"),
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+    .PoolShare(.LiquidityPoolConstantProduct(p)) => .PoolShare(pool_id(p.asset_a, p.asset_b)),
+  }
+  let by: Option<stellar.xdr.PublicKey> = match op.line {
+    .Native | .PoolShare(_) => .None,
+    .CreditAlphanum4(a) => .Some(a.issuer),
+    .CreditAlphanum12(a) => .Some(a.issuer),
+  }
+  if by == .Some(call.source) {
+    if l.version() >= 3 { fail no_change(.SelfNotAllowed) }
+    if op.limit < MOST { fail no_change(.InvalidLimit) }
+    if l.accounts.find(call.source) is .None { fail no_change(.NoIssuer) }
+    return .Success
+  }
+  let .Some(at) = l.open_line(call.source, asset) else {
+    l.add_line(call, op, asset, by)?
+    return .Success
+  }
+  let line = l.lines.rows[at].value
+  let least = if l.version() < 10 { line.balance } else { line.balance + line.buying }
+  if op.limit < least { fail no_change(.InvalidLimit) }
+  if op.limit > 0 {
+    if by is .Some(id) && l.accounts.find(id) is .None { fail no_change(.NoIssuer) }
+    l.lines.rows[at].value.limit = op.limit
+    return .Success
+  }
+  let units = line.units()
+  if line.pool_uses != 0 { fail no_change(.CannotDelete) }
+  let .Some(owner) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  l.drop_subentry(owner, units, l.lines.rows[at].sponsor)?
+  l.keep_source(call, owner)
+  l.lines.remove(at)
+  if asset is .PoolShare(id) {
+    let .Some(pool) = l.open_pool(id) else { fail .Broken("a pool is gone") }
+    l.leave_pool(call.source, pool)?
+  }
+  .Success
+}
+
+priv fn Ledger.add_line(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.ChangeTrustOp,
+  asset: stellar.xdr.TrustLineAsset,
+  by: Option<stellar.xdr.PublicKey>,
+) fails { Stop } {
+  if op.limit == 0 { fail no_change(.InvalidLimit) }
+  let line = Line { owner: call.source, asset, limit: op.limit }
+  if by is .Some(id) {
+    let .Some(at) = l.accounts.find(id) else { fail no_change(.NoIssuer) }
+    let flags = l.accounts.rows[at].value.flags
+    if flags & AUTH_REQUIRED == 0 { line.flags = AUTHORIZED }
+    if flags & AUTH_CLAWBACK != 0 { line.flags |= CLAWBACK }
+  }
+  if op.line is .PoolShare(.LiquidityPoolConstantProduct(p)) { l.join_pool(call.source, p)? }
+  let .Some(owner) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  let sponsor = l.add_subentry(owner, line.units(), .ChangeTrust(.LowReserve))?
+  l.keep_source(call, owner)
+  let row = Row { value: line, modified: l.header.ledger_seq, sponsorable: sponsor is .Some(_), sponsor }
+  let _ = l.lines.add(LineKey { owner: call.source, asset }, row)
+}
+
+/// Counts one more holder of pool shares, and starts the pool for the first.
+priv fn Ledger.join_pool(
+  mut l: Ledger,
+  owner: stellar.xdr.PublicKey,
+  params: stellar.xdr.LiquidityPoolConstantProductParameters,
+) fails { Stop } {
+  for asset in [params.asset_a, params.asset_b] {
+    if asset is .Native || issuer(asset) == .Some(owner) { continue }
+    let .Some(at) = l.open_line(owner, line_asset(asset)) else { fail no_change(.TrustLineMissing) }
+    if !l.lines.rows[at].value.maintains() { fail no_change(.NotAuthMaintainLiabilities) }
+    l.lines.rows[at].value.extend(2)
+    l.lines.rows[at].value.pool_uses += 1
+  }
+  let id = pool_id(params.asset_a, params.asset_b)
+  if l.open_pool(id) is .Some(at) {
+    l.pools.rows[at].value.lines += 1
+    return
+  }
+  let pool = Pool { id, a: params.asset_a, b: params.asset_b, lines: 1 }
+  let _ = l.add_pool(pool, l.header.ledger_seq)
+}
+
+/// Counts one holder of pool shares less, and ends the pool after the last.
+priv fn Ledger.leave_pool(mut l: Ledger, owner: stellar.xdr.PublicKey, pool: u64) fails { Stop } {
+  let (a, b) = (l.pools.rows[pool].value.a, l.pools.rows[pool].value.b)
+  for asset in [a, b] {
+    if asset is .Native || issuer(asset) == .Some(owner) { continue }
+    let .Some(at) = l.open_line(owner, line_asset(asset)) else {
+      fail .Broken("pool shares without a line for the asset")
+    }
+    if l.lines.rows[at].value.pool_uses < 1 { fail .Broken("a line is used by fewer pools than it should") }
+    l.lines.rows[at].value.pool_uses -= 1
+  }
+  if l.pools.rows[pool].value.lines < 1 { fail .Broken("a pool has fewer holders than it should") }
+  l.pools.rows[pool].value.lines -= 1
+  if l.pools.rows[pool].value.lines == 0 { l.pools.remove(pool) }
+}
+
+fn issued_by(issuer: stellar.xdr.PublicKey, code: stellar.xdr.AssetCode) -> stellar.xdr.Asset {
+  match code {
+    .CreditAlphanum4(asset_code) => .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code, issuer }),
+    .CreditAlphanum12(asset_code) => .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code, issuer }),
+  }
+}
+
+pub fn Ledger.allow_trust(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.AllowTrustOp,
+) -> stellar.xdr.AllowTrustResult fails { Stop } {
+  let version = l.version()
+  let asset = issued_by(call.source, op.asset)
+  if version >= 3 && op.trustor == call.source { fail .Refused(.AllowTrust(.SelfNotAllowed)) }
+  let flags = l.source_flags(call)?
+  if version < 16 && flags & AUTH_REQUIRED == 0 { fail .Refused(.AllowTrust(.TrustNotRequired)) }
+  let revocable = flags & AUTH_REVOCABLE != 0
+  if !revocable && op.authorize == 0 { fail .Refused(.AllowTrust(.CantRevoke)) }
+  if op.trustor == call.source { return .Success }
+  let .Some(at) = l.open_line(op.trustor, line_asset(asset)) else {
+    fail .Refused(.AllowTrust(.NoTrustLine))
+  }
+  let next = (l.lines.rows[at].value.flags & ~EITHER_AUTHORIZED) | op.authorize
+  if !revocable && l.lines.rows[at].value.authorized() && next & MAINTAINS != 0 {
+    fail .Refused(.AllowTrust(.CantRevoke))
+  }
+  l.set_line_flags(call, at, asset, next, .AllowTrust(.LowReserve))?
+  .Success
+}
+
+pub fn Ledger.set_trust_line_flags(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.SetTrustLineFlagsOp,
+) -> stellar.xdr.SetTrustLineFlagsResult fails { Stop } {
+  let revocable = l.source_flags(call)? & AUTH_REVOCABLE != 0
+  if !revocable && op.clear_flags & EITHER_AUTHORIZED != 0 && op.set_flags & AUTHORIZED == 0 {
+    fail .Refused(.SetTrustLineFlags(.CantRevoke))
+  }
+  let .Some(at) = l.open_line(op.trustor, line_asset(op.asset)) else {
+    fail .Refused(.SetTrustLineFlags(.NoTrustLine))
+  }
+  let next = (l.lines.rows[at].value.flags & ~op.clear_flags) | op.set_flags
+  if next & EITHER_AUTHORIZED == EITHER_AUTHORIZED { fail .Refused(.SetTrustLineFlags(.InvalidState)) }
+  l.set_line_flags(call, at, op.asset, next, .SetTrustLineFlags(.LowReserve))?
+  .Success
+}
+
+/// The flags of the account an operation runs for, which this only reads.
+priv fn Ledger.source_flags(mut l: Ledger, call: Call) -> u32 fails { Stop } {
+  if l.version() < 8 && call.source == call.tx_source && l.stale is .Some(copy) { return copy.flags }
+  let .Some(at) = l.accounts.find(call.source) else { fail .Broken("an operation has no account") }
+  l.accounts.rows[at].value.flags
+}
+
+/// Changes what a line may do. A line that may do nothing any more loses its
+/// offers and its pool shares.
+priv fn Ledger.set_line_flags(
+  mut l: Ledger,
+  call: Call,
+  at: u64,
+  asset: stellar.xdr.Asset,
+  flags: u32,
+  low: stellar.xdr.OperationResultTr,
+) fails { Stop } {
+  let line = l.lines.rows[at].value
+  let owner = line.owner
+  if l.version() >= 10 && line.maintains() && flags & EITHER_AUTHORIZED == 0 {
+    for offer in l.offers_of(owner, asset) {
+      l.offers.open_row(offer, l.header.ledger_seq)
+      l.hold(offer, -1)?
+      l.close_offer(offer)?
+    }
+    for id in l.pools_of(owner, asset) { l.redeem_shares(call, owner, id.hash, low)? }
+  }
+  l.lines.rows[at].value.flags = flags
+}
+
+/// Takes pool shares away from an account. What they are worth goes into
+/// claimable balances for it.
+priv fn Ledger.redeem_shares(
+  mut l: Ledger,
+  call: Call,
+  owner: stellar.xdr.PublicKey,
+  id: [u8; 32],
+  low: stellar.xdr.OperationResultTr,
+) fails { Stop } {
+  let .Some(at) = l.open_line(owner, .PoolShare(id)) else { fail .Broken("pool shares are gone") }
+  let shares = l.lines.rows[at].value.balance
+  let sponsor = l.lines.rows[at].sponsor
+  let .Some(account) = l.open_account(owner) else { fail .Broken("a line has no account") }
+  l.drop_subentry(account, 2, sponsor)?
+  l.lines.remove(at)
+  let .Some(pool) = l.open_pool(id) else { fail .Broken("a pool is gone") }
+  if shares != 0 {
+    let backer = sponsor ?? owner
+    let before = l.pools.rows[pool].value.clone()
+    let amount_a = exact(share(shares, before.reserve_a, before.shares, false))?
+    let amount_b = exact(share(shares, before.reserve_b, before.shares, false))?
+    l.redeem_into_claim(call, owner, backer, id, before.a, amount_a, low)?
+    l.redeem_into_claim(call, owner, backer, id, before.b, amount_b, low)?
+    l.pools.rows[pool].value.shares -= shares
+    l.pools.rows[pool].value.reserve_a -= amount_a
+    l.pools.rows[pool].value.reserve_b -= amount_b
+  }
+  l.leave_pool(owner, pool)?
+}
+
+priv fn Ledger.redeem_into_claim(
+  mut l: Ledger,
+  call: Call,
+  owner: stellar.xdr.PublicKey,
+  backer: stellar.xdr.PublicKey,
+  pool: [u8; 32],
+  asset: stellar.xdr.Asset,
+  amount: i64,
+  low: stellar.xdr.OperationResultTr,
+) fails { Stop } {
+  if amount == 0 || issuer(asset) == .Some(owner) { return }
+  let clawback = false
+  if asset is .Native {} else {
+    let .Some(line) = l.open_line(owner, line_asset(asset)) else { fail .Broken("a line is gone") }
+    clawback = l.lines.rows[line].value.clawback()
+  }
+  let .Some(payer) = l.open_account(backer) else { fail .Broken("a sponsor has no account") }
+  let sponsor = if l.payer_of(backer) is .Some(_) {
+    l.add_claim_reserve(payer, 1, low)?
+  } else {
+    // what the shares counted for is free again, so this can go below the reserve
+    l.accounts.rows[payer].value.extend(2)
+    l.accounts.rows[payer].value.sponsoring += 1
+    backer
+  }
+  let claimant: stellar.xdr.Claimant = .ClaimantTypeV0(stellar.xdr.ClaimantV0 {
+    destination: owner,
+    predicate: .Unconditional,
+  })
+  l.add_claim(share_claim(call, pool, asset)?, [claimant], asset, amount, clawback, sponsor)
+}
+
+/// The name of the claimable balance that an operation makes out of one side of someone's pool
+/// shares.
+fn share_claim(call: Call, pool: [u8; 32], asset: stellar.xdr.Asset) -> [u8; 32] fails { Stop } {
+  name_of(.PoolRevokeOpId(stellar.xdr.HashIdPreimageRevokeId {
+    source_account: call.tx_source,
+    seq_num: call.sequence,
+    op_num: call.index,
+    liquidity_pool_id: pool,
+    asset,
+  }))?
+}

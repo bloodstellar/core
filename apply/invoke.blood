@@ -1,0 +1,268 @@
+namespace stellar.apply
+
+/// Why the operation of a contract came to nothing.
+enum Denied {
+  Trapped
+  OverLimit
+  Archived
+  /// The transaction set too little aside for rent and events.
+  TooPoor
+  Broken(str)
+}
+
+fn Denied.of(why: Error) -> Denied {
+  let .Broken(text) = why
+  .Broken(text.clone())
+}
+
+fn unwritable(why: stellar.xdr.Error) -> Denied { Denied.of(unreadable(why)) }
+
+fn Denied.answer(why: Denied, body: stellar.xdr.OperationBody) -> stellar.xdr.OperationResultTr {
+  match body {
+    .ExtendFootprintTtl(_) => .ExtendFootprintTtl(if why is .TooPoor { .InsufficientRefundableFee } else { .ResourceLimitExceeded }),
+    .RestoreFootprint(_) => .RestoreFootprint(if why is .TooPoor { .InsufficientRefundableFee } else { .ResourceLimitExceeded }),
+    _ => .InvokeHostFunction(match why {
+      .Trapped | .Broken(_) => .Trapped,
+      .OverLimit => .ResourceLimitExceeded,
+      .Archived => .EntryArchived,
+      .TooPoor => .InsufficientRefundableFee,
+    }),
+  }
+}
+
+/// What the entries of a footprint go by.
+struct Names {
+  reads: Vec<Name>
+  writes: Vec<Name>
+}
+
+priv fn Names.of(footprint: stellar.xdr.LedgerFootprint) -> Names fails { stellar.xdr.Error } {
+  Names {
+    reads: [piece_name(key)? for key in footprint.read_only],
+    writes: [piece_name(key)? for key in footprint.read_write],
+  }
+}
+
+/// Runs the operation of a contract. Gives how it went, and what it used of the
+/// part of the fee that the transaction can get back.
+///
+/// An entry that is only read can be paid for until later. Others do not see
+/// that before the stage is over, so it goes to `later`.
+pub fn Ledger.run_contract(
+  mut l: Ledger,
+  terms: Terms,
+  tx: Tx,
+  seed: [u8; 32],
+  mut later: Map<Name, u32>,
+  mut effects: Effects,
+) -> (stellar.xdr.InnerTransactionResultResult, i64) needs { Contracts } fails { Error } {
+  let .V1(data) = tx.body.ext else { fail .Broken("a contract without a footprint") }
+  let names = Names.of(data.resources.footprint) catch { why => fail unreadable(why) }
+  for name in names.writes {
+    if later.remove(name) is .Some(until) { l.raise(name, until) }
+  }
+  let body = tx.body.operations[0].body
+  let raised: Map<Name, u32> = Map.new()
+  let level = l.enter()
+  let used: i64 = 0
+  let answer: stellar.xdr.OperationResultTr = try {
+    match body {
+      .InvokeHostFunction(_) => {
+        let (hash, paid) = l.invoke(terms, tx, data, names, seed, mut raised, mut effects)?
+        used = paid
+        .InvokeHostFunction(.Success(hash))
+      },
+      .ExtendFootprintTtl(op) => {
+        used = l.extend(terms, tx, data, names, op.extend_to, mut raised, mut effects)?
+        .ExtendFootprintTtl(.Success)
+      },
+      _ => {
+        used = l.restore(terms, tx, data, names, mut effects)?
+        .RestoreFootprint(.Success)
+      },
+    }
+  } catch {
+    why => {
+      l.undo(level)
+      effects.charged = .Some(terms.least_charge(tx, l.version()))
+      if why is .Broken(text) {
+        l.troubles.push("${std.enc.hex_32(tx.hash)}: $text")
+        return (.TxInternalError, 0)
+      }
+      return (.TxFailed([.OpInner(why.answer(body))]), 0)
+    },
+  }
+  if effects.wanted {
+    let changes = l.changes()?
+    for (name, until) in raised.entries() { l.report_raise(name, until, mut changes)? }
+    l.report_returns(effects.returned, mut changes)?
+    effects.operations = [changes]
+  }
+  l.leave(level)
+  for (name, until) in raised.entries() { later.insert(name, std.num.max(later.get(name) ?? 0, until)) }
+  (.TxSuccess([.OpInner(answer)]), used)
+}
+
+/// What a contract is charged for even if it never runs or fails, which is without rent and events.
+fn Terms.least_charge(terms: Terms, tx: Tx, version: u32) -> stellar.xdr.SorobanTransactionMetaExtV1 {
+  stellar.xdr.SorobanTransactionMetaExtV1 {
+    ext: .V0,
+    total_non_refundable_resource_fee_charged: terms.fixed_fee(tx, version),
+    total_refundable_resource_fee_charged: 0,
+    rent_fee_charged: 0,
+  }
+}
+
+/// Checks that the transaction set enough aside for the rent and for `bytes` of
+/// events, and gives what they cost.
+fn Tx.pay(tx: Tx, terms: Terms, version: u32, rent: i64, bytes: u64, mut effects: Effects) -> i64 fails { Denied } {
+  let charge = terms.least_charge(tx, version)
+  let most = tx.resource_fee() - charge.total_non_refundable_resource_fee_charged
+  if rent > most { fail .TooPoor }
+  let used = rent.saturating_add(terms.event_fee(bytes))
+  if used > most { fail .TooPoor }
+  charge.total_refundable_resource_fee_charged = used
+  charge.rent_fee_charged = rent
+  effects.charged = .Some(charge)
+  used
+}
+
+/// Calls a contract, and gives the hash of what it had to say.
+priv fn Ledger.invoke(
+  mut l: Ledger,
+  terms: Terms,
+  tx: Tx,
+  data: stellar.xdr.SorobanTransactionData,
+  names: Names,
+  seed: [u8; 32],
+  mut raised: Map<Name, u32>,
+  mut effects: Effects,
+) -> ([u8; 32], i64) needs { Contracts } fails { Denied } {
+  let scene = Scene { network: l.network, source: tx.call(0).source, seed, held: [], restored: [] }
+  let footprint = data.resources.footprint
+  let read: u64 = 0
+  let most = data.resources.disk_read_bytes.to_u64()
+  for i in 0..names.reads.len() {
+    l.show(terms, footprint.read_only[i], names.reads[i], .None, mut read, mut scene)?
+    if read > most { fail .OverLimit }
+  }
+  let archived = wanted_back(data)
+  for i in 0..names.writes.len() {
+    let index = i.to_u32()
+    let back: Option<u32> = if archived.contains(index) { .Some(index) } else { .None }
+    l.show(terms, footprint.read_write[i], names.writes[i], back, mut read, mut scene)?
+    if read > most { fail .OverLimit }
+  }
+  for i in scene.restored { l.note_return(names.writes[i.to_u64()], mut effects) catch { why => fail Denied.of(why) } }
+  let ran = Contracts.call(l.room, terms, l.header, tx, scene)
+  effects.instructions = ran.instructions
+  effects.memory = ran.memory
+  let over = ran.instructions > data.resources.instructions.to_u64() ||
+    ran.memory > terms.settings.compute.tx_memory_limit.to_u64()
+  let left = match move ran.end {
+    .Good(left) => left,
+    .Failed(why) => {
+      l.reasons.push("${std.enc.hex_32(tx.hash)}: $why")
+      if over { fail .OverLimit } else { fail .Trapped }
+    },
+    .Broken(why) => fail .Broken(why),
+  }
+  l.write_back(terms, data, names, left.entries, mut raised)?
+  let said = left.value.clone()
+  stellar.xdr.put_u32(mut said, left.events.len().to_u32())
+  let bytes = left.value.len()
+  for event in left.events {
+    said.push_bytes(event)
+    bytes += event.len()
+  }
+  if bytes > terms.settings.events.tx_max_contract_events_size_bytes.to_u64() { fail .OverLimit }
+  let used = tx.pay(terms, l.version(), left.rent, bytes, mut effects)?
+  if effects.wanted {
+    effects.value = .Some(left.value.clone())
+    effects.events = left.events.clone()
+  }
+  (std.crypto.sha256(said), used)
+}
+
+/// Shows the contract what is under a key. `back` is set if the transaction
+/// wants it back in case it is archived.
+priv fn Ledger.show(
+  mut l: Ledger,
+  terms: Terms,
+  key: stellar.xdr.LedgerKey,
+  name: Name,
+  back: Option<u32>,
+  mut read: u64,
+  mut scene: Scene,
+) fails { Denied } {
+  if !is_piece(key) {
+    let entry: Vec<u8> = []
+    try {
+      if l.read(key)? is .Some(held) { stellar.xdr.LedgerEntry.write(held, mut entry)? }
+    } catch { why => fail unwritable(why) }
+    read += entry.len()
+    scene.held.push(Held { entry, name })
+    return
+  }
+  let version = l.version()
+  let place = l.place_of(name, is_lasting(key))
+  let row = match place {
+    .Nowhere => {
+      scene.held.push(Held { name })
+      return
+    },
+    .Paid(at) | .Unpaid(at) => l.pieces.rows[at].clone(),
+    .Archived(at) => l.archived.rows[at].clone(),
+  }
+  let entry = entry_bytes(row)
+  let gone = !(place is .Paid(_))
+  if gone && (version < 23 || back is .None) { fail .Archived }
+  if terms.is_too_large(row.value) { fail .OverLimit }
+  // since version 23 contracts are in memory, unless they are archived
+  if gone || version < 23 { read += entry.len() }
+  if gone && back is .Some(index) {
+    l.bring_back(name, place, l.header.ledger_seq + terms.settings.archival.min_persistent_ttl - 1)
+    scene.restored.push(index)
+  }
+  let size = row.value.weight(terms.settings.memory, version) catch { why => fail Denied.of(why) }
+  scene.held.push(Held { entry, name, live_until: l.lasts_until(name), size })
+}
+
+/// Writes down what a contract left behind.
+priv fn Ledger.write_back(
+  mut l: Ledger,
+  terms: Terms,
+  data: stellar.xdr.SorobanTransactionData,
+  names: Names,
+  entries: Vec<Vec<u8>>,
+  mut raised: Map<Name, u32>,
+) fails { Denied } {
+  let left: Set<Name> = Set.new()
+  let written: u64 = 0
+  for raw in entries {
+    let entry = stellar.xdr.LedgerEntry.decode(raw) catch { why => fail unwritable(why) }
+    entry.last_modified_ledger_seq = l.header.ledger_seq
+    if entry.data is .Ttl(life) {
+      let name = Name { hash: life.key_hash }
+      if l.version() >= 23 && names.reads.contains(name) {
+        raised.insert(name, life.live_until_ledger_seq)
+        continue
+      }
+    } else {
+      let most = match entry.data {
+        .ContractCode(_) => terms.settings.code_size,
+        .ContractData(_) => terms.settings.entry_size,
+        _ => std.u32.MAX,
+      }
+      written += raw.len()
+      if raw.len() > most.to_u64() || written > data.resources.write_bytes.to_u64() { fail .OverLimit }
+      let _ = left.insert(piece_name(stellar.state.key_of(entry)) catch { why => fail unwritable(why) })
+    }
+    l.put(entry) catch { why => fail unwritable(why) }
+  }
+  for i in 0..names.writes.len() {
+    if left.contains(names.writes[i]) { continue }
+    l.drop(data.resources.footprint.read_write[i]) catch { why => fail unwritable(why) }
+    if l.lives.row_of(names.writes[i]) is .Some(at) && l.lives.rows[at].live { l.lives.remove(at) }
+  }
+}

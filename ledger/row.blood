@@ -1,0 +1,57 @@
+namespace stellar.ledger
+
+/// The top-level contract call of one transaction, as it lies in the ledger.
+pub struct Row {
+  pub sequence: u32
+  pub close_time: u64
+  pub fee_charged: i64
+  pub tx_hash: [u8]
+  pub contract: [u8]
+  pub function: [u8]
+  /// The arguments as XDR.
+  pub args: [u8]
+}
+
+/// What a ledger holds besides its rows.
+@derive(Copy, Eq)
+pub struct Totals {
+  pub succeeded: u64 = 0
+  pub failed: u64 = 0
+  pub calls: u64 = 0
+}
+
+pub fn Totals.count(mut t: Totals, succeeded: bool) {
+  if succeeded { t.succeeded += 1 } else { t.failed += 1 }
+}
+
+/// Appends a row: the fields of fixed size, then the length and the bytes of
+/// the function and of the arguments.
+pub fn Row.write(row: Row, mut out: Vec<u8>) {
+  out.push_u32_be(row.sequence)
+  out.push_u64_be(row.close_time)
+  out.push_u64_be(row.fee_charged.to_u64())
+  out.push_bytes(row.tx_hash)
+  out.push_bytes(row.contract)
+  out.push_u32_be(row.function.len().to_u32())
+  out.push_bytes(row.function)
+  out.push_u32_be(row.args.len().to_u32())
+  out.push_bytes(row.args)
+}
+
+/// Takes back the row that Row.write wrote.
+pub fn Row.read(src: [u8], mut at: u64) -> Row from { src } fails { stellar.xdr.Error } {
+  let b = stellar.xdr.take(src, mut at, 84)?
+  let function = stellar.xdr.read_u32(src, mut at)?
+  let function = stellar.xdr.take(src, mut at, function.to_u64())?
+  let args = stellar.xdr.read_u32(src, mut at)?
+  let args = stellar.xdr.take(src, mut at, args.to_u64())?
+  Row {
+    sequence: stellar.xdr.load_u32(b, 0),
+    close_time: stellar.xdr.load_u64(b, 4),
+    fee_charged: stellar.xdr.load_i64(b, 12),
+    tx_hash: b[20..52],
+    contract: b[52..84],
+    function,
+    args,
+  }
+}

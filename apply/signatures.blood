@@ -1,0 +1,150 @@
+namespace stellar.apply
+
+/// A transaction may not cost more checks than this, from version 28 on in a ledger too.
+const MOST_CHECKS: u64 = 1000
+
+/// Which signature was tried with which key, and if it fits.
+@derive(Copy)
+struct Tried {
+  at: u64
+  key: [u8; 32]
+  fits: bool
+}
+
+/// The signatures of one transaction, and which of them were of use.
+pub struct Signatures {
+  version: u32
+  hash: [u8; 32]
+  list: Vec<stellar.xdr.DecoratedSignature>
+  used: Vec<bool>
+  tried: Vec<Tried> = []
+  checks: u64 = 0
+  /// If there is an end to the checks that one transaction can ask for.
+  limited: bool
+}
+
+/// `hash` is what the signers signed.
+pub fn Signatures.new(version: u32, hash: [u8; 32], move list: Vec<stellar.xdr.DecoratedSignature>) -> Signatures {
+  let used = Vec.filled(list.len(), false)
+  Signatures { version, hash, list, used, limited: version >= 28 }
+}
+
+/// If the signatures together weigh as much as needed. Each signer counts once,
+/// and there has to be one even when nothing is needed.
+pub fn Signatures.weigh(mut s: Signatures, signers: Vec<stellar.xdr.Signer>, needed: i32) -> bool {
+  // version 7 took every transaction without looking
+  if s.version == 7 { return true }
+  let weight: i32 = 0
+  for signer in signers {
+    if signer.key is .PreAuthTx(hash) && hash == s.hash {
+      weight = weight.wrapping_add(s.weight(signer))
+      if weight >= needed { return true }
+    }
+  }
+  let counted = Vec.filled(signers.len(), false)
+  for turn in 1u8..4 {
+    for i in 0..s.list.len() {
+      for j in 0..signers.len() {
+        if counted[j] || turn_of(signers[j].key) != turn || !s.fits(i, signers[j].key) { continue }
+        s.used[i] = true
+        counted[j] = true
+        weight = weight.wrapping_add(s.weight(signers[j]))
+        if weight >= needed { return true }
+        break
+      }
+    }
+  }
+  false
+}
+
+/// If no signature was there for nothing.
+pub fn Signatures.all_used(s: Signatures) -> bool { s.version == 7 || !s.used.contains(false) }
+
+priv fn Signatures.weight(s: Signatures, signer: stellar.xdr.Signer) -> i32 {
+  if s.version >= 10 { std.num.min(signer.weight, 255).to_i32() } else { signer.weight.to_i32() }
+}
+
+/// The kinds of keys are looked at one kind after the other.
+fn turn_of(key: stellar.xdr.SignerKey) -> u8 {
+  match key {
+    .PreAuthTx(_) => 0,
+    .HashX(_) => 1,
+    .Ed25519(_) => 2,
+    .Ed25519SignedPayload(_) => 3,
+  }
+}
+
+priv fn Signatures.fits(mut s: Signatures, at: u64, key: stellar.xdr.SignerKey) -> bool {
+  match key {
+    .PreAuthTx(_) => false,
+    .HashX(hash) => s.list[at].hint == hint_of(hash) && std.crypto.sha256(s.list[at].signature) == hash,
+    .Ed25519(public) => {
+      if s.list[at].hint != hint_of(public) || !s.may_check(at) { return false }
+      for tried in s.tried {
+        if tried.at == at && tried.key == public { return tried.fits }
+      }
+      let fits = std.crypto.ed25519_verify_bytes(public, s.hash, s.list[at].signature) is .Valid
+      s.tried.push(Tried { at, key: public, fits })
+      fits
+    },
+    .Ed25519SignedPayload(signer) => {
+      let a = hint_of(signer.ed25519)
+      let b = hint_of(signer.payload)
+      let hint = [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+      if s.list[at].hint != hint || !s.may_check(at) { return false }
+      std.crypto.ed25519_verify_bytes(signer.ed25519, signer.payload, s.list[at].signature) is .Valid
+    },
+  }
+}
+
+priv fn Signatures.may_check(mut s: Signatures, at: u64) -> bool {
+  if s.list[at].signature.len() != 64 || (s.limited && s.checks >= MOST_CHECKS) { return false }
+  s.checks += 1
+  true
+}
+
+/// The last four bytes, or all there are and zeros after them.
+fn hint_of(bytes: [u8]) -> [u8; 4] {
+  let hint: [u8; 4] = [0; 4]
+  let from = if bytes.len > 4 { bytes.len - 4 } else { 0 }
+  for i in from .. bytes.len { hint[i - from] = bytes[i] }
+  hint
+}
+
+/// Everyone who can sign for the account, its own key first.
+pub fn Account.all_signers(a: Account) -> Vec<stellar.xdr.Signer> {
+  let signers: Vec<stellar.xdr.Signer> = []
+  if a.thresholds[0] != 0 {
+    signers.push(stellar.xdr.Signer { key: own_key(a.id), weight: a.thresholds[0].to_u32() })
+  }
+  for signer in a.signers { signers.push(signer.clone()) }
+  signers
+}
+
+fn own_key(id: stellar.xdr.PublicKey) -> stellar.xdr.SignerKey {
+  let .PublicKeyTypeEd25519(key) = id
+  .Ed25519(key)
+}
+
+const LOW: u64 = 1
+const MEDIUM: u64 = 2
+const HIGH: u64 = 3
+
+/// Which threshold of its account an operation has to meet, by its place among them.
+pub fn threshold(body: stellar.xdr.OperationBody) -> u64 {
+  match body {
+    .BumpSequence(_) | .AllowTrust(_) | .SetTrustLineFlags(_) | .ClaimClaimableBalance(_) | .Inflation |
+      .ExtendFootprintTtl(_) | .RestoreFootprint(_) => LOW,
+    .AccountMerge(_) => HIGH,
+    .SetOptions(op) => {
+      let powers = op.master_weight is .Some(_) || op.low_threshold is .Some(_) || op.med_threshold is .Some(_) ||
+        op.high_threshold is .Some(_) || op.signer is .Some(_)
+      if powers { HIGH } else { MEDIUM }
+    },
+    .CreateAccount(_) | .Payment(_) | .PathPaymentStrictReceive(_) | .PathPaymentStrictSend(_) |
+      .ManageSellOffer(_) | .ManageBuyOffer(_) | .CreatePassiveSellOffer(_) | .ChangeTrust(_) | .ManageData(_) |
+      .CreateClaimableBalance(_) | .BeginSponsoringFutureReserves(_) | .EndSponsoringFutureReserves |
+      .RevokeSponsorship(_) | .Clawback(_) | .ClawbackClaimableBalance(_) | .LiquidityPoolDeposit(_) |
+      .LiquidityPoolWithdraw(_) | .InvokeHostFunction(_) => MEDIUM,
+  }
+}

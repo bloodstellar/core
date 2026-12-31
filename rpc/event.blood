@@ -1,0 +1,33 @@
+namespace rpc
+
+// events before and after all transactions sort to the ends of the ledger, and
+// events after one transaction sort behind its operations
+const LAST_TRANSACTION: u32 = 0xFFFFF
+const LAST_OPERATION: u32 = 0xFFF
+
+/// The inside of a ContractEvent.
+@derive(Copy)
+struct Content {
+  contract: Option<[u8]>
+  kind: u32
+  data: Part
+}
+
+/// Opens an event of the ledger `raw` and puts its topics into `topics`.
+fn Content.read(raw: [u8], event: Event, mut topics: Vec<Part>) -> Content from { raw } fails { stellar.xdr.Error } {
+  topics.clear()
+  let at = event.contract_event().to_u64() + 4
+  let contract: Option<[u8]> = if stellar.xdr.read_bool(raw, mut at)? {
+    .Some(stellar.xdr.take(raw, mut at, 32)?)
+  } else {
+    .None
+  }
+  let kind = stellar.xdr.read_u32(raw, mut at)?
+  if kind > 2 || stellar.xdr.read_u32(raw, mut at)? != 0 { fail stellar.xdr.Error.Value }
+  for _ in 0..stellar.xdr.read_count(raw, mut at, stellar.xdr.NO_LIMIT, 4)? {
+    let from = at
+    stellar.xdr.ScVal.skip(raw, mut at)?
+    topics.push(Part.new(from, at))
+  }
+  Content { contract, kind, data: Part.new(at, event.part.to.to_u64()) }
+}

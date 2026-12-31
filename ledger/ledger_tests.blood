@@ -1,0 +1,160 @@
+namespace stellar.ledger
+
+const CALLED: [u8; 32] = [7; 32]
+
+test "a row comes back from its bytes" {
+  let row = Row {
+    sequence: 66_240_000,
+    close_time: 1_798_491_490,
+    fee_charged: -1,
+    tx_hash: [3; 32],
+    contract: CALLED,
+    function: b"plant",
+    args: b"",
+  }
+  let bytes = Vec.new<u8>()
+  row.write(mut bytes)
+  let at: u64 = 0
+  let again = Row.read(bytes, mut at)?
+  assert at == bytes.len()
+  assert again.sequence == 66_240_000
+  assert again.close_time == 1_798_491_490
+  assert again.fee_charged == -1
+  assert again.tx_hash.eq([3; 32])
+  assert again.contract.eq(CALLED)
+  assert again.function.eq(b"plant")
+  assert again.args.len() == 0
+}
+
+test "the first call of a transaction is its row, in every version of the ledger" {
+  for version in 0u64..3 {
+    for with_meta in 3u64..5 {
+      let bytes = ledger(version, with_meta, true)?
+      let rows = check_both_ways(bytes)?
+      let at: u64 = 0
+      let row = Row.read(rows, mut at)?
+      assert at == rows.len()
+      assert row.sequence == 5
+      assert row.fee_charged == 100
+      assert row.tx_hash.eq([1; 32])
+      assert row.contract.eq(CALLED)
+      assert row.function.eq(b"transfer")
+      assert row.args.eq(b"\x00\x00\x00\x03\x00\x00\x00\x2a")
+    }
+  }
+}
+
+test "a transaction without contract data has no row" {
+  for with_meta in 3u64..5 {
+    let bytes = ledger(2, with_meta, false)?
+    assert check_both_ways(bytes)?.len() == 0
+  }
+}
+
+/// The rows, after checking that walking and decoding agree on them.
+priv fn check_both_ways(bytes: [u8]) -> Vec<u8> fails { stellar.xdr.Error } {
+  let scratch = Vec.new<u8>()
+  let decoded = Vec.new<u8>()
+  let walked = Vec.new<u8>()
+  let batch = stellar.xdr.LedgerCloseMetaBatch.decode(bytes)?
+  let totals = extract(batch, mut scratch, mut decoded)?
+  assert skim(bytes, mut walked)? == totals
+  assert walked == decoded
+  assert totals.succeeded == 1 && totals.failed == 0
+  walked
+}
+
+/// A ledger with one transaction. What does not matter here is read from zeros.
+priv fn ledger(version: u64, with_meta: u64, is_soroban: bool) -> Vec<u8> fails { stellar.xdr.Error } {
+  let zeros: [u8; 1024] = [0; 1024]
+  let at: u64 = 0
+  let ledger_header = stellar.xdr.LedgerHeaderHistoryEntry.read(zeros, mut at)?
+  ledger_header.header.ledger_seq = 5
+  let result = stellar.xdr.TransactionResultPair.read(zeros, mut at)?
+  result.transaction_hash = [1; 32]
+  result.result.fee_charged = 100
+  let tx_apply_processing = transaction_meta(with_meta, is_soroban)?
+  let tx_set = stellar.xdr.TransactionSet { previous_ledger_hash: [0; 32], txs: [] }
+  let phases = stellar.xdr.TransactionSetV1 { previous_ledger_hash: [0; 32], phases: [] }
+  let old = stellar.xdr.TransactionResultMeta { result, fee_processing: [], tx_apply_processing }
+  let ledger: stellar.xdr.LedgerCloseMeta = if version == 0 {
+    .V0(stellar.xdr.LedgerCloseMetaV0 {
+      ledger_header,
+      tx_set,
+      tx_processing: [old],
+      upgrades_processing: [],
+      scp_info: [],
+    })
+  } else if version == 1 {
+    .V1(stellar.xdr.LedgerCloseMetaV1 {
+      ext: .V0,
+      ledger_header,
+      tx_set: .V1(phases),
+      tx_processing: [old],
+      upgrades_processing: [],
+      scp_info: [],
+      total_byte_size_of_live_soroban_state: 0,
+      evicted_keys: [],
+      unused: [],
+    })
+  } else {
+    let stellar.xdr.TransactionResultMeta { result, fee_processing, tx_apply_processing } = old
+    let new = stellar.xdr.TransactionResultMetaV1 {
+      ext: .V0,
+      result,
+      fee_processing,
+      tx_apply_processing,
+      post_tx_apply_fee_processing: [],
+    }
+    .V2(stellar.xdr.LedgerCloseMetaV2 {
+      ext: .V0,
+      ledger_header,
+      tx_set: .V1(phases),
+      tx_processing: [new],
+      upgrades_processing: [],
+      scp_info: [],
+      total_byte_size_of_live_soroban_state: 0,
+      evicted_keys: [],
+    })
+  }
+  let bytes = Vec.new<u8>()
+  stellar.xdr.LedgerCloseMetaBatch { start_sequence: 5, end_sequence: 5, ledger_close_metas: [ledger] }.write(mut bytes)?
+  bytes
+}
+
+priv fn transaction_meta(version: u64, is_soroban: bool) -> stellar.xdr.TransactionMeta fails { stellar.xdr.Error } {
+  let zeros: [u8; 256] = [0; 256]
+  let at: u64 = 0
+  let events: Vec<stellar.xdr.DiagnosticEvent> = [
+    event(b"log", b"transfer"),
+    event(b"fn_call", b"transfer"),
+    event(b"fn_call", b"approve"),
+  ]
+  if version == 3 {
+    let meta = stellar.xdr.TransactionMetaV3.read(zeros, mut at)?
+    if is_soroban {
+      let soroban = stellar.xdr.SorobanTransactionMeta.read(zeros, mut at)?
+      soroban.diagnostic_events = events
+      meta.soroban_meta = .Some(soroban)
+    }
+    return .V3(meta)
+  }
+  let meta = stellar.xdr.TransactionMetaV4.read(zeros, mut at)?
+  if is_soroban { meta.soroban_meta = .Some(stellar.xdr.SorobanTransactionMetaV2.read(zeros, mut at)?) }
+  meta.diagnostic_events = events
+  .V4(meta)
+}
+
+/// The event that the network leaves behind when a contract is called.
+priv fn event(label: [u8], function: [u8]) -> stellar.xdr.DiagnosticEvent {
+  let topics: Vec<stellar.xdr.ScVal> = [.Symbol(label.to_vec()), .Bytes(CALLED.to_vec()), .Symbol(function.to_vec())]
+  stellar.xdr.DiagnosticEvent {
+    in_successful_contract_call: true,
+    event: stellar.xdr.ContractEvent {
+      ext: .V0,
+      contract_id: .None,
+      type_: .Diagnostic,
+      body: .V0(stellar.xdr.ContractEventV0 { topics, data: .U32(42) }),
+    },
+  }
+}

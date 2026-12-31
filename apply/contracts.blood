@@ -1,0 +1,213 @@
+namespace stellar.apply
+
+/// The code of a contract or something it stores, as it goes over the wire.
+/// There are too many of these to keep them taken apart.
+pub struct Piece {
+  pub key: Vec<u8>
+  pub data: Vec<u8>
+}
+
+/// What a piece goes by in the ledger, which is also what its lifetime goes by.
+pub fn piece_name(key: stellar.xdr.LedgerKey) -> Name fails { stellar.xdr.Error } {
+  Name { hash: std.crypto.sha256(stellar.state.key_bytes(key)?) }
+}
+
+fn Ledger.put_piece(mut l: Ledger, data: stellar.xdr.LedgerEntryData, modified: u32) fails { stellar.xdr.Error } {
+  let entry = stellar.xdr.LedgerEntry { last_modified_ledger_seq: modified, data: data.clone(), ext: .V0 }
+  let key = stellar.state.entry_key_bytes(entry)?
+  let bytes: Vec<u8> = []
+  stellar.xdr.LedgerEntryData.write(data, mut bytes)?
+  let name = Name { hash: std.crypto.sha256(key) }
+  let _ = l.pieces.add(name, Row { value: Piece { key, data: bytes }, modified })
+}
+
+/// The kinds of entries that pieces are, by their numbers.
+const DATA: i32 = 6
+const CODE: i32 = 7
+const HASH: u64 = 32
+
+fn Piece.is_code(piece: Piece) -> bool { stellar.xdr.load_i32(piece.key, 0) == CODE }
+
+/// What the code of a contract goes by among contracts: the last thing in its
+/// key.
+fn Piece.code_name(piece: Piece) -> Name { Name { hash: stellar.xdr.load_array32(piece.key, piece.key.len() - HASH) } }
+
+/// The code itself.
+fn Piece.code(piece: Piece) -> [u8] from { piece } fails { stellar.xdr.Error } {
+  let at: u64 = 4
+  stellar.xdr.ContractCodeEntryExt.skip(piece.data, mut at)?
+  stellar.xdr.advance(piece.data, mut at, HASH)?
+  stellar.xdr.take_bytes(piece.data, mut at, std.u32.MAX.to_u64())?
+}
+
+/// If the piece is dropped and not put away when nobody pays for it. How long
+/// it lasts is the last thing in its key.
+fn Piece.is_temporary(piece: Piece) -> bool {
+  !piece.is_code() && stellar.xdr.load_i32(piece.key, piece.key.len() - 4) == 0
+}
+
+/// How large a piece is when it goes over the wire.
+fn Piece.bytes(piece: Piece) -> u64 { piece.data.len() + 8 }
+
+/// The whole entry of a piece.
+fn entry_bytes(row: Row<Piece>) -> Vec<u8> {
+  let out: Vec<u8> = []
+  stellar.xdr.put_u32(mut out, row.modified)
+  out.push_bytes(row.value.data)
+  stellar.xdr.put_i32(mut out, 0)
+  out
+}
+
+/// The key of a piece, taken out of its data.
+fn piece_key(data: [u8]) -> Vec<u8> fails { stellar.xdr.Error } {
+  let at: u64 = 4
+  let key: Vec<u8> = []
+  key.push_bytes(data[..4])
+  if stellar.xdr.load_i32(data, 0) == CODE {
+    stellar.xdr.ContractCodeEntryExt.skip(data, mut at)?
+    key.push_bytes(stellar.xdr.take(data, mut at, HASH)?)
+    return key
+  }
+  stellar.xdr.advance(data, mut at, 4)?
+  let start = at
+  stellar.xdr.ScAddress.skip(data, mut at)?
+  stellar.xdr.ScVal.skip(data, mut at)?
+  stellar.xdr.advance(data, mut at, 4)?
+  key.push_bytes(data[start..at])
+  key
+}
+
+/// Until when a piece is paid for, or zero if it is not there.
+pub fn Ledger.lasts_until(l: Ledger, name: Name) -> u32 {
+  let .Some(at) = l.lives.row_of(name) else { return 0 }
+  if l.lives.rows[at].live { l.lives.rows[at].value.live_until_ledger_seq } else { 0 }
+}
+
+/// If a piece is there and still paid for.
+fn Ledger.lasts(l: Ledger, name: Name) -> bool { l.lasts_until(name) >= l.header.ledger_seq }
+
+/// Where a piece of a contract is.
+@derive(Copy)
+enum Place {
+  Nowhere
+  Paid(u64)
+  Unpaid(u64)
+  /// Put away, because nobody paid for it.
+  Archived(u64)
+}
+
+fn Ledger.place_of(l: Ledger, name: Name, lasting: bool) -> Place {
+  let until = l.lasts_until(name)
+  if until > 0 && l.pieces.row_of(name) is .Some(at) {
+    if until >= l.header.ledger_seq { return .Paid(at) }
+    // something temporary is gone as soon as nobody pays for it
+    return if lasting { .Unpaid(at) } else { .Nowhere }
+  }
+  if lasting && l.archived.row_of(name) is .Some(at) && l.archived.rows[at].live { return .Archived(at) }
+  .Nowhere
+}
+
+/// Pays for a piece until `until`, if nobody did.
+pub fn Ledger.raise(mut l: Ledger, name: Name, until: u32) {
+  if l.lasts_until(name) >= until { return }
+  let .Some(at) = l.lives.open(name, l.header.ledger_seq) else { return }
+  l.lives.rows[at].value.live_until_ledger_seq = until
+}
+
+/// Pays for a piece again that nobody paid for. One that was put away comes
+/// back into the ledger.
+fn Ledger.bring_back(mut l: Ledger, name: Name, place: Place, until: u32) {
+  let .Archived(at) = place else {
+    l.raise(name, until)
+    return
+  }
+  let modified = l.header.ledger_seq
+  let piece = l.archived.rows[at].value.clone()
+  l.archived.remove(at)
+  let _ = l.pieces.add(name, Row { value: piece, modified })
+  let life = stellar.xdr.TtlEntry { key_hash: name.hash, live_until_ledger_seq: until }
+  let _ = l.lives.add(name, Row { value: life, modified })
+}
+
+fn Terms.is_too_large(terms: Terms, piece: Piece) -> bool {
+  let most = if piece.is_code() { terms.settings.code_size } else { terms.settings.entry_size }
+  piece.bytes() > most.to_u64()
+}
+
+/// The kinds of work that an instance without any details counts as, and the
+/// first of those that the details are about.
+const INSTANTIATE: u64 = 11
+const PARSE: u64 = 23
+
+/// How many bytes of the state a piece counts for. The code of a contract also
+/// counts for the memory that it takes up when it runs.
+fn Piece.weight(piece: Piece, memory: Vec<stellar.xdr.ContractCostParamEntry>, version: u32) -> u32 fails { Error } {
+  let bytes = piece.bytes()
+  if version >= 23 && piece.is_code() {
+    try {
+      let at: u64 = 4
+      let ext = stellar.xdr.ContractCodeEntryExt.read(piece.data, mut at)?
+      stellar.xdr.advance(piece.data, mut at, HASH)?
+      bytes += code_memory(ext, stellar.xdr.read_u32(piece.data, mut at)?, memory)
+    } catch { why => fail unreadable(why) }
+  }
+  std.num.min(bytes, std.u32.MAX.to_u64()).to_u32()
+}
+
+fn code_memory(
+  ext: stellar.xdr.ContractCodeEntryExt,
+  length: u32,
+  memory: Vec<stellar.xdr.ContractCostParamEntry>,
+) -> u64 {
+  let .V1(details) = ext else { return needed(memory[INSTANTIATE], length) }
+  let n = details.cost_inputs
+  let counts = [
+    n.n_instructions,
+    n.n_functions,
+    n.n_globals,
+    n.n_table_entries,
+    n.n_types,
+    n.n_data_segments,
+    n.n_elem_segments,
+    n.n_imports,
+    n.n_exports,
+    n.n_data_segment_bytes,
+  ]
+  let sum: u64 = 0
+  for i in 0..counts.len() { sum = std.u64.saturating_add(sum, needed(memory[PARSE + i], counts[i])) }
+  sum
+}
+
+/// The part that grows is given for 128 units of the input.
+priv fn needed(price: stellar.xdr.ContractCostParamEntry, input: u32) -> u64 {
+  let growing = std.u64.saturating_mul(price.linear_term.to_u64(), input.to_u64()) >> 7
+  std.u64.saturating_add(price.const_term.to_u64(), growing)
+}
+
+/// The size of all contracts after the ledger before this one, counted with the
+/// settings of now.
+fn Ledger.size_before(l: Ledger) -> u64 fails { Error } {
+  let .ContractCostParamsMemoryBytes(memory) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
+  let version = std.num.max(l.version(), 23)
+  let sum: u64 = 0
+  for row in l.pieces.rows { if row.live { sum += row.value.weight(memory, version)?.to_u64() } }
+  for (at, note) in l.pieces.touched_in_all() {
+    let row = l.pieces.rows[at]
+    if row.live { sum -= row.value.weight(memory, version)?.to_u64() }
+    if l.pieces.before(note) is .Some(old) { sum += old.value.weight(memory, version)?.to_u64() }
+  }
+  sum
+}
+
+/// Counts in what this ledger did to the contracts.
+fn Ledger.follow_size(mut l: Ledger) fails { Error } {
+  let .ContractCostParamsMemoryBytes(memory) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
+  let version = std.num.max(l.version(), 23)
+  let size = l.size
+  for (at, note) in l.pieces.touched() {
+    let row = l.pieces.rows[at]
+    if row.live { size += row.value.weight(memory, version)?.to_u64() }
+    if l.pieces.before(note) is .Some(old) { size -= old.value.weight(memory, version)?.to_u64() }
+  }
+  l.size = size
+}

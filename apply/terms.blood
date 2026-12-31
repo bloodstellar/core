@@ -1,0 +1,124 @@
+namespace stellar.apply
+
+const INSTRUCTIONS: i64 = 10_000
+const KB: i64 = 1_024
+/// About what the result of any transaction takes up in the archive.
+const RESULT_BYTES: u32 = 300
+/// What it takes to write down how long an entry lasts.
+const LIFE_BYTES: u64 = 48
+/// A kilobyte never costs less than this.
+const LEAST_KEEP: i64 = 1_000
+/// Code is kept for a third of what data costs.
+const CODE_SHARE: i64 = 3
+
+/// What contracts are held to and what they pay. It stays the same for a whole
+/// ledger.
+pub struct Terms {
+  pub settings: Settings
+  /// What it costs to keep a kilobyte, and what to write one.
+  pub keep: i64
+  pub write: i64
+  /// The prices of all kinds of work in their wire form.
+  pub work: Vec<u8>
+  pub memory: Vec<u8>
+}
+
+/// The terms for the contracts of the next ledger, once there are contracts.
+pub fn Ledger.terms(l: Ledger) -> Option<Terms> fails { Error } {
+  if l.version() < CONTRACTS { return .None }
+  let settings = l.all_settings()?
+  let keep = settings.keep()
+  let write = if settings.writes is .Some(later) { later.fee_write1_kb } else { keep }
+  let work = wire(settings.work)
+  let memory = wire(settings.memory)
+  .Some(Terms { settings, keep, write, work, memory })
+}
+
+priv fn wire(prices: Vec<stellar.xdr.ContractCostParamEntry>) -> Vec<u8> {
+  let out: Vec<u8> = []
+  stellar.xdr.put_u32(mut out, prices.len().to_u32())
+  for price in prices { stellar.xdr.ContractCostParamEntry.write(price, mut out) }
+  out
+}
+
+/// The size of the state that the prices go by.
+fn Settings.average(s: Settings) -> u64 {
+  let sum: u64 = 0
+  for size in s.sizes { sum += size }
+  sum / s.sizes.len()
+}
+
+/// What a kilobyte costs, which rises with the size of the state.
+fn Settings.keep(s: Settings) -> i64 {
+  let size = s.average().to_i64()
+  let low = s.storage.rent_fee1_kb_soroban_state_size_low
+  let high = s.storage.rent_fee1_kb_soroban_state_size_high
+  let target = std.num.max(s.storage.soroban_state_target_size_bytes, 1)
+  let steep = high.saturating_sub(low)
+  if steep < 0 { steep = MOST }
+  let price = if size < target {
+    (share(steep, size, target, true) ?? MOST).saturating_add(low)
+  } else {
+    let growth = s.storage.soroban_state_rent_fee_growth_factor.to_u64()
+    high.saturating_add(times(steep, size - target).scaled(growth).over(target, true) ?? MOST)
+  }
+  std.num.max(price, LEAST_KEEP)
+}
+
+/// The price of something that is sold in lots of `lot`.
+fn charge(amount: u64, price: i64, lot: i64) -> i64 {
+  let whole = amount.to_i64().saturating_mul(price)
+  whole / lot + (if whole % lot > 0 { 1 } else { 0 })
+}
+
+/// What a transaction pays for all that it may use, whether it does or not.
+pub fn Terms.fixed_fee(terms: Terms, tx: Tx, version: u32) -> i64 {
+  let .V1(data) = tx.body.ext else { return 0 }
+  let s = terms.settings
+  let asked = data.resources
+  let writes = asked.footprint.read_write.len()
+  let reads = if version >= 23 { tx.disk_reads() } else { asked.footprint.read_only.len() + writes }
+  let parts = [
+    charge(asked.instructions.to_u64(), s.compute.fee_rate_per_instructions_increment, INSTRUCTIONS),
+    charge(reads, s.storage.fee_disk_read_ledger_entry, 1),
+    charge(writes, s.storage.fee_write_ledger_entry, 1),
+    charge(asked.disk_read_bytes.to_u64(), s.storage.fee_disk_read1_kb, KB),
+    charge(asked.write_bytes.to_u64(), terms.write, KB),
+    charge((tx.size + RESULT_BYTES).to_u64(), s.history.fee_historical1_kb, KB),
+    charge(tx.size.to_u64(), s.bandwidth.fee_tx_size1_kb, KB),
+  ]
+  let sum: i64 = 0
+  for part in parts { sum = sum.saturating_add(part) }
+  sum
+}
+
+/// What the events and the answer of a contract cost.
+pub fn Terms.event_fee(terms: Terms, bytes: u64) -> i64 { charge(bytes, terms.settings.events.fee_contract_events1_kb, KB) }
+
+/// The rent for entries that are paid for until later than before.
+@derive(Copy)
+struct Rent {
+  sum: i64 = 0
+  entries: u64 = 0
+}
+
+/// Adds an entry of `size` bytes that lasts for `ledgers` more.
+fn Rent.add(mut r: Rent, terms: Terms, piece: Piece, ledgers: u32, version: u32) fails { Error } {
+  let archival = terms.settings.archival
+  let rate = if piece.is_temporary() { archival.temp_rent_rate_denominator } else { archival.persistent_rent_rate_denominator }
+  let bytes = piece.weight(terms.settings.memory, version)?.to_i64()
+  let whole = bytes.saturating_mul(terms.keep).saturating_mul(ledgers.to_i64())
+  let fee = charge(whole.to_u64(), 1, KB.saturating_mul(rate))
+  if version >= 23 && piece.is_code() {
+    // versions before 26 forgot to round up
+    fee = if version < 26 { fee / CODE_SHARE } else { charge(fee.to_u64(), 1, CODE_SHARE) }
+  }
+  r.sum = r.sum.saturating_add(fee)
+  r.entries += 1
+}
+
+fn Rent.total(r: Rent, terms: Terms) -> i64 {
+  r.sum
+    .saturating_add(charge(r.entries, terms.settings.storage.fee_write_ledger_entry, 1))
+    .saturating_add(charge(r.entries * LIFE_BYTES, terms.write, KB))
+}

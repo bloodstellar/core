@@ -1,0 +1,130 @@
+namespace stellar.scp
+
+/// What a node knows about a value, from worst to best.
+@derive(Copy, Eq, Ord, Show)
+pub enum Validity {
+  Invalid
+  /// Belongs to a ledger that the node is not working on, so it cannot tell.
+  /// From then on the node follows the slot without saying anything.
+  Unchecked
+  /// Right as far as it can be read, but its transactions are missing or wrong.
+  /// The node may prepare such a value, never commit to it.
+  Incomplete
+  Valid
+}
+
+/// The two clocks of a slot. Each one is either stopped or runs out once.
+@derive(Copy, Eq, Show)
+pub enum Timer { Nomination, Ballot }
+
+/// Steps of the protocol that a program may want to know about.
+@derive(Eq)
+pub enum Event {
+  /// The node votes to nominate this value.
+  Nominating(Vec<u8>)
+  /// Nomination led to this value, so far.
+  Candidate(Vec<u8>)
+  BallotStarted(stellar.xdr.ScpBallot)
+  AcceptedPrepared(stellar.xdr.ScpBallot)
+  ConfirmedPrepared(stellar.xdr.ScpBallot)
+  AcceptedCommit(stellar.xdr.ScpBallot)
+  /// A quorum works on this ballot or a later one.
+  HeardFromQuorum(stellar.xdr.ScpBallot)
+  /// The node cannot commit to this value before it has its transactions.
+  Waiting(Vec<u8>)
+  /// The node stopped waiting for transactions and moved to another value.
+  GaveUp
+  /// The slot is decided. Comes once.
+  Externalized(Vec<u8>)
+}
+
+/// The program around the protocol. It knows what values mean, reaches the other
+/// nodes and has a clock.
+pub trait Driver {
+  /// The quorum set with this hash, if the node has it.
+  fn quorum_set(d: Self, hash: [u8; 32]) -> Option<view stellar.xdr.ScpQuorumSet> from { d }
+
+  fn validate(d: Self, slot: u64, value: Vec<u8>, nomination: bool) -> Validity
+
+  /// What the node would nominate instead of a value that it refuses.
+  fn repair(_d: Self, _slot: u64, _value: Vec<u8>) -> Option<Vec<u8>> { .None }
+
+  /// One value made of all candidates. The same candidates must give the same
+  /// value on every node.
+  fn combine(d: Self, slot: u64, candidates: Vec<Vec<u8>>) -> Vec<u8>
+
+  /// What to move to when the node has waited too long for the transactions of
+  /// an `Incomplete` value. `.None` to keep waiting.
+  fn give_up(_d: Self, _slot: u64, _value: Vec<u8>) -> Option<Vec<u8>> { .None }
+
+  /// The value without its upgrades, if it has any.
+  fn without_upgrades(_d: Self, _value: Vec<u8>) -> Option<Vec<u8>> { .None }
+
+  /// After how many rounds the node stops nominating upgrades.
+  fn upgrade_rounds(_d: Self) -> u32 { std.u32.MAX }
+
+  /// How long a round lasts, in milliseconds. Long enough for a quorum to
+  /// exchange four messages.
+  fn timeout(_d: Self, round: u32, _timer: Timer) -> u64 { std.num.min(round, 1800).to_u64() * 1000 }
+
+  /// How often a node may lead the nomination, where `std.u64.MAX` is always.
+  /// `own` marks the node itself, which `set` leaves out.
+  fn weight(_d: Self, node: stellar.xdr.PublicKey, set: stellar.xdr.ScpQuorumSet, own: bool) -> u64 {
+    if own { std.u64.MAX } else { weight(node, set) }
+  }
+
+  /// The number that decides whether a node may lead a round, or with `priority`
+  /// which of them does.
+  fn node_draw(_d: Self, slot: u64, previous: Vec<u8>, priority: bool, round: u32, node: stellar.xdr.PublicKey) -> u64 {
+    node_draw(slot, previous, priority, round, node)
+  }
+
+  /// The number that decides which value of a leader is taken first.
+  fn value_draw(_d: Self, slot: u64, previous: Vec<u8>, round: u32, value: Vec<u8>) -> u64 {
+    value_draw(slot, previous, round, value)
+  }
+
+  fn sign(d: Self, statement: stellar.xdr.ScpStatement) -> Vec<u8>
+
+  /// Sends a message of this node to the others.
+  fn emit(mut d: Self, envelope: stellar.xdr.ScpEnvelope)
+
+  /// Starts a clock again with this many milliseconds, or stops it.
+  /// `Slot.run_out` has to be called when it runs out.
+  fn set_timer(mut d: Self, slot: u64, timer: Timer, after: Option<u64>)
+
+  fn notice(mut _d: Self, _slot: u64, _event: Event) {}
+}
+
+pub fn node_draw(slot: u64, previous: Vec<u8>, priority: bool, round: u32, node: stellar.xdr.PublicKey) -> u64 {
+  let bytes = opening(slot, previous, if priority { 2 } else { 1 }, round)
+  stellar.xdr.PublicKey.write(node, mut bytes)
+  first_word(bytes)
+}
+
+pub fn value_draw(slot: u64, previous: Vec<u8>, round: u32, value: Vec<u8>) -> u64 {
+  let bytes = opening(slot, previous, 3, round)
+  push_padded(mut bytes, value)
+  first_word(bytes)
+}
+
+// `purpose` keeps the numbers of the three draws apart
+fn opening(slot: u64, previous: Vec<u8>, purpose: u32, round: u32) -> Vec<u8> {
+  let bytes = Vec.with_capacity_u8(previous.len() + 64)
+  bytes.push_u64_be(slot)
+  push_padded(mut bytes, previous)
+  bytes.push_u32_be(purpose)
+  bytes.push_u32_be(round)
+  bytes
+}
+
+fn push_padded(mut bytes: Vec<u8>, content: Vec<u8>) {
+  bytes.push_u32_be(content.len().to_u32())
+  bytes.push_bytes(content)
+  while bytes.len() % 4 != 0 { bytes.push(0) }
+}
+
+fn first_word(bytes: Vec<u8>) -> u64 {
+  let hash = std.crypto.sha256(bytes)
+  std.bytes.load_u64_be(hash, 0)
+}

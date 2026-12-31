@@ -1,0 +1,147 @@
+namespace stellar.apply
+
+// nobody can set more aside for what a contract uses
+const MOST_RESOURCES: i64 = 1 << 50
+// in milliseconds, until version 23 let the validators decide
+const PLANNED_TIME: u32 = 5_000
+
+/// What the network answers to a transaction that it does not take into the next ledger, or
+/// nothing if it takes it. It looks closer here than when a transaction runs, so that nobody
+/// pays for what cannot work. `clock` says what time it is, in seconds since 1970.
+pub fn Ledger.refusal(mut l: Ledger, tx: Tx, clock: u64) -> Option<stellar.xdr.TransactionResult> fails { Error } {
+  let version = l.version()
+  // the last ledger may have ended with a vote about what is frozen
+  l.load_frozen()?
+  let resources = tx.resource_fee()
+  if tx.runs_contract() && version < CONTRACTS { return refused(.TxNotSupported, 0) }
+  // the contracts of version 21 are those that read everything from before
+  if tx.known_since() > std.num.max(version, 21) || tx.too_deep(version) { return refused(.TxMalformed, 0) }
+  let is_priced = !tx.runs_contract() || (tx.body.ext is .V1(_) && resources >= 0 && resources <= MOST_RESOURCES)
+  if !is_priced || tx.offer() < resources { return refused(.TxMalformed, 0) }
+  let count = tx.body.operations.len() + (if tx.bump is .Some(_) { 1u64 } else { 0 })
+  // what it would cost if nobody else wanted to get in
+  let fee = resources.saturating_add(l.least_fee(count))
+  if tx.bump is .Some(bump) && l.payer_refusal(tx, bump, count, fee)? is .Some(why) { return .Some(why) }
+  let terms = if tx.runs_contract() { l.terms()? } else { Option<Terms>.None }
+  let signatures = Signatures.new(version, tx.signed, tx.signatures.clone())
+  signatures.limited = true
+  let verdict = if l.check(tx, terms, l.next_moment(clock)?, mut signatures)? is .Some(refusal) {
+    Option.Some(refusal.why.clone())
+  } else {
+    l.first_objection(tx, terms, mut signatures)
+  }
+  if verdict is .Some(why) { return .Some(tx.wrapped(why, fee, 0, false)) }
+  if version < 25 && tx.runs_contract() && tx.hides_receiver() { return refused(.TxSorobanInvalid, 0) }
+  .None
+}
+
+priv fn refused(why: stellar.xdr.TransactionResultResult, fee: i64) -> Option<stellar.xdr.TransactionResult> {
+  .Some(stellar.xdr.TransactionResult { fee_charged: fee, result: why.clone(), ext: .V0 })
+}
+
+/// The next ledger, which may take twice as long as planned.
+priv fn Ledger.next_moment(l: Ledger, clock: u64) -> Moment fails { Error } {
+  let last = l.header.scp_value.close_time
+  let planned = PLANNED_TIME
+  if l.version() >= 23 && l.setting(.ScpTiming)? is .ScpTiming(pace) { planned = pace.ledger_target_close_time_milliseconds }
+  let ahead = (2 * planned.to_u64() + 999) / 1000
+  Moment { ledger: l.header.ledger_seq + 1, soonest: last, latest: std.num.max(clock, last) + ahead, untouched: true }
+}
+
+/// All that whoever pays offers at most.
+priv fn Tx.offer(tx: Tx) -> i64 { if tx.bump is .Some(bump) { bump.fee } else { tx.body.fee.to_i64() } }
+
+priv fn Ledger.least_fee(l: Ledger, count: u64) -> i64 {
+  l.header.base_fee.to_i64().saturating_mul(std.num.max(count, 1).to_i64())
+}
+
+/// What someone who pays for the transaction of someone else is refused with. They have to offer
+/// at least as much for each operation as was offered before.
+priv fn Ledger.payer_refusal(
+  mut l: Ledger,
+  tx: Tx,
+  bump: Bump,
+  count: u64,
+  fee: i64,
+) -> Option<stellar.xdr.TransactionResult> fails { Error } {
+  let version = l.version()
+  if version < 13 { return refused(.TxNotSupported, fee) }
+  let offered = bump.fee - tx.resource_fee()
+  let least = l.least_fee(count)
+  if offered < least { return refused(.TxInsufficientFee, fee) }
+  let before = tx.body.fee.to_i64() - tx.resource_fee()
+  if before >= 0 {
+    let alone = l.least_fee(count - 1)
+    if times(offered, alone) < times(before, least) {
+      return refused(.TxInsufficientFee, times(before, least).over(alone, true) ?? std.i64.MAX)
+    }
+  } else if version < 23 {
+    let results = [no_result(op.body) for op in tx.body.operations]
+    // the network does not say what is wrong inside
+    return .Some(tx.wrapped(.TxSuccess(results), fee, 0, false))
+  }
+  let .Some(at) = l.accounts.find(bump.source) else { return refused(.TxNoAccount, fee) }
+  let payer = l.accounts.rows[at].value
+  let signatures = Signatures.new(version, tx.hash, bump.signatures.clone())
+  signatures.limited = true
+  if !signatures.weigh(payer.all_signers(), payer.thresholds[LOW].to_i32()) { return refused(.TxBadAuth, fee) }
+  let spendable = l.spendable(payer) catch { _ => fail .Broken("an account has an impossible reserve") }
+  if spendable < bump.fee { return refused(.TxInsufficientBalance, fee) }
+  if l.frozen_accounts.contains(bump.source) && !l.unfrozen.contains(Name { hash: tx.hash }) {
+    return refused(.TxFrozenKeyAccessed, fee)
+  }
+  if !signatures.all_used() { return refused(.TxBadAuthExtra, fee) }
+  .None
+}
+
+/// Looks at one operation after the other, up to the first that cannot work whatever happens
+/// until then.
+priv fn Ledger.first_objection(
+  mut l: Ledger,
+  tx: Tx,
+  terms: Option<Terms>,
+  mut signatures: Signatures,
+) -> Option<stellar.xdr.InnerTransactionResultResult> {
+  let results = [no_result(op.body) for op in tx.body.operations]
+  for index in 0..results.len() {
+    let body = tx.body.operations[index].body
+    let why: Option<stellar.xdr.OperationResult> = if !l.supports(body) {
+      .Some(.OpNotSupported)
+    } else if l.unsigned(tx, index, mut signatures) is .Some(answer) {
+      .Some(answer.clone())
+    } else if is_contract(body) {
+      if terms is .Some(own) && tx.fits(own) { .None } else { .Some(malformed(body)) }
+    } else if l.objection(tx.call(index), body) is .Some(answer) {
+      .Some(.OpInner(answer.clone()))
+    } else if l.version() < 29 && plan_of(body) is .Some(plan) && plan.is_gift(l.version()) {
+      .Some(.OpInner(plan.result(.Malformed)))
+    } else {
+      .None
+    }
+    if why is .Some(answer) {
+      results[index] = answer.clone()
+      return .Some(.TxFailed(results))
+    }
+  }
+  if signatures.all_used() { .None } else { .Some(.TxBadAuthExtra) }
+}
+
+/// Before version 29 rounding could let the last units of an offer go for nothing. Offers that
+/// end like that are not let in, although a ledger that has them takes them.
+priv fn Plan.is_gift(plan: Plan, version: u32) -> bool {
+  if plan.amount == 0 { return false }
+  let .Some(whole) = (try plan.worth(version)).ok() else { return false }
+  clears_for_nothing(plan.price, whole.wheat) || clears_for_nothing(plan.price, whole.wheat - 1)
+}
+
+/// If an offer of so little can be taken whole at a price that is off, while one unit less cannot.
+pub fn clears_for_nothing(price: stellar.xdr.Price, amount: i64) -> bool {
+  if price.n <= price.d || amount < 1 || amount > 100 { return false }
+  let is_exact = amount * price.n.to_i64() % price.d.to_i64() == 0
+  !is_exact && is_close(price, amount) && !is_close(price, amount - 1)
+}
+
+priv fn is_close(price: stellar.xdr.Price, amount: i64) -> bool {
+  let worth = amount * price.n.to_i64()
+  amount > 0 && 100 * (worth % price.d.to_i64()) <= worth
+}

@@ -1,0 +1,74 @@
+namespace town
+
+const ASKED_DAYS: u64 = 8
+// a node looks at its own clock, which is somewhere between the start of 1970 and this
+const LATEST_CLOCK: u64 = 1_900_000_000
+
+/// What a live node is asked after the last ledger, one transaction for each line, and what it
+/// should answer: the result with which it refuses, or `-` if it takes the transaction. First
+/// comes all that it should refuse, then at most one for each account, so that nobody stands in
+/// the way of anyone else.
+fn Town.ask(mut t: Town) -> Vec<u8> needs { stellar.apply.Rehearsals } fails { Problem } {
+  let refused = ""
+  let taken = ""
+  let turns: Set<stellar.xdr.PublicKey> = Set.new()
+  t.asking = true
+  for _ in 0..ASKED_DAYS {
+    let day = t.day()?
+    let someone = t.resident()
+    if t.chance(40) && !t.is_broke(someone) { day.classic.push(t.deep_letter(someone)?) }
+    for envelopes in [day.classic, day.calls] {
+      for made in envelopes {
+        let envelope = if t.ledger.version() >= 13 && t.chance(10) { in_old_form(made) ?? made.clone() } else { made.clone() }
+        let current = if t.ledger.version() >= 13 { stellar.tx.modern(envelope) } else { envelope.clone() }
+        let tx = stellar.apply.Tx.of(t.network, current) catch { why => fail unwritable(why) }
+        let answer = t.answer(tx, 0)?
+        if t.answer(tx, LATEST_CLOCK)? != answer { continue }
+        let bytes: Vec<u8> = []
+        stellar.xdr.TransactionEnvelope.write(envelope, mut bytes) catch { why => fail unwritable(why) }
+        let line = "${std.enc.base64_str(bytes, .Standard)} $answer\n"
+        if answer != "-" {
+          refused.push(line)
+          continue
+        }
+        if turns.contains(tx.source()) || turns.contains(tx.payer()) { continue }
+        let _ = turns.insert(tx.source())
+        let _ = turns.insert(tx.payer())
+        taken.push(line)
+      }
+    }
+  }
+  refused.push(taken)
+  std.bytes.of_str(refused)
+}
+
+fn Town.answer(mut t: Town, tx: stellar.apply.Tx, clock: u64) -> str fails { Problem } {
+  let .Some(result) = t.ledger.refusal(tx, clock) catch { why => fail broken(why) } else { return "-" }
+  let bytes: Vec<u8> = []
+  stellar.xdr.TransactionResult.write(result, mut bytes) catch { why => fail unwritable(why) }
+  std.enc.base64_str(bytes, .Standard)
+}
+
+/// The same transaction in the oldest envelope, if that can hold it. Nobody has to sign again.
+fn in_old_form(envelope: stellar.xdr.TransactionEnvelope) -> Option<stellar.xdr.TransactionEnvelope> {
+  let .Tx(e) = envelope else { return .None }
+  let .Ed25519(source) = e.tx.source_account else { return .None }
+  let bounds: Option<stellar.xdr.TimeBounds> = match e.tx.cond {
+    .None => .None,
+    .Time(times) => .Some(times),
+    .V2(_) => return .None,
+  }
+  if !(e.tx.ext is .V0) { return .None }
+  .Some(.TxV0(stellar.xdr.TransactionV0Envelope {
+    tx: stellar.xdr.TransactionV0 {
+      source_account_ed25519: source,
+      fee: e.tx.fee,
+      seq_num: e.tx.seq_num,
+      time_bounds: bounds,
+      memo: e.tx.memo.clone(),
+      operations: e.tx.operations.clone(),
+      ext: .V0,
+    },
+    signatures: e.signatures.clone(),
+  }))
+}

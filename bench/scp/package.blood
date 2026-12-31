@@ -1,0 +1,5 @@
+Package {
+  name: "scp_bench"
+  entry: "scp_bench.main"
+  deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.scp" }]
+}

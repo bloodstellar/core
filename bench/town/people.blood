@@ -1,0 +1,196 @@
+namespace town
+
+/// Number zero has everything at first, and some of the others give out assets.
+const PEOPLE: u64 = 40
+const ISSUERS: u64 = 6
+/// How many at the end of the list want more than there is room for, in a crowded town.
+const HOARDERS: u64 = 5
+const COIN: i64 = 10_000_000
+/// How many secrets there are whose hash can sign for someone.
+const RIDDLES: u64 = 6
+
+@derive(Copy)
+struct Person {
+  key: stellar.tx.Key
+  public: [u8; 32]
+}
+
+fn everyone(network: [u8; 32]) -> Vec<Person> {
+  let people: Vec<Person> = []
+  for n in 0..PEOPLE {
+    let key = stellar.tx.Key { secret: if n == 0 { network } else { std.crypto.sha256("someone, number $n") } }
+    people.push(Person { key, public: key.public() })
+  }
+  people
+}
+
+/// The assets of the town, lumens first.
+fn assets(people: Vec<Person>) -> Vec<stellar.xdr.Asset> {
+  let by = [stellar.xdr.PublicKey.PublicKeyTypeEd25519(people[n].public) for n in 0..ISSUERS + 1]
+  [
+    .Native,
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: ['U', 'S', 'D', 0], issuer: by[1] }),
+    .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: ['B', 'R', 'E', 'A', 'D', 0, 0, 0, 0, 0, 0, 0], issuer: by[2] }),
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: ['E', 'U', 'R', 'O'], issuer: by[3] }),
+    .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: ['T', 'w', 'e', 'l', 'v', 'e', 'L', 'e', 't', 't', 'e', 'r'], issuer: by[4] }),
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: ['X', 0, 0, 0], issuer: by[5] }),
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: ['G', 'O', 'N', 'E'], issuer: by[6] }),
+  ]
+}
+
+fn riddle(n: u64) -> [u8; 32] { std.crypto.sha256("a riddle, number $n") }
+
+fn Town.id(t: Town, n: u64) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519(t.people[n].public) }
+
+fn Town.number_of(t: Town, id: stellar.xdr.PublicKey) -> Option<u64> {
+  let .PublicKeyTypeEd25519(public) = id
+  for n in 0..t.people.len() { if t.people[n].public == public { return .Some(n) } }
+  .None
+}
+
+/// A number below `n`.
+fn Town.below(mut t: Town, n: u64) -> u64 { t.luck.below(std.num.max(n, 1)) }
+
+fn Town.chance(mut t: Town, percent: u64) -> bool { t.luck.below(100) < percent }
+
+fn Town.anyone(mut t: Town) -> stellar.xdr.PublicKey {
+  let n = t.below(PEOPLE)
+  t.id(n)
+}
+
+fn Town.muxed(mut t: Town, id: stellar.xdr.PublicKey) -> stellar.xdr.MuxedAccount {
+  let .PublicKeyTypeEd25519(ed25519) = id
+  let odds: u64 = if t.ledger.version() >= 13 { 30 } else { 1 }
+  if t.below(300) < odds { return .MuxedEd25519(stellar.xdr.MuxedAccountMed25519 { id: t.below(1000), ed25519 }) }
+  .Ed25519(ed25519)
+}
+
+/// Someone who has to sign, and how far their word has to go.
+@derive(Copy)
+struct Need {
+  who: stellar.xdr.PublicKey
+  level: u64
+}
+
+/// Whoever a transaction runs for, and what each has to sign for.
+fn needs_of(tx: stellar.xdr.Transaction) -> Vec<Need> {
+  let source = account_of(tx.source_account)
+  let needs = [Need { who: source, level: 1 }]
+  for op in tx.operations {
+    let who = if op.source_account is .Some(own) { account_of(own) } else { source }
+    let level = stellar.apply.threshold(op.body)
+    let known = false
+    for i in 0..needs.len() {
+      if needs[i].who != who { continue }
+      needs[i].level = std.num.max(needs[i].level, level)
+      known = true
+    }
+    if !known { needs.push(Need { who, level }) }
+  }
+  needs
+}
+
+fn account_of(account: stellar.xdr.MuxedAccount) -> stellar.xdr.PublicKey {
+  match account {
+    .Ed25519(key) => .PublicKeyTypeEd25519(key),
+    .MuxedEd25519(m) => .PublicKeyTypeEd25519(m.ed25519),
+  }
+}
+
+/// The keys of those who sign for an account until their word goes far enough.
+fn Town.signers_for(mut t: Town, need: Need) -> Vec<stellar.xdr.SignerKey> {
+  let .PublicKeyTypeEd25519(own) = need.who
+  let .Some(at) = t.ledger.accounts.find(need.who) else { return [.Ed25519(own)] }
+  let account = t.ledger.accounts.rows[at].value.clone()
+  let needed = account.thresholds[need.level].to_i32()
+  let signers = account.all_signers()
+  // mostly the account itself, but anyone who can do it will do
+  if t.chance(50) { t.luck.shuffle(mut signers) }
+  let chosen: Vec<stellar.xdr.SignerKey> = []
+  let weight: i32 = 0
+  for signer in signers {
+    if signer.key is .PreAuthTx(_) { continue }
+    chosen.push(signer.key.clone())
+    // before version 10 more than half of what fits into 32 bits counted as less than nothing
+    let own = if t.ledger.version() >= 10 { std.num.min(signer.weight, 255) } else { signer.weight }
+    weight = weight.wrapping_add(own.to_i32())
+    if weight >= needed { break }
+  }
+  chosen
+}
+
+/// The signature that belongs to a key, or nothing if nobody in the town can make it.
+fn Town.signature(t: Town, key: stellar.xdr.SignerKey, hash: [u8; 32]) -> Option<stellar.xdr.DecoratedSignature> {
+  match key {
+    .Ed25519(public) => .Some(t.holder(public)?.sign(hash)),
+    .HashX(riddled) => {
+      for n in 0..RIDDLES {
+        let answer = riddle(n)
+        if std.crypto.sha256(answer) == riddled { return .Some(stellar.xdr.DecoratedSignature { hint: last_four(riddled), signature: answer.to_vec() }) }
+      }
+      .None
+    },
+    .Ed25519SignedPayload(p) => {
+      let (a, b) = (last_four(p.ed25519), last_four(p.payload))
+      let signature = std.crypto.ed25519_sign_bytes(t.holder(p.ed25519)?.secret, p.payload).to_vec()
+      .Some(stellar.xdr.DecoratedSignature { hint: [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]], signature })
+    },
+    .PreAuthTx(_) => .None,
+  }
+}
+
+fn Town.holder(t: Town, public: [u8; 32]) -> Option<stellar.tx.Key> {
+  let n = t.number_of(.PublicKeyTypeEd25519(public))?
+  .Some(t.people[n].key)
+}
+
+/// The last four bytes, or all there are and zeros after them.
+fn last_four(bytes: [u8]) -> [u8; 4] {
+  let last: [u8; 4] = [0; 4]
+  let from = if bytes.len > 4 { bytes.len - 4 } else { 0 }
+  for i in from..bytes.len { last[i - from] = bytes[i] }
+  last
+}
+
+/// Whose signatures it takes for everyone in `needs`.
+fn Town.signing(mut t: Town, needs: Vec<Need>, extra: Vec<stellar.xdr.SignerKey>) -> Vec<stellar.xdr.SignerKey> {
+  let keys: Vec<stellar.xdr.SignerKey> = []
+  for need in needs {
+    for key in t.signers_for(need) { if !keys.contains(key) { keys.push(key.clone()) } }
+  }
+  for key in extra { if !keys.contains(key) { keys.push(key.clone()) } }
+  keys
+}
+
+/// Signs for everyone in `needs`.
+fn Town.sign_well(mut t: Town, hash: [u8; 32], needs: Vec<Need>, extra: Vec<stellar.xdr.SignerKey>) -> Vec<stellar.xdr.DecoratedSignature> {
+  let signatures: Vec<stellar.xdr.DecoratedSignature> = []
+  for key in t.signing(needs, extra) { if t.signature(key, hash) is .Some(signature) { signatures.push(signature) } }
+  signatures
+}
+
+/// Signs for everyone in `needs`, and now and then not quite as it should be.
+fn Town.sign(mut t: Town, hash: [u8; 32], needs: Vec<Need>, extra: Vec<stellar.xdr.SignerKey>) -> Vec<stellar.xdr.DecoratedSignature> {
+  let signatures = t.sign_well(hash, needs, extra)
+  let slip = t.below(200)
+  if slip == 0 { let _ = signatures.try_pop() }
+  if slip == 1 {
+    let n = t.below(PEOPLE)
+    signatures.push(t.people[n].key.sign(hash))
+  }
+  if slip == 2 && !signatures.is_empty() && signatures[0].signature.len() == 64 { signatures[0].signature[10] = signatures[0].signature[10] ^ 1 }
+  if slip == 3 && !signatures.is_empty() { signatures.push(signatures[0].clone()) }
+  // a hint that leads to nobody, or an answer to a riddle that is none
+  if slip == 4 && !signatures.is_empty() {
+    let n = t.below(signatures.len())
+    signatures[n].hint[t.below(4)] ^= 1
+  }
+  for i in 0..signatures.len() {
+    if signatures[i].signature.len() == 64 || !t.chance(6) { continue }
+    if t.chance(50) { signatures[i].signature[0] ^= 1 } else { signatures[i].hint[0] ^= 1 }
+  }
+  if signatures.len() > 1 && t.chance(50) { t.luck.shuffle(mut signatures) }
+  // no envelope has room for more
+  while signatures.len() > 20 { let _ = signatures.try_pop() }
+  signatures
+}

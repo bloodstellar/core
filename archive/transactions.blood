@@ -1,0 +1,72 @@
+namespace stellar.archive
+
+/// The hash of a stored transaction set, the way stellar-core names it in the
+/// header. A generalized set hashes as its own XDR; a classic one hashes the
+/// previous-ledger hash followed by each transaction in stored order.
+pub fn tx_set_hash(entry: stellar.xdr.TransactionHistoryEntry) -> [u8; 32] fails { stellar.xdr.Error } {
+  match entry.ext {
+    .V1(generalized) => {
+      let bytes = Vec.new<u8>()
+      stellar.xdr.GeneralizedTransactionSet.write(generalized, mut bytes)?
+      std.crypto.sha256(bytes)
+    },
+    .V0 => {
+      let bytes = Vec.new<u8>()
+      bytes.push_bytes(entry.tx_set.previous_ledger_hash)
+      for tx in entry.tx_set.txs { stellar.xdr.TransactionEnvelope.write(tx, mut bytes)? }
+      std.crypto.sha256(bytes)
+    },
+  }
+}
+
+/// Reads a stream of record-marked TransactionHistoryEntry and checks that each
+/// ledger's transaction set hashes to what its header named.
+pub fn check_transactions(raw: [u8], mut chain: Chain) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    let _marker = stellar.xdr.read_u32(raw, mut at)?
+    let entry = stellar.xdr.TransactionHistoryEntry.read(raw, mut at)?
+    let computed = tx_set_hash(entry)?
+    match promised(chain, entry.ledger_seq) {
+      .Some(expect) => {
+        if computed == expect.tx_set_hash {
+          chain.tx_ok += 1
+        } else {
+          chain.tx_bad += 1
+          note(mut chain, "ledger ${entry.ledger_seq}: the transaction set does not hash to what the header named")
+        }
+      },
+      .None => {
+        chain.orphans += 1
+        note(mut chain, "ledger ${entry.ledger_seq}: a transaction set with no header")
+      },
+    }
+  }
+}
+
+/// Reads a stream of record-marked TransactionHistoryResultEntry and checks that
+/// each ledger's results hash to what its header named.
+pub fn check_results(raw: [u8], mut chain: Chain) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    let _marker = stellar.xdr.read_u32(raw, mut at)?
+    let entry = stellar.xdr.TransactionHistoryResultEntry.read(raw, mut at)?
+    let bytes = Vec.new<u8>()
+    stellar.xdr.TransactionResultSet.write(entry.tx_result_set, mut bytes)?
+    let computed = std.crypto.sha256(bytes)
+    match promised(chain, entry.ledger_seq) {
+      .Some(expect) => {
+        if computed == expect.tx_result_hash {
+          chain.res_ok += 1
+        } else {
+          chain.res_bad += 1
+          note(mut chain, "ledger ${entry.ledger_seq}: the results do not hash to what the header named")
+        }
+      },
+      .None => {
+        chain.orphans += 1
+        note(mut chain, "ledger ${entry.ledger_seq}: results with no header")
+      },
+    }
+  }
+}

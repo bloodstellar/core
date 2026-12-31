@@ -1,0 +1,73 @@
+namespace stellar.apply
+
+const WEEK: u64 = 604800
+/// The first of July 2014.
+const FIRST_INFLATION: u64 = 1404172800
+const TRILLION: i64 = 1000000000000
+const WEEKLY_RATE: i64 = 190721000
+/// A twentieth of a percent of all votes, in trillionths.
+const LEAST_SHARE: i64 = 500000000
+const MOST_WINNERS: u64 = 2000
+/// An account with less than this has no vote.
+const LEAST_VOTE: i64 = 1000000000
+
+@derive(Copy)
+struct Winner {
+  id: stellar.xdr.PublicKey
+  votes: i64
+}
+
+/// The accounts that the others chose to get the inflation, most votes first.
+priv fn Ledger.winners(l: Ledger, least: i64) -> Vec<Winner> {
+  let votes: Map<stellar.xdr.PublicKey, i64> = Map.new()
+  for row in l.accounts.rows {
+    if !row.live || row.value.balance < LEAST_VOTE { continue }
+    let .Some(id) = row.value.inflation_dest else { continue }
+    let balance = row.value.balance
+    let _ = votes.update_or_insert(id, { => balance }, { sum => sum += balance })
+  }
+  let winners: Vec<Winner> = []
+  for (id, sum) in votes.entries() {
+    if sum >= least { winners.push(Winner { id, votes: sum }) }
+  }
+  winners.sort_by({ a, b =>
+    if a.votes != b.votes { b.votes.cmp(a.votes) } else { letters(b.id).cmp(letters(a.id)) }
+  })
+  winners.truncate(MOST_WINNERS)
+  winners
+}
+
+// the text of an address, whose letters sort differently from its bytes
+fn letters(id: stellar.xdr.PublicKey) -> str {
+  let .PublicKeyTypeEd25519(key) = id
+  stellar.strkey.show(.Account(key))
+}
+
+pub fn Ledger.inflate(mut l: Ledger) -> stellar.xdr.InflationResult fails { Stop } {
+  let version = l.version()
+  let due = FIRST_INFLATION + l.header.inflation_seq.to_u64() * WEEK
+  if l.header.scp_value.close_time < due { fail .Refused(.Inflation(.NotTime)) }
+  let total = l.header.total_coins
+  let created = exact(share(total, WEEKLY_RATE, TRILLION, false))?
+  let pot = created + l.header.fee_pool
+  let winners = l.winners(exact(share(total, LEAST_SHARE, TRILLION, false))?)
+  l.header.fee_pool = 0
+  l.header.inflation_seq += 1
+  let left = pot
+  let payouts: Vec<stellar.xdr.InflationPayout> = []
+  for winner in winners {
+    let amount = exact(share(pot, winner.votes, total, false))?
+    if version >= 10 && l.accounts.find(winner.id) is .Some(at) {
+      amount = std.num.min(l.room(.Native(at))?, amount)
+    }
+    if amount == 0 { continue }
+    let .Some(at) = l.open_account(winner.id) else { continue }
+    left -= amount
+    if version < 8 { l.header.total_coins += amount }
+    if !l.move_balance(.Native(at), amount)? { fail .Broken("inflation does not fit into an account") }
+    payouts.push(stellar.xdr.InflationPayout { destination: winner.id, amount })
+  }
+  l.header.fee_pool += left
+  if version >= 8 { l.header.total_coins += created }
+  .Success(payouts)
+}

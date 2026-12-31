@@ -1,0 +1,146 @@
+namespace town
+
+/// An envelope and what it is sorted by in a set.
+struct Entry {
+  name: [u8; 32]
+  envelope: stellar.xdr.TransactionEnvelope
+}
+
+fn in_order(envelopes: Vec<stellar.xdr.TransactionEnvelope>) -> Vec<Entry> fails { stellar.xdr.Error } {
+  let entries: Vec<Entry> = []
+  for envelope in envelopes {
+    let bytes: Vec<u8> = []
+    stellar.xdr.TransactionEnvelope.write(envelope, mut bytes)?
+    entries.push(Entry { name: std.crypto.sha256(bytes), envelope: envelope.clone() })
+  }
+  entries.sort_by({ a, b => std.bytes.cmp(a.name, b.name) })
+  entries
+}
+
+/// Transactions in the form in which the validators of this version agree on them.
+fn Town.agree(mut t: Town, before: [u8; 32], day: Day) -> stellar.apply.TxSet fails { stellar.xdr.Error } {
+  let version = t.ledger.version()
+  let classic = [envelope.clone() for envelope in day.classic if t.is_readable(envelope)?]
+  let paid = [call.clone() for call in day.calls if t.is_readable(call)?]
+  if version < 20 { return .Old(stellar.xdr.TransactionSet { previous_ledger_hash: before, txs: [e.envelope.clone() for e in in_order(classic)?] }) }
+  let classic = t.groups(classic)?
+  let calls: stellar.xdr.TransactionPhase = if version < 23 { .V0(t.groups(paid)?) } else { .V1(t.stages(paid)?) }
+  .General(.V1(stellar.xdr.TransactionSetV1 { previous_ledger_hash: before, phases: [.V0(classic), calls] }))
+}
+
+/// If the validators can read a set with this transaction. They cannot if it calls a contract and
+/// does not say what it pays for that, or wants to be paid itself.
+fn Town.is_readable(t: Town, envelope: stellar.xdr.TransactionEnvelope) -> bool fails { stellar.xdr.Error } {
+  let tx = stellar.apply.Tx.of(t.network, envelope)?
+  let offered = if tx.bump is .Some(bump) { bump.fee } else { tx.body.fee.to_i64() }
+  !tx.runs_contract() || (tx.body.ext is .V1(_) && tx.resource_fee() >= 0 && offered > tx.resource_fee())
+}
+
+/// Calls that may run at the same time as others.
+struct Cluster {
+  calls: Vec<stellar.xdr.TransactionEnvelope>
+  reads: Set<Vec<u8>>
+  writes: Set<Vec<u8>>
+}
+
+fn cluster_of(envelope: stellar.xdr.TransactionEnvelope) -> Cluster fails { stellar.xdr.Error } {
+  let (reads, writes) = (Set<Vec<u8>>.new(), Set<Vec<u8>>.new())
+  if stellar.tx.transaction(envelope).ext is .V1(data) {
+    for key in data.resources.footprint.read_only { let _ = reads.insert(stellar.state.key_bytes(key)?) }
+    for key in data.resources.footprint.read_write { let _ = writes.insert(stellar.state.key_bytes(key)?) }
+  }
+  Cluster { calls: [envelope.clone()], reads, writes }
+}
+
+/// If one of them writes what the other one looks at.
+fn Cluster.meets(a: Cluster, b: Cluster) -> bool {
+  a.writes.items_view().any({ key => b.writes.contains(key) || b.reads.contains(key) }) || b.writes.items_view().any({ key => a.reads.contains(key) })
+}
+
+fn Cluster.join(mut a: Cluster, b: Cluster) {
+  for call in b.calls { a.calls.push(call.clone()) }
+  for key in b.reads.items_view() { let _ = a.reads.insert(key.clone()) }
+  for key in b.writes.items_view() { let _ = a.writes.insert(key.clone()) }
+}
+
+/// Splits calls into stages that run one after the other, and those into clusters that could run
+/// at the same time.
+fn Town.stages(mut t: Town, calls: Vec<stellar.xdr.TransactionEnvelope>) -> stellar.xdr.ParallelTxsComponent fails { stellar.xdr.Error } {
+  if calls.is_empty() { return stellar.xdr.ParallelTxsComponent { base_fee: .None, execution_stages: [] } }
+  let most = t.most_clusters() ?? 1
+  let stages: Vec<Vec<Cluster>> = [[] for _ in 0..1 + t.below(3)]
+  for call in calls {
+    let n = t.below(stages.len())
+    let own = cluster_of(call)?
+    let rest: Vec<Cluster> = []
+    let old = std.mem.replace(mut stages[n], [])
+    loop {
+      let .Some(other) = old.try_pop() else { break }
+      if other.meets(own) { own.join(other) } else { rest.push(other) }
+    }
+    rest.push(own)
+    while rest.len() > most || (rest.len() > 1 && t.chance(5)) {
+      let .Some(last) = rest.try_pop() else { break }
+      let at = t.below(rest.len())
+      rest[at].join(last)
+    }
+    stages[n] = rest
+  }
+  let named: Vec<([u8; 32], Vec<Vec<stellar.xdr.TransactionEnvelope>>)> = []
+  for stage in stages {
+    if stage.is_empty() { continue }
+    let clusters: Vec<([u8; 32], Vec<stellar.xdr.TransactionEnvelope>)> = []
+    for cluster in stage {
+      let sorted = in_order(cluster.calls)?
+      clusters.push((sorted[0].name, [entry.envelope.clone() for entry in sorted]))
+    }
+    clusters.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    named.push((clusters[0].0, [cluster.1.clone() for cluster in clusters]))
+  }
+  named.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+  let base = t.ledger.header.base_fee.to_i64()
+  let base_fee: Option<i64> = if t.chance(40) { .None } else { .Some(base + t.below(80).to_i64()) }
+  stellar.xdr.ParallelTxsComponent { base_fee, execution_stages: [stage.1.clone() for stage in named] }
+}
+
+/// How many clusters a stage may have.
+fn Town.most_clusters(t: Town) -> Option<u64> {
+  let found = (try t.ledger.read(.ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: .ContractParallelComputeV0 }))).ok()
+  if found is .Some(.Some(entry)) && entry.data is .ConfigSetting(setting) && setting is .ContractParallelComputeV0(s) { .Some(s.ledger_max_dependent_tx_clusters.to_u64()) } else { .None }
+}
+
+/// Splits transactions into those that pay what they offer, and those that pay a common
+/// price for each operation.
+fn Town.groups(mut t: Town, envelopes: Vec<stellar.xdr.TransactionEnvelope>) -> Vec<stellar.xdr.TxSetComponent> fails { stellar.xdr.Error } {
+  let base = t.ledger.header.base_fee.to_i64()
+  let fees: Vec<Option<i64>> = match t.below(4) {
+    0 => [.None],
+    1 => [.Some(base)],
+    2 => [.Some(base + 1 + t.below(100).to_i64())],
+    _ => [.None, .Some(base), .Some(base * 2)],
+  }
+  let groups: Vec<Vec<stellar.xdr.TransactionEnvelope>> = [[] for _ in fees]
+  for e in in_order(envelopes)? {
+    let n = t.below(fees.len())
+    groups[n].push(e.envelope.clone())
+  }
+  let out: Vec<stellar.xdr.TxSetComponent> = []
+  for n in 0..fees.len() {
+    if groups[n].is_empty() { continue }
+    out.push(.TxsetCompTxsMaybeDiscountedFee(stellar.xdr.TxSetComponentTxsMaybeDiscountedFee { base_fee: fees[n], txs: groups[n].clone() }))
+  }
+  out
+}
+
+fn old_hash(set: stellar.xdr.TransactionSet) -> [u8; 32] fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  bytes.push_bytes(set.previous_ledger_hash)
+  for envelope in set.txs { stellar.xdr.TransactionEnvelope.write(envelope, mut bytes)? }
+  std.crypto.sha256(bytes)
+}
+
+fn new_hash(set: stellar.xdr.GeneralizedTransactionSet) -> [u8; 32] fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  stellar.xdr.GeneralizedTransactionSet.write(set, mut bytes)?
+  std.crypto.sha256(bytes)
+}

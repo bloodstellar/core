@@ -1,0 +1,217 @@
+namespace rpc
+
+// what the official server allows by default
+const MOST_CALLS: u64 = 10
+const MOST_BODY: u64 = 524_288
+
+// for each core
+const MOST_CONNECTIONS: u64 = 1_024
+
+// how often the directory is asked for the next ledger, in milliseconds
+const PAUSE: i64 = 250
+
+const JSON_TYPE: str = "Content-Type: application/json\r\n"
+const TEXT_TYPE: str = "Content-Type: text/plain; charset=utf-8\r\n"
+
+// a web page of any site may read the answers, as they hold public data only
+const OPEN_TO_ALL: str = "Access-Control-Allow-Origin: *\r\n"
+const OPEN_TO_ALL_CALLS: str = "Access-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: *\r\n"
+
+fn Desk.run(mut desk: Desk, board: view std.sync.Mutex<Board>, method: str, params: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  if params.is_array() { fail unusable("the parameters must be an object") }
+  let window = board.with({ mut board => board.window })
+  match method {
+    "getHealth" => get_health(window, std.sys.Clock.wall(), mut out)?,
+    "getNetwork" => get_network(window, mut out),
+    "getLatestLedger" => get_latest_ledger(mut desk, window, mut out)?,
+    "getLedgers" => get_ledgers(mut desk, window, params, mut out)?,
+    "getTransaction" => get_transaction(mut desk, board, params, mut out)?,
+    "getTransactions" => get_transactions(mut desk, window, params, mut out)?,
+    "getEvents" => get_events(mut desk, board, params, mut out)?,
+    "" => fail Refusal { code: INVALID_REQUEST, message: "empty method name" },
+    _ => fail Refusal { code: UNKNOWN_METHOD, message: "method not found", data: std.json.encode(method) },
+  }
+}
+
+fn put_error(refusal: Refusal, mut out: std.bytes.Bytes) {
+  put_name(mut out, "error")
+  out.push_str("{\"code\":${refusal.code},")
+  put_text(mut out, "message", refusal.message)
+  if refusal.data != "" {
+    put_name(mut out, "data")
+    out.push_str(refusal.data)
+    out.push_byte(',')
+  }
+  close(mut out, "}")
+}
+
+/// Answers a call and tells whether it did: one without an id wants no answer.
+fn Desk.answer(mut desk: Desk, board: view std.sync.Mutex<Board>, call: std.json.DocNode, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+  let start = out.len()
+  let has_id = false
+  out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+  if call.get("id") is .Some(id) && (id.is_str() || id.is_number()) {
+    has_id = true
+    out.push_bytes(id.raw_bytes())
+  } else {
+    out.push_str("null")
+  }
+  out.push_byte(',')
+  let mark = out.len()
+  let nothing = std.json.Doc.new()
+  try {
+    let method = method_of(call)?
+    if !has_id {
+      out.truncate(start)
+      return false
+    }
+    put_name(mut out, "result")
+    out.push_byte('{')
+    desk.run(board, method, call.get("params") ?? nothing.root(), mut out)?
+    close(mut out, "}")
+  } catch {
+    refusal => {
+      out.truncate(mark)
+      put_error(refusal, mut out)
+    }
+  }
+  close(mut out, "}")
+  true
+}
+
+/// Answers a request, which is one call or a list of calls. Leaves nothing in
+/// `out` if no call wants an answer.
+fn Desk.answer_all(mut desk: Desk, board: view std.sync.Mutex<Board>, request: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+  let start = out.len()
+  let count = request.len()
+  if !request.is_array() {
+    desk.answer(board, request, mut out)
+  } else if count == 0 || count > MOST_CALLS {
+    let what = if count == 0 { "empty batch" } else { "batch exceeds the limit of $MOST_CALLS calls" }
+    out.push_str(if count == 0 { "{" } else { "[{" })
+    out.push_str("\"jsonrpc\":\"2.0\",\"id\":null,")
+    put_error(Refusal { code: INVALID_REQUEST, message: what }, mut out)
+    close(mut out, if count == 0 { "}" } else { "}]" })
+  } else {
+    out.push_byte('[')
+    let has_answers = false
+    let calls = request.elems()
+    while calls.next(request) is .Some(call) { has_answers = desk.answer(board, call, mut out) || has_answers }
+    if has_answers { close(mut out, "]") } else { out.truncate(start) }
+  }
+  if out.len() > start { out.truncate(out.len() - 1) }
+}
+
+/// Says what is wrong with the type of a request, or nothing.
+fn type_problem(head: http.RequestHead, rx: [u8]) -> str {
+  let not_json = "content-type must be application/json"
+  let span = http.header(rx, head, "Content-Type") ?? return not_json
+  let value = std.bytes.to_str(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? return not_json
+  let parts = value.split(";")
+  if !parts[0].trim().eq_ignore_ascii_case("application/json") { return not_json }
+  for i in 1..parts.len() {
+    let pair = parts[i].split_once("=") ?? continue
+    if !pair.before.trim().eq_ignore_ascii_case("charset") { continue }
+    let charset = pair.after.trim().trim_matches("\"")
+    if !charset.eq_ignore_ascii_case("utf-8") && !charset.eq_ignore_ascii_case("utf8") {
+      return "invalid content-type charset"
+    }
+  }
+  ""
+}
+
+/// Writes a whole response with a text or without a body.
+fn put_response(mut tx: std.bytes.Bytes, status: u16, headers: str, text: str, date: [u8], close: bool) {
+  let response = http.begin_response(mut tx, status, date)
+  http.push_header_lines(mut tx, response, "$OPEN_TO_ALL$headers")
+  if close { http.push_header(mut tx, response, "Connection", "close") }
+  let body = http.begin_body(mut tx, move response)
+  tx.push_str(text)
+  http.end_response(mut tx, move body)
+}
+
+fn Desk.respond(mut desk: Desk, board: view std.sync.Mutex<Board>, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+  if req.head.method is .Options {
+    put_response(mut tx, 204, OPEN_TO_ALL_CALLS, "", date, close)
+    return
+  }
+  if !(req.head.method is .Post) {
+    put_response(mut tx, 405, "Allow: POST\r\nAccept-Post: application/json\r\n", "", date, close)
+    return
+  }
+  let problem = type_problem(req.head, rx)
+  if problem != "" {
+    put_response(mut tx, 415, TEXT_TYPE, "$problem\n", date, close)
+    return
+  }
+  let from = req.body.off.to_u64()
+  let request = std.json.Doc.parse_bytes(rx[from..from + req.body.len.to_u64()]) ?? {
+    put_response(mut tx, 500, TEXT_TYPE, "[$PARSE_ERROR] invalid request value\n", date, close)
+    return
+  }
+  let mark = tx.len()
+  let response = http.begin_response(mut tx, 200, date)
+  http.push_header_lines(mut tx, response, "$OPEN_TO_ALL$JSON_TYPE")
+  if close { http.push_header(mut tx, response, "Connection", "close") }
+  let body = http.begin_body(mut tx, move response)
+  let start = tx.len()
+  desk.answer_all(board, request.root(), mut tx)
+  let is_empty = tx.len() == start
+  http.end_response(mut tx, move body)
+  if is_empty {
+    tx.truncate(mark)
+    put_response(mut tx, 204, "", "", date, close)
+  }
+}
+
+/// Answers the requests that arrive at one core. The desk waits in `desks`
+/// between two requests.
+layer Api(board: view std.sync.Mutex<Board>, move directory: str, move desks: std.sync.Mutex<Vec<Desk>>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+  fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+  fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    let desk = desks.with({ mut desks => (try desks.pop()).ok() }) ?? Desk.new(directory)
+    desk.respond(board, req, rx, date, close, mut tx)
+    desks.with({ mut desks => desks.push(move desk) })
+  }
+}
+
+/// Serves one core. All cores take their connections from the same listener.
+fn serve(board: view std.sync.Mutex<Board>, directory: str, listener: i32) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Problem } {
+  try {
+    let reactor = http.Reactor.open(http.Config { max_body: MOST_BODY }, listener, MOST_CONNECTIONS)?
+    let sockets = http.SocketTransport { listener }
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let now = date.now()
+    provide { Api(board, directory.clone(), std.sync.Mutex.new<Vec<Desk>>([])) } {
+      loop {
+        reactor.wait(now.ms)?
+        now = date.now()
+        reactor.dispatch_handler_service_sockets(sockets, now)?
+      }
+    }
+  } catch {
+    _ => fail Problem { text: "cannot wait for connections" }
+  }
+}
+
+/// Takes in new ledgers as soon as their files are there.
+fn follow(board: view std.sync.Mutex<Board>, directory: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+  let reported: u32 = 0
+  loop {
+    let next = board.with({ mut board => board.window.latest.sequence + 1 })
+    if std.sys.Fs.exists(path_of(directory, next)) ?? false {
+      try {
+        let names = read_names(directory, next)?
+        board.with({ mut board => board.add(names) })
+        continue
+      } catch {
+        problem => {
+          if reported != next { std.sys.Stdio.eprintln(problem.text) }
+          reported = next
+        }
+      }
+    }
+    std.tasks.sleep(std.time.millis(PAUSE)) ?? return
+  }
+}

@@ -1,0 +1,238 @@
+namespace stellar.apply
+
+const CLAWBACK_FLAG_VERSION: u32 = 17
+
+/// Letters and digits, then zeros only.
+fn good_code(code: [u8], least: u64) -> bool {
+  let used: u64 = 0
+  while used < code.len && code[used] != 0 {
+    let c = code[used]
+    if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return false }
+    used += 1
+  }
+  for i in used .. code.len {
+    if code[i] != 0 { return false }
+  }
+  used >= least
+}
+
+pub fn good_asset(asset: stellar.xdr.Asset) -> bool {
+  match asset {
+    .Native => true,
+    .CreditAlphanum4(a) => good_code(a.asset_code, 1),
+    .CreditAlphanum12(a) => good_code(a.asset_code, 5),
+  }
+}
+
+fn good_line(line: stellar.xdr.ChangeTrustAsset, version: u32) -> bool {
+  match line {
+    .Native => version < 10,
+    .CreditAlphanum4(a) => good_code(a.asset_code, 1),
+    .CreditAlphanum12(a) => good_code(a.asset_code, 5),
+    .PoolShare(.LiquidityPoolConstantProduct(p)) => {
+      version >= 18 && good_asset(p.asset_a) && good_asset(p.asset_b) && p.asset_a < p.asset_b && p.fee == POOL_FEE
+    },
+  }
+}
+
+fn good_text(text: Vec<u8>) -> bool {
+  for c in text {
+    if c < 0x20 || c > 0x7e { return false }
+  }
+  true
+}
+
+fn good_price(price: stellar.xdr.Price) -> bool { price.n > 0 && price.d > 0 }
+
+fn good_predicate(p: stellar.xdr.ClaimPredicate, depth: u32) -> bool {
+  if depth > 4 { return false }
+  match p {
+    .Unconditional => true,
+    .And(parts) | .Or(parts) => {
+      parts.len() == 2 && good_predicate(parts[0], depth + 1) && good_predicate(parts[1], depth + 1)
+    },
+    .Not(part) => if part is .Some(inner) { good_predicate(inner.get(), depth + 1) } else { false },
+    .BeforeAbsoluteTime(time) | .BeforeRelativeTime(time) => time >= 0,
+  }
+}
+
+/// If this version of the protocol has the operation at all.
+pub fn Ledger.supports(l: Ledger, body: stellar.xdr.OperationBody) -> bool {
+  let version = l.version()
+  match body {
+    .CreateAccount(_) | .Payment(_) | .PathPaymentStrictReceive(_) | .ManageSellOffer(_) |
+      .CreatePassiveSellOffer(_) | .SetOptions(_) | .ChangeTrust(_) | .AllowTrust(_) | .AccountMerge(_) |
+      .ManageData(_) => true,
+    .Inflation => version < 12,
+    .BumpSequence(_) => version >= 10,
+    .ManageBuyOffer(_) => version >= 11,
+    .PathPaymentStrictSend(_) => version >= 12,
+    .CreateClaimableBalance(_) | .ClaimClaimableBalance(_) | .BeginSponsoringFutureReserves(_) |
+      .EndSponsoringFutureReserves | .RevokeSponsorship(_) => version >= 14,
+    .Clawback(_) | .ClawbackClaimableBalance(_) | .SetTrustLineFlags(_) => version >= CLAWBACK_FLAG_VERSION,
+    .LiquidityPoolDeposit(_) => version >= 18 && l.flags() & DEPOSIT_OFF == 0,
+    .LiquidityPoolWithdraw(_) => version >= 18 && l.flags() & WITHDRAWAL_OFF == 0,
+    .InvokeHostFunction(_) | .ExtendFootprintTtl(_) | .RestoreFootprint(_) => version >= 20,
+  }
+}
+
+/// What is wrong with an operation whatever the ledger holds, or `.None`.
+pub fn Ledger.objection(l: Ledger, call: Call, body: stellar.xdr.OperationBody) -> Option<stellar.xdr.OperationResultTr> {
+  let version = l.version()
+  let source = call.source
+  match body {
+    .CreateAccount(op) => {
+      let least: i64 = if version >= 14 { 0 } else { 1 }
+      if op.starting_balance < least || op.destination == source { return .Some(.CreateAccount(.Malformed)) }
+    },
+    .Payment(op) => {
+      if op.amount <= 0 || !good_asset(op.asset) { return .Some(.Payment(.Malformed)) }
+    },
+    .PathPaymentStrictReceive(op) => {
+      let good = op.dest_amount > 0 && op.send_max > 0 && good_path(op.send_asset, op.path, op.dest_asset)
+      if !good { return .Some(.PathPaymentStrictReceive(.Malformed)) }
+    },
+    .PathPaymentStrictSend(op) => {
+      let good = op.send_amount > 0 && op.dest_min > 0 && good_path(op.send_asset, op.path, op.dest_asset)
+      if !good { return .Some(.PathPaymentStrictSend(.Malformed)) }
+    },
+    .ManageSellOffer(_) | .CreatePassiveSellOffer(_) | .ManageBuyOffer(_) => {
+      if plan_of(body) is .Some(plan) { return plan.objection(version) }
+    },
+    .SetOptions(op) => {
+      if bad_options(op, source, version) is .Some(why) { return .Some(.SetOptions(why)) }
+    },
+    .ChangeTrust(op) => {
+      let own = match op.line {
+        .Native | .PoolShare(_) => false,
+        .CreditAlphanum4(a) => a.issuer == source,
+        .CreditAlphanum12(a) => a.issuer == source,
+      }
+      if op.limit < 0 || !good_line(op.line, version) || (version >= 16 && own) {
+        return .Some(.ChangeTrust(.Malformed))
+      }
+    },
+    .AllowTrust(op) => {
+      let code = match op.asset {
+        .CreditAlphanum4(code) => good_code(code, 1),
+        .CreditAlphanum12(code) => good_code(code, 5),
+      }
+      let most: u32 = if version < 13 { 1 } else { 2 }
+      if op.authorize > most || !code || (version >= 16 && op.trustor == source) {
+        return .Some(.AllowTrust(.Malformed))
+      }
+    },
+    .AccountMerge(into) => {
+      if account_id(into) == source { return .Some(.AccountMerge(.Malformed)) }
+    },
+    .ManageData(op) => {
+      if version < 2 { return .Some(.ManageData(.NotSupportedYet)) }
+      if op.data_name.is_empty() || !good_text(op.data_name) { return .Some(.ManageData(.InvalidName)) }
+    },
+    .BumpSequence(op) => {
+      if op.bump_to < 0 { return .Some(.BumpSequence(.BadSeq)) }
+    },
+    .CreateClaimableBalance(op) => {
+      if !good_claim(op) { return .Some(.CreateClaimableBalance(.Malformed)) }
+    },
+    .BeginSponsoringFutureReserves(op) => {
+      if op.sponsored_id == source { return .Some(.BeginSponsoringFutureReserves(.Malformed)) }
+    },
+    .RevokeSponsorship(.LedgerEntry(key)) => {
+      if !can_have_sponsor(key, version) { return .Some(.RevokeSponsorship(.Malformed)) }
+    },
+    .Clawback(op) => {
+      let own = if op.from_ is .Ed25519(_) { account_id(op.from_) == source } else { false }
+      if own || op.amount < 1 || !good_asset(op.asset) || issuer(op.asset) != .Some(source) {
+        return .Some(.Clawback(.Malformed))
+      }
+    },
+    .SetTrustLineFlags(op) => {
+      let good = good_asset(op.asset) && issuer(op.asset) == .Some(source) && op.trustor != source &&
+        op.set_flags & op.clear_flags == 0 && op.set_flags < EITHER_AUTHORIZED && op.clear_flags <= 7
+      if !good { return .Some(.SetTrustLineFlags(.Malformed)) }
+    },
+    .LiquidityPoolDeposit(op) => {
+      let good = op.max_amount_a > 0 && op.max_amount_b > 0 && good_price(op.min_price) && good_price(op.max_price) &&
+        op.min_price.n.to_i64() * op.max_price.d.to_i64() <= op.min_price.d.to_i64() * op.max_price.n.to_i64()
+      if !good { return .Some(.LiquidityPoolDeposit(.Malformed)) }
+    },
+    .LiquidityPoolWithdraw(op) => {
+      if op.amount <= 0 || op.min_amount_a < 0 || op.min_amount_b < 0 {
+        return .Some(.LiquidityPoolWithdraw(.Malformed))
+      }
+    },
+    .Inflation | .ClaimClaimableBalance(_) | .EndSponsoringFutureReserves | .RevokeSponsorship(.Signer(_)) |
+      .ClawbackClaimableBalance(_) | .InvokeHostFunction(_) | .ExtendFootprintTtl(_) | .RestoreFootprint(_) => (),
+  }
+  .None
+}
+
+fn good_path(from: stellar.xdr.Asset, path: Vec<stellar.xdr.Asset>, to: stellar.xdr.Asset) -> bool {
+  for asset in path {
+    if !good_asset(asset) { return false }
+  }
+  good_asset(from) && good_asset(to)
+}
+
+fn Plan.objection(plan: Plan, version: u32) -> Option<stellar.xdr.OperationResultTr> {
+  let good = good_asset(plan.sheep) && good_asset(plan.wheat) && plan.sheep != plan.wheat && plan.amount >= 0 &&
+    good_price(plan.price)
+  if !good { return .Some(plan.result(.Malformed)) }
+  if plan.id == 0 && plan.amount == 0 {
+    if version >= 11 { return .Some(plan.result(.Malformed)) }
+    if version >= 3 { return .Some(plan.result(.NotFound)) }
+  }
+  if version >= 15 && plan.id < 0 { return .Some(plan.result(.Malformed)) }
+  .None
+}
+
+fn bad_options(
+  op: stellar.xdr.SetOptionsOp,
+  source: stellar.xdr.PublicKey,
+  version: u32,
+) -> Option<stellar.xdr.SetOptionsResult> {
+  let known = if version < CLAWBACK_FLAG_VERSION { AUTH_FLAGS & ~AUTH_CLAWBACK } else { AUTH_FLAGS }
+  let added = op.set_flags ?? 0
+  let cleared = op.clear_flags ?? 0
+  if (added | cleared) & ~known != 0 { return .Some(.UnknownFlag) }
+  if added & cleared != 0 { return .Some(.BadFlags) }
+  for weight in [op.master_weight, op.low_threshold, op.med_threshold, op.high_threshold] {
+    if (weight ?? 0) > 255 { return .Some(.ThresholdOutOfRange) }
+  }
+  if op.signer is .Some(signer) {
+    let good = match signer.key {
+      .Ed25519(key) => source != .PublicKeyTypeEd25519(key),
+      .PreAuthTx(_) | .HashX(_) => version >= 3,
+      .Ed25519SignedPayload(p) => version >= 19 && !p.payload.is_empty(),
+    }
+    if !good || (signer.weight > 255 && version >= 10) { return .Some(.BadSigner) }
+  }
+  if op.home_domain is .Some(name) && !good_text(name) { return .Some(.InvalidHomeDomain) }
+  .None
+}
+
+fn good_claim(op: stellar.xdr.CreateClaimableBalanceOp) -> bool {
+  if !good_asset(op.asset) || op.amount <= 0 || op.claimants.is_empty() { return false }
+  let seen: Set<stellar.xdr.PublicKey> = Set.new()
+  for claimant in op.claimants {
+    let .ClaimantTypeV0(c) = claimant
+    if !seen.insert(c.destination) || !good_predicate(c.predicate, 1) { return false }
+  }
+  true
+}
+
+fn can_have_sponsor(key: stellar.xdr.LedgerKey, version: u32) -> bool {
+  match key {
+    .Account(_) | .ClaimableBalance(_) => true,
+    .Trustline(k) => match k.asset {
+      .Native => false,
+      .CreditAlphanum4(a) => good_code(a.asset_code, 1) && a.issuer != k.account_id,
+      .CreditAlphanum12(a) => good_code(a.asset_code, 5) && a.issuer != k.account_id,
+      .PoolShare(_) => version >= 18,
+    },
+    .Offer(k) => k.offer_id > 0,
+    .Data(k) => !k.data_name.is_empty() && good_text(k.data_name),
+    .LiquidityPool(_) | .ContractData(_) | .ContractCode(_) | .ConfigSetting(_) | .Ttl(_) => false,
+  }
+}

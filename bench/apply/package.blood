@@ -1,0 +1,13 @@
+Package {
+  name: "apply_bench"
+  entry: "apply_bench.main"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.state" },
+    Dep { name: "stellar.apply" },
+    Dep { name: "stellar.tx" },
+    Dep { name: "stellar.host", allow_ffi: true },
+    Dep { name: "stellar.archive" },
+    Dep { name: "stellar.buckets" },
+  ]
+}

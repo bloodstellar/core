@@ -1,0 +1,447 @@
+namespace stellar.values
+
+/// A text does not say what a type wants.
+pub struct Unreadable { pub text: str }
+
+fn unreadable(text: str) -> Unreadable { Unreadable { text: text.clone() } }
+
+/// Reads JSON as a value of `type`. `types` are those that the contract describes.
+///
+/// Numbers may be texts, which other programs do not round. Bytes are hexadecimal. A struct
+/// is an object. A case of an enum is its name, or an object with its name and what it
+/// holds: `{"Square":5}` or `{"Rectangle":[2,3]}`. Where any value will do, an object says
+/// which type it has: `{"u64":5}`.
+pub fn read(json: str, type: stellar.xdr.ScSpecTypeDef, types: Vec<stellar.xdr.ScSpecEntry>) -> stellar.xdr.ScVal fails { Unreadable } {
+  let v = std.json.Value.parse(json) catch { _ => fail unreadable("this is no JSON: $json") }
+  value_of(v, type, types)?
+}
+
+/// Reads the arguments of a function, as a list or as an object with their names.
+pub fn read_args(json: str, function: stellar.xdr.ScSpecFunctionV0, types: Vec<stellar.xdr.ScSpecEntry>) -> Vec<stellar.xdr.ScVal> fails { Unreadable } {
+  let v = std.json.Value.parse(json) catch { _ => fail unreadable("this is no JSON: $json") }
+  let inputs = function.inputs
+  let names = std.text.join([text_of(input.name) for input in inputs], ", ")
+  let wants = "`${text_of(function.name)}` takes ${if inputs.is_empty() { "no arguments" } else { names }}"
+  if v.is_array() {
+    if v.len() != inputs.len() { fail unreadable("$wants, and got ${v.len()} of them") }
+    return [value_of(item(v, i), inputs[i].type_, types)? for i in 0..v.len()]
+  }
+  let .Object { keys, .. } = v else { fail wanted(v, "a list or an object: $wants") }
+  for i in 0..keys.len() {
+    let key = keys[i].clone()
+    if !inputs.any({ input => text_of(input.name) == key }) { fail unreadable("$wants, not `$key`") }
+  }
+  let out: Vec<stellar.xdr.ScVal> = []
+  for input in inputs {
+    let name = text_of(input.name)
+    let given = v.get(name) catch { _ => if input.type_ is .Option(_) { .Null } else { fail unreadable("$wants: `$name` is missing") } }
+    out.push(value_of(given, input.type_, types)?)
+  }
+  out
+}
+
+fn value_of(v: std.json.Value, type: stellar.xdr.ScSpecTypeDef, types: Vec<stellar.xdr.ScSpecEntry>) -> stellar.xdr.ScVal fails { Unreadable } {
+  match type {
+    .Val => any_of(v)?,
+    .Bool => .Bool(v.as_bool() ?? fail wanted(v, "true or false")),
+    .Void => if v.is_null() { .Void } else { fail wanted(v, "null") },
+    .SError => .SError(.Contract(number(v, 32, false)?[0].to_u32())),
+    .U32 => .U32(number(v, 32, false)?[0].to_u32()),
+    .I32 => .I32(number(v, 32, true)?[0].cast_signed().to_i32()),
+    .U64 => .U64(number(v, 64, false)?[0]),
+    .I64 => .I64(number(v, 64, true)?[0].cast_signed()),
+    .Timepoint => .Timepoint(number(v, 64, false)?[0]),
+    .Duration => .Duration(number(v, 64, false)?[0]),
+    .U128 => {
+      let words = number(v, 128, false)?
+      .U128(stellar.xdr.UInt128Parts { hi: words[1], lo: words[0] })
+    },
+    .I128 => {
+      let words = number(v, 128, true)?
+      .I128(stellar.xdr.Int128Parts { hi: words[1].cast_signed(), lo: words[0] })
+    },
+    .U256 => {
+      let words = number(v, 256, false)?
+      .U256(stellar.xdr.UInt256Parts { hi_hi: words[3], hi_lo: words[2], lo_hi: words[1], lo_lo: words[0] })
+    },
+    .I256 => {
+      let words = number(v, 256, true)?
+      .I256(stellar.xdr.Int256Parts { hi_hi: words[3].cast_signed(), hi_lo: words[2], lo_hi: words[1], lo_lo: words[0] })
+    },
+    .Bytes => .Bytes(bytes_of(v)?),
+    .String => .String(std.bytes.of_str(v.as_str() ?? fail wanted(v, "a text"))),
+    .Symbol => .Symbol(symbol_of(v)?),
+    .Address => {
+      let address = address_of(v)?
+      if !(address is .Account(_) || address is .Contract(_)) { fail wanted(v, "an address that starts with G or C") }
+      .Address(address)
+    },
+    .MuxedAddress => .Address(address_of(v)?),
+    .Option(option) => if v.is_null() { .Void } else { value_of(v, option.get().value_type, types)? },
+    .Result(result) => value_of(v, result.get().ok_type, types)?,
+    .Vec(vec) => {
+      if !v.is_array() { fail wanted(v, "a list") }
+      let element = vec.get().element_type
+      .Vec(.Some([value_of(item(v, i), element, types)? for i in 0..v.len()]))
+    },
+    .Map(map) => .Map(.Some(entries_of(v, map.get().key_type, map.get().value_type, types)?)),
+    .Tuple(tuple) => {
+      if !v.is_array() || v.len() != tuple.value_types.len() { fail wanted(v, "a list of ${tuple.value_types.len()} values") }
+      .Vec(.Some([value_of(item(v, i), tuple.value_types[i], types)? for i in 0..v.len()]))
+    },
+    .BytesN(sized) => {
+      let bytes = bytes_of(v)?
+      if bytes.len() != sized.n.to_u64() { fail wanted(v, "${sized.n} bytes") }
+      .Bytes(bytes)
+    },
+    .Udt(named) => named_value(v, named.name, types)?,
+  }
+}
+
+fn wanted(v: std.json.Value, what: str) -> Unreadable { unreadable("${v.encode()} is not $what") }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+
+fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+// the words of a number, the lowest first
+fn number(v: std.json.Value, bits: u64, signed: bool) -> [u64; 4] fails { Unreadable } {
+  let what = if signed { "a whole number of $bits bits" } else { "a whole number of $bits bits without a sign" }
+  let text = match v {
+    .Number { value } => value.text.clone(),
+    .Str { value } => value.clone(),
+    _ => fail wanted(v, what),
+  }
+  let n = std.bigint.BigInt.parse(text) catch { _ => fail wanted(v, what) }
+  let one = std.bigint.BigInt.one()
+  let limit = one.shl(if signed { bits - 1 } else { bits })
+  if !(n < limit) || n < (if signed { limit.neg() } else { std.bigint.BigInt.zero() }) { fail wanted(v, what) }
+  let rest = if n.is_neg() { n.add(one.shl(256)) } else { n }
+  let words: [u64; 4] = [0; 4]
+  for i in 0..4 { words[i] = rest.shr(64 * i).to_u64_wrapping() }
+  words
+}
+
+fn bytes_of(v: std.json.Value) -> Vec<u8> fails { Unreadable } {
+  let .Some(text) = v.as_str() else { fail wanted(v, "bytes, two digits each") }
+  let out = Vec.filled<u8>(text.len() / 2, 0)
+  let count = std.enc.hex_decode(text, mut out) catch { _ => fail wanted(v, "bytes, two digits each") }
+  if count * 2 != text.len() { fail wanted(v, "bytes, two digits each") }
+  out
+}
+
+const SYMBOL_LIMIT: u64 = 32
+
+fn symbol_of(v: std.json.Value) -> Vec<u8> fails { Unreadable } {
+  let .Some(text) = v.as_str() else { fail wanted(v, "a symbol") }
+  let bytes = std.bytes.of_str(text)
+  let is_symbol = bytes.len() <= SYMBOL_LIMIT && !bytes.any({ c => !(c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') })
+  if !is_symbol { fail wanted(v, "a symbol: up to $SYMBOL_LIMIT letters, digits and underscores") }
+  bytes
+}
+
+fn address_of(v: std.json.Value) -> stellar.xdr.ScAddress fails { Unreadable } {
+  let .Some(text) = v.as_str() else { fail wanted(v, "an address") }
+  read_address(text) ?? fail wanted(v, "an address")
+}
+
+// the entries of a map in the order that the ledger wants
+fn entries_of(
+  v: std.json.Value,
+  key: stellar.xdr.ScSpecTypeDef,
+  val: stellar.xdr.ScSpecTypeDef,
+  types: Vec<stellar.xdr.ScSpecEntry>,
+) -> Vec<stellar.xdr.ScMapEntry> fails { Unreadable } {
+  let out: Vec<stellar.xdr.ScMapEntry> = []
+  match v {
+    .Object { keys, values } => {
+      for i in 0..keys.len() {
+        out.push(stellar.xdr.ScMapEntry { key: value_of(.Str { value: keys[i].clone() }, key, types)?, val: value_of(values[i], val, types)? })
+      }
+    },
+    .List { items } => {
+      for i in 0..items.len() {
+        let pair = item(v, i)
+        if !pair.is_array() || pair.len() != 2 { fail wanted(pair, "a list of a key and a value") }
+        out.push(stellar.xdr.ScMapEntry { key: value_of(item(pair, 0), key, types)?, val: value_of(item(pair, 1), val, types)? })
+      }
+    },
+    _ => fail wanted(v, "an object, or a list of keys and values"),
+  }
+  sort(mut out)
+  for i in 1..out.len() { if order(out[i - 1].key, out[i].key) is .Equal { fail wanted(v, "a map: a key is there twice") } }
+  out
+}
+
+fn sort(mut entries: Vec<stellar.xdr.ScMapEntry>) {
+  for i in 1..entries.len() {
+    let k = i
+    while k > 0 && order(entries[k].key, entries[k - 1].key) is .Less {
+      entries.swap(k, k - 1)
+      k -= 1
+    }
+  }
+}
+
+fn named_value(v: std.json.Value, name: [u8], types: Vec<stellar.xdr.ScSpecEntry>) -> stellar.xdr.ScVal fails { Unreadable } {
+  let .Some(entry) = find(name, types) else { fail unreadable("the contract does not describe the type ${text_of(name)}") }
+  match entry {
+    .UdtStructV0(s) => struct_of(v, s, types)?,
+    .UdtUnionV0(u) => union_of(v, u, types)?,
+    .UdtEnumV0(e) => .U32(code_of(v, [(text_of(c.name), c.value) for c in e.cases], text_of(name))?),
+    .UdtErrorEnumV0(e) => .SError(.Contract(code_of(v, [(text_of(c.name), c.value) for c in e.cases], text_of(name))?)),
+    _ => fail unreadable("${text_of(name)} is no type"),
+  }
+}
+
+/// The description of a type.
+fn find(name: [u8], types: Vec<stellar.xdr.ScSpecEntry>) -> Option<stellar.xdr.ScSpecEntry> {
+  for entry in types {
+    let known = match entry {
+      .UdtStructV0(s) => s.name.clone(),
+      .UdtUnionV0(u) => u.name.clone(),
+      .UdtEnumV0(e) => e.name.clone(),
+      .UdtErrorEnumV0(e) => e.name.clone(),
+      _ => continue,
+    }
+    if known == name { return .Some(entry.clone()) }
+  }
+  .None
+}
+
+// a struct whose fields are numbered is a list
+fn is_numbered(s: stellar.xdr.ScSpecUdtStructV0) -> bool { !s.fields.is_empty() && s.fields[0].name == b"0" }
+
+fn struct_of(v: std.json.Value, s: stellar.xdr.ScSpecUdtStructV0, types: Vec<stellar.xdr.ScSpecEntry>) -> stellar.xdr.ScVal fails { Unreadable } {
+  if is_numbered(s) {
+    if !v.is_array() || v.len() != s.fields.len() { fail wanted(v, "a list of ${s.fields.len()} values") }
+    return .Vec(.Some([value_of(item(v, i), s.fields[i].type_, types)? for i in 0..v.len()]))
+  }
+  let .Object { keys, .. } = v else { fail wanted(v, "an object with the fields of ${text_of(s.name)}") }
+  for i in 0..keys.len() {
+    let key = keys[i].clone()
+    if !s.fields.any({ f => text_of(f.name) == key }) { fail unreadable("${text_of(s.name)} has no field `$key`") }
+  }
+  let out: Vec<stellar.xdr.ScMapEntry> = []
+  for field in s.fields {
+    let name = text_of(field.name)
+    let given = v.get(name) catch { _ => if field.type_ is .Option(_) { .Null } else { fail unreadable("the field `$name` of ${text_of(s.name)} is missing") } }
+    out.push(stellar.xdr.ScMapEntry { key: .Symbol(field.name.clone()), val: value_of(given, field.type_, types)? })
+  }
+  sort(mut out)
+  .Map(.Some(out))
+}
+
+fn union_of(v: std.json.Value, u: stellar.xdr.ScSpecUdtUnionV0, types: Vec<stellar.xdr.ScSpecEntry>) -> stellar.xdr.ScVal fails { Unreadable } {
+  let (name, held) = match v {
+    .Str { value } => (value.clone(), std.json.Value.Null),
+    .Object { keys, values } if keys.len() == 1 => (keys[0].clone(), values[0].clone()),
+    _ => fail wanted(v, "a case of ${text_of(u.name)}"),
+  }
+  for case in u.cases {
+    match case {
+      .VoidV0(c) => {
+        if text_of(c.name) != name { continue }
+        if !held.is_null() { fail unreadable("`$name` holds nothing") }
+        return .Vec(.Some([.Symbol(c.name.clone())]))
+      },
+      .TupleV0(c) => {
+        if text_of(c.name) != name { continue }
+        let out: Vec<stellar.xdr.ScVal> = [.Symbol(c.name.clone())]
+        if c.type_.len() == 1 {
+          out.push(value_of(held, c.type_[0], types)?)
+        } else {
+          if !held.is_array() || held.len() != c.type_.len() { fail wanted(held, "a list of the ${c.type_.len()} values of `$name`") }
+          for i in 0..c.type_.len() { out.push(value_of(item(held, i), c.type_[i], types)?) }
+        }
+        return .Vec(.Some(out))
+      },
+    }
+  }
+  fail unreadable("${text_of(u.name)} has no case `$name`")
+}
+
+// a numbered case by its name or its number
+fn code_of(v: std.json.Value, cases: Vec<(str, u32)>, name: str) -> u32 fails { Unreadable } {
+  if v is .Str { value } { for case in cases { if case.0 == value { return case.1 } } }
+  let code = number(v, 32, false) catch { _ => fail wanted(v, "a case of $name") }
+  for case in cases { if case.1.to_u64() == code[0] { return case.1 } }
+  fail wanted(v, "a case of $name")
+}
+
+// a value that says itself which type it has
+fn any_of(v: std.json.Value) -> stellar.xdr.ScVal fails { Unreadable } {
+  match v {
+    .Null => .Void,
+    .Bool { value } => .Bool(value),
+    .Object { keys, values } if keys.len() == 1 => {
+      let none: Vec<stellar.xdr.ScSpecEntry> = []
+      let type: stellar.xdr.ScSpecTypeDef = match keys[0] {
+        "u32" => .U32,
+        "i32" => .I32,
+        "u64" => .U64,
+        "i64" => .I64,
+        "timepoint" => .Timepoint,
+        "duration" => .Duration,
+        "u128" => .U128,
+        "i128" => .I128,
+        "u256" => .U256,
+        "i256" => .I256,
+        "bytes" => .Bytes,
+        "string" => .String,
+        "symbol" => .Symbol,
+        "address" => .MuxedAddress,
+        "error" => .SError,
+        "vec" => .Vec(Box.new(stellar.xdr.ScSpecTypeVec { element_type: .Val })),
+        "map" => .Map(Box.new(stellar.xdr.ScSpecTypeMap { key_type: .Val, value_type: .Val })),
+        _ => fail unreadable("there is no type `${keys[0]}`"),
+      }
+      value_of(values[0], type, none)?
+    },
+    _ => fail wanted(v, "a value with its type, such as {\"u32\":5}"),
+  }
+}
+
+/// A value of `type` as the JSON from which `read` makes it.
+pub fn show_as(value: stellar.xdr.ScVal, type: stellar.xdr.ScSpecTypeDef, types: Vec<stellar.xdr.ScSpecEntry>) -> str {
+  let out = ""
+  put_as(mut out, value, type, types)
+  out
+}
+
+fn put_as(mut out: str, value: stellar.xdr.ScVal, type: stellar.xdr.ScSpecTypeDef, types: Vec<stellar.xdr.ScSpecEntry>) {
+  match (value, type) {
+    (_, .Val) => put_any(mut out, value),
+    (.Void, _) => out.push("null"),
+    (_, .Option(option)) => put_as(mut out, value, option.get().value_type, types),
+    (_, .Result(result)) => put_as(mut out, value, result.get().ok_type, types),
+    (.Vec(.Some(items)), .Vec(vec)) => {
+      let element = vec.get().element_type
+      put_items(mut out, items, [element.clone() for _ in items], types)
+    },
+    (.Vec(.Some(items)), .Tuple(tuple)) => put_items(mut out, items, tuple.value_types, types),
+    (.Map(.Some(entries)), .Map(map)) => put_entries(mut out, entries, map.get().key_type, map.get().value_type, types),
+    (_, .Udt(named)) => put_named(mut out, value, named.name, types),
+    _ => put(mut out, value),
+  }
+}
+
+fn put_items(mut out: str, items: Vec<stellar.xdr.ScVal>, as_types: Vec<stellar.xdr.ScSpecTypeDef>, types: Vec<stellar.xdr.ScSpecEntry>) {
+  out.push("[")
+  for i in 0..items.len() {
+    if i > 0 { out.push(",") }
+    if i < as_types.len() { put_as(mut out, items[i], as_types[i], types) } else { put(mut out, items[i]) }
+  }
+  out.push("]")
+}
+
+fn put_entries(
+  mut out: str,
+  entries: Vec<stellar.xdr.ScMapEntry>,
+  key: stellar.xdr.ScSpecTypeDef,
+  val: stellar.xdr.ScSpecTypeDef,
+  types: Vec<stellar.xdr.ScSpecEntry>,
+) {
+  let is_object = key is .Symbol || key is .String || key is .Address
+  out.push(if is_object { "{" } else { "[" })
+  for i in 0..entries.len() {
+    if i > 0 { out.push(",") }
+    if !is_object { out.push("[") }
+    put_as(mut out, entries[i].key, key, types)
+    out.push(if is_object { ":" } else { "," })
+    put_as(mut out, entries[i].val, val, types)
+    if !is_object { out.push("]") }
+  }
+  out.push(if is_object { "}" } else { "]" })
+}
+
+fn put_named(mut out: str, value: stellar.xdr.ScVal, name: [u8], types: Vec<stellar.xdr.ScSpecEntry>) {
+  let .Some(entry) = find(name, types) else {
+    put(mut out, value)
+    return
+  }
+  match (value, entry) {
+    (.Map(.Some(entries)), .UdtStructV0(s)) => {
+      out.push("{")
+      for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        put(mut out, entries[i].key)
+        out.push(":")
+        let type: stellar.xdr.ScSpecTypeDef = .Val
+        for field in s.fields { if entries[i].key is .Symbol(key) && key == field.name { type = field.type_.clone() } }
+        put_as(mut out, entries[i].val, type, types)
+      }
+      out.push("}")
+    },
+    (.Vec(.Some(items)), .UdtStructV0(s)) => put_items(mut out, items, [f.type_.clone() for f in s.fields], types),
+    (.Vec(.Some(items)), .UdtUnionV0(u)) => put_case(mut out, items, u, types),
+    (.U32(code), .UdtEnumV0(e)) => {
+      for case in e.cases { if case.value == code { return out.push("\"${text_of(case.name)}\"") } }
+      out.push("$code")
+    },
+    _ => put(mut out, value),
+  }
+}
+
+fn put_case(mut out: str, items: Vec<stellar.xdr.ScVal>, u: stellar.xdr.ScSpecUdtUnionV0, types: Vec<stellar.xdr.ScSpecEntry>) {
+  if items.len() < 2 || !(items[0] is .Symbol(name)) { return if items.len() == 1 { put(mut out, items[0]) } else { put(mut out, .Vec(.Some(items.clone()))) } }
+  out.push("{")
+  put(mut out, items[0])
+  out.push(":")
+  let held = items[1..].to_vec()
+  let as_types: Vec<stellar.xdr.ScSpecTypeDef> = []
+  for case in u.cases { if case is .TupleV0(c) && items[0] is .Symbol(name) && c.name == name { as_types = c.type_.clone() } }
+  if held.len() == 1 && as_types.len() == 1 { put_as(mut out, held[0], as_types[0], types) } else { put_items(mut out, held, as_types, types) }
+  out.push("}")
+}
+
+// with the type, as `read` wants it where any value will do
+fn put_any(mut out: str, value: stellar.xdr.ScVal) {
+  let name = match value {
+    .U32(_) => "u32",
+    .I32(_) => "i32",
+    .U64(_) => "u64",
+    .I64(_) => "i64",
+    .Timepoint(_) => "timepoint",
+    .Duration(_) => "duration",
+    .U128(_) => "u128",
+    .I128(_) => "i128",
+    .U256(_) => "u256",
+    .I256(_) => "i256",
+    .Bytes(_) => "bytes",
+    .String(_) => "string",
+    .Symbol(_) => "symbol",
+    .Address(_) => "address",
+    .SError(.Contract(code)) => return out.push("{\"error\":$code}"),
+    .Vec(.Some(items)) => {
+      let none: Vec<stellar.xdr.ScSpecEntry> = []
+      out.push("{\"vec\":")
+      put_items(mut out, items, [.Val for _ in items], none)
+      return out.push("}")
+    },
+    .Map(.Some(entries)) => {
+      let none: Vec<stellar.xdr.ScSpecEntry> = []
+      out.push("{\"map\":")
+      put_entries(mut out, entries, .Val, .Val, none)
+      return out.push("}")
+    },
+    _ => return put(mut out, value),
+  }
+  out.push("{\"$name\":")
+  put(mut out, value)
+  out.push("}")
+}
+
+/// What went wrong, with the names that the contract has for its errors.
+pub fn explain_as(why: stellar.xdr.ScError, types: Vec<stellar.xdr.ScSpecEntry>) -> str {
+  let .Contract(code) = why else { return explain(why) }
+  for entry in types {
+    let .UdtErrorEnumV0(e) = entry else { continue }
+    for case in e.cases {
+      if case.value != code { continue }
+      let doc = text_of(case.doc)
+      return "${text_of(e.name)}.${text_of(case.name)}, error $code of the contract${if doc == "" { "" } else { ": $doc" }}"
+    }
+  }
+  explain(why)
+}

@@ -1,0 +1,185 @@
+namespace stellar.apply
+
+/// How many levels of things within things something has, counted in two ways.
+@derive(Copy)
+struct Levels {
+  /// Only things with parts, lists, and what may be missing.
+  parts: u32
+  /// Everything, down to the last number.
+  all: u32
+}
+
+// a list says first how long it is
+const NOTHING: Levels = Levels { parts: 0, all: 1 }
+
+/// Whether something in the transaction is nested deeper than the network reads. It looked only at
+/// what has parts until version 28.
+fn Tx.too_deep(tx: Tx, version: u32) -> bool {
+  let levels = tx.levels()
+  if version < 28 { levels.parts > 500 } else { levels.all > 1_000 }
+}
+
+/// Only of what can hold things of its own kind. Everything else has a few levels at most.
+priv fn Tx.levels(tx: Tx) -> Levels {
+  let most = NOTHING
+  if tx.body.ext is .V1(data) {
+    let footprint = data.resources.footprint
+    for keys in [footprint.read_only.view_of(), footprint.read_write.view_of()] {
+      for key in keys { most = deeper(most, key_levels(key).within(8)) }
+    }
+  }
+  for op in tx.body.operations {
+    match op.body {
+      .InvokeHostFunction(call) => {
+        most = deeper(most, function_levels(call.host_function).within(7))
+        for permission in call.auth { most = deeper(most, permission_levels(permission).within(8)) }
+      },
+      .CreateClaimableBalance(new) => for claimant in new.claimants {
+        let .ClaimantTypeV0(who) = claimant
+        most = deeper(most, predicate_levels(who.predicate).within(10))
+      },
+      .RevokeSponsorship(.LedgerEntry(key)) => { most = deeper(most, key_levels(key).within(7)) },
+      _ => {},
+    }
+  }
+  if tx.bump is .Some(_) { most.within(3) } else { most }
+}
+
+/// The same with `n` things around it.
+priv fn Levels.within(l: Levels, n: u32) -> Levels { Levels { parts: l.parts + n, all: l.all + n } }
+
+priv fn deeper(a: Levels, b: Levels) -> Levels {
+  Levels { parts: std.num.max(a.parts, b.parts), all: std.num.max(a.all, b.all) }
+}
+
+priv fn key_levels(key: stellar.xdr.LedgerKey) -> Levels {
+  let .ContractData(at) = key else { return NOTHING }
+  deeper(address_levels(at.contract), value_levels(at.key)).within(2)
+}
+
+priv fn function_levels(function: stellar.xdr.HostFunction) -> Levels {
+  match function {
+    .InvokeContract(call) => call_levels(call).within(1),
+    .CreateContractV2(new) => made_levels(new).within(1),
+    .CreateContract(_) | .UploadContractWasm(_) => NOTHING,
+  }
+}
+
+priv fn call_levels(call: stellar.xdr.InvokeContractArgs) -> Levels {
+  deeper(address_levels(call.contract_address), list_levels(call.args)).within(1)
+}
+
+priv fn creation_levels(from: stellar.xdr.ContractIdPreimage, executable: stellar.xdr.ContractExecutable) -> Levels {
+  let maker = match from {
+    .Address(by) => address_levels(by.address).within(2),
+    .Asset(.Native) => Levels { parts: 2, all: 4 },
+    .Asset(_) => Levels { parts: 4, all: 7 },
+  }
+  deeper(maker, executable_levels(executable)).within(1)
+}
+
+priv fn made_levels(new: stellar.xdr.CreateContractArgsV2) -> Levels {
+  deeper(creation_levels(new.contract_id_preimage, new.executable), list_levels(new.constructor_args).within(1))
+}
+
+priv fn executable_levels(executable: stellar.xdr.ContractExecutable) -> Levels {
+  match executable {
+    .Wasm(_) | .StellarAsset => Levels { parts: 1, all: 3 },
+    .ExternalRef(link) => address_levels(link.executable_owner).within(2),
+  }
+}
+
+priv fn permission_levels(permission: stellar.xdr.SorobanAuthorizationEntry) -> Levels {
+  let signed = match permission.credentials {
+    .SourceAccount => NOTHING,
+    .Address(form) | .AddressV2(form) => signature_levels(form).within(1),
+    .AddressWithDelegates(all) => {
+      deeper(signature_levels(all.address_credentials), delegates_levels(all.delegates)).within(2)
+    },
+  }
+  deeper(signed, invocation_levels(permission.root_invocation)).within(1)
+}
+
+priv fn signature_levels(form: stellar.xdr.SorobanAddressCredentials) -> Levels {
+  deeper(address_levels(form.address), value_levels(form.signature)).within(1)
+}
+
+priv fn delegates_levels(delegates: Vec<stellar.xdr.SorobanDelegateSignature>) -> Levels {
+  let most = NOTHING
+  for one in delegates {
+    let own = deeper(address_levels(one.address), value_levels(one.signature))
+    most = deeper(most, deeper(own, delegates_levels(one.nested_delegates)).within(1))
+  }
+  most.within(1)
+}
+
+priv fn invocation_levels(call: stellar.xdr.SorobanAuthorizedInvocation) -> Levels {
+  let own = match call.function {
+    .ContractFn(args) => call_levels(args),
+    .CreateContractHostFn(new) => creation_levels(new.contract_id_preimage, new.executable),
+    .CreateContractV2HostFn(new) => made_levels(new),
+  }
+  let most = NOTHING
+  for sub in call.sub_invocations { most = deeper(most, invocation_levels(sub)) }
+  deeper(own, most).within(2)
+}
+
+priv fn predicate_levels(predicate: stellar.xdr.ClaimPredicate) -> Levels {
+  let inner = match predicate {
+    .And(parts) | .Or(parts) => {
+      let most = NOTHING
+      for part in parts { most = deeper(most, predicate_levels(part)) }
+      most.within(1)
+    },
+    .Not(.Some(part)) => {
+      let inner = predicate_levels(part.get())
+      Levels { parts: inner.parts + 1, all: inner.all + 2 }
+    },
+    .Not(.None) => Levels { parts: 1, all: 2 },
+    _ => Levels { parts: 0, all: 2 },
+  }
+  inner.within(1)
+}
+
+priv fn address_levels(address: stellar.xdr.ScAddress) -> Levels {
+  match address {
+    .Account(_) | .MuxedContract(_) => Levels { parts: 2, all: 5 },
+    .MuxedAccount(_) | .ClaimableBalance(_) => Levels { parts: 2, all: 4 },
+    .Contract(_) | .LiquidityPool(_) => Levels { parts: 1, all: 4 },
+  }
+}
+
+priv fn list_levels(values: Vec<stellar.xdr.ScVal>) -> Levels {
+  let most = NOTHING
+  for value in values { most = deeper(most, value_levels(value)) }
+  most.within(1)
+}
+
+priv fn map_levels(entries: Vec<stellar.xdr.ScMapEntry>) -> Levels {
+  let most = NOTHING
+  for entry in entries { most = deeper(most, deeper(value_levels(entry.key), value_levels(entry.val)).within(1)) }
+  // a list, which may be missing, in a type with its own name
+  Levels { parts: most.parts + 2, all: most.all + 3 }
+}
+
+priv fn value_levels(value: stellar.xdr.ScVal) -> Levels {
+  let missing = Levels { parts: 1, all: 2 }
+  let inner = match value {
+    .Vec(.Some(values)) => {
+      let list = list_levels(values)
+      Levels { parts: list.parts + 1, all: list.all + 2 }
+    },
+    .Map(.Some(entries)) => map_levels(entries),
+    .Vec(.None) | .Map(.None) => missing,
+    .ContractInstance(instance) => {
+      let storage = if instance.storage is .Some(entries) { map_levels(entries) } else { missing }
+      deeper(executable_levels(instance.executable), storage).within(1)
+    },
+    .Address(address) => address_levels(address),
+    .SError(_) => Levels { parts: 1, all: 3 },
+    .U128(_) | .I128(_) | .U256(_) | .I256(_) | .LedgerKeyNonce(_) => Levels { parts: 1, all: 2 },
+    .Bytes(_) | .String(_) | .Symbol(_) | .ExecutableTag(_) => Levels { parts: 0, all: 3 },
+    _ => Levels { parts: 0, all: 2 },
+  }
+  inner.within(1)
+}

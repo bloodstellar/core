@@ -1,0 +1,184 @@
+namespace stellar.apply
+
+const MOST_SUBENTRIES: u32 = 1000
+const MOST_U32: u32 = 4294967295
+
+/// Who pays the reserves of `id` until the end of the transaction.
+pub fn Ledger.payer_of(l: Ledger, id: stellar.xdr.PublicKey) -> Option<stellar.xdr.PublicKey> {
+  for promise in l.promises {
+    if promise.sponsored == id { return .Some(promise.sponsor) }
+  }
+  .None
+}
+
+priv fn Ledger.sum_fits(l: Ledger, a: Account, units: u32) -> bool {
+  l.version() < 18 || a.sponsoring.to_u64() + a.subentries.to_u64() + units.to_u64() <= MOST_U32.to_u64()
+}
+
+priv fn Ledger.has_slots(l: Ledger, a: Account, units: u32) -> bool {
+  if l.version() >= 11 && a.subentries > MOST_SUBENTRIES - units { return false }
+  l.sum_fits(a, units)
+}
+
+fn Ledger.price_of(l: Ledger, units: u32) -> i64 { units.to_i64() * l.header.base_reserve.to_i64() }
+
+/// Lets the account at `payer` pay `units` more reserves. `low` is the answer
+/// when it cannot afford them.
+fn Ledger.charge(
+  mut l: Ledger,
+  payer: u64,
+  units: u32,
+  low: stellar.xdr.OperationResultTr,
+) fails { Stop } {
+  let account = l.accounts.rows[payer].value
+  if l.spendable(account)? < l.price_of(units) { fail .Refused(low.clone()) }
+  if account.sponsoring > MOST_U32 - units || !l.sum_fits(account, units) { fail .TooManySponsoring }
+  l.accounts.rows[payer].value.extend(2)
+  l.accounts.rows[payer].value.sponsoring += units
+}
+
+fn Ledger.refund(mut l: Ledger, payer: u64, units: u32) fails { Stop } {
+  if l.accounts.rows[payer].value.sponsoring < units { fail .Broken("a sponsor pays for less than it should") }
+  l.accounts.rows[payer].value.sponsoring -= units
+}
+
+fn Ledger.open_payer(mut l: Ledger, id: stellar.xdr.PublicKey) -> u64 fails { Stop } {
+  let .Some(at) = l.open_account(id) else { fail .Broken("a sponsor has no account") }
+  at
+}
+
+/// Adds an entry that counts `units` times to what the account at `owner`
+/// owns. Returns who sponsors it.
+pub fn Ledger.add_subentry(
+  mut l: Ledger,
+  owner: u64,
+  units: u32,
+  low: stellar.xdr.OperationResultTr,
+) -> Option<stellar.xdr.PublicKey> fails { Stop } {
+  let sponsor = l.payer_of(l.accounts.rows[owner].value.id)
+  if sponsor is .Some(id) {
+    let payer = l.open_payer(id)?
+    if !l.has_slots(l.accounts.rows[owner].value, units) { fail .TooManySubentries }
+    l.charge(payer, units, low)?
+    l.accounts.rows[owner].value.subentries += units
+    l.accounts.rows[owner].value.extend(2)
+    l.accounts.rows[owner].value.sponsored += units
+    return sponsor
+  }
+  let account = l.accounts.rows[owner].value
+  if !l.has_slots(account, units) { fail .TooManySubentries }
+  if l.version() < 9 {
+    let reserve = l.reserve_for(account.subentries.wrapping_add(units), 0, 0)?
+    if account.balance < reserve { fail .Refused(low.clone()) }
+  } else if l.spendable(account)? < l.price_of(units) {
+    fail .Refused(low.clone())
+  }
+  l.accounts.rows[owner].value.subentries += units
+  .None
+}
+
+/// Takes an entry away again from what the account at `owner` owns.
+pub fn Ledger.drop_subentry(
+  mut l: Ledger,
+  owner: u64,
+  units: u32,
+  sponsor: Option<stellar.xdr.PublicKey>,
+) fails { Stop } {
+  if l.accounts.rows[owner].value.subentries < units { fail .Broken("an account owns less than it should") }
+  l.accounts.rows[owner].value.subentries -= units
+  let .Some(id) = sponsor else { return }
+  if id == l.accounts.rows[owner].value.id { fail .Broken("an account sponsors itself") }
+  l.release(owner, id, units)?
+}
+
+/// Ends the sponsorship of `units` reserves of the account at `owner`.
+pub fn Ledger.release(mut l: Ledger, owner: u64, sponsor: stellar.xdr.PublicKey, units: u32) fails { Stop } {
+  let payer = l.open_payer(sponsor)?
+  l.refund(payer, units)?
+  if l.accounts.rows[owner].value.sponsored < units {
+    fail .Broken("an account is sponsored for less than it should")
+  }
+  l.accounts.rows[owner].value.sponsored -= units
+}
+
+/// Pays the reserves of a claimable balance with `units` claimants that the
+/// account at `owner` creates. Returns who sponsors it, which someone always
+/// does.
+pub fn Ledger.add_claim_reserve(
+  mut l: Ledger,
+  owner: u64,
+  units: u32,
+  low: stellar.xdr.OperationResultTr,
+) -> stellar.xdr.PublicKey fails { Stop } {
+  let creator = l.accounts.rows[owner].value.id
+  if l.payer_of(creator) is .Some(id) {
+    let payer = l.open_payer(id)?
+    l.charge(payer, units, low)?
+    return id
+  }
+  l.charge(owner, units, low)?
+  creator
+}
+
+pub fn Ledger.drop_claim_reserve(mut l: Ledger, sponsor: stellar.xdr.PublicKey, units: u32) fails { Stop } {
+  let payer = l.open_payer(sponsor)?
+  l.refund(payer, units)?
+}
+
+/// Pays the reserves of an account that is not in the ledger yet.
+pub fn Ledger.add_account_reserve(
+  mut l: Ledger,
+  mut account: Account,
+  low: stellar.xdr.OperationResultTr,
+) -> Option<stellar.xdr.PublicKey> fails { Stop } {
+  let sponsor = l.payer_of(account.id)
+  if sponsor is .Some(id) {
+    let payer = l.open_payer(id)?
+    l.charge(payer, 2, low)?
+    account.extend(2)
+    account.sponsored += 2
+    return sponsor
+  }
+  if account.balance < l.reserve(account)? { fail .Refused(low.clone()) }
+  .None
+}
+
+/// Adds a signer to the account at `owner` in slot `slot` and pays its reserve.
+pub fn Ledger.add_signer(
+  mut l: Ledger,
+  owner: u64,
+  slot: u64,
+  signer: stellar.xdr.Signer,
+  low: stellar.xdr.OperationResultTr,
+) fails { Stop } {
+  let sponsor = l.payer_of(l.accounts.rows[owner].value.id)
+  if sponsor is .Some(id) {
+    let payer = l.open_payer(id)?
+    if !l.has_slots(l.accounts.rows[owner].value, 1) { fail .TooManySubentries }
+    l.charge(payer, 1, low)?
+    l.accounts.rows[owner].value.extend(2)
+    l.accounts.rows[owner].value.sponsored += 1
+  } else {
+    let account = l.accounts.rows[owner].value
+    if !l.has_slots(account, 1) { fail .TooManySubentries }
+    if l.spendable(account)? < l.price_of(1) { fail .Refused(low.clone()) }
+  }
+  l.accounts.rows[owner].value.subentries += 1
+  l.accounts.rows[owner].value.signers.insert(slot, signer.clone()) catch { std.NotFound => fail no_slot() }
+  if l.accounts.rows[owner].value.extensions >= 2 {
+    l.accounts.rows[owner].value.signer_sponsors.insert(slot, sponsor) catch { std.NotFound => fail no_slot() }
+  }
+}
+
+fn no_slot() -> Stop { .Broken("an account has no such signer") }
+
+/// Removes the signer in slot `slot` and gives its reserve back.
+pub fn Ledger.remove_signer(mut l: Ledger, owner: u64, slot: u64) fails { Stop } {
+  if l.accounts.rows[owner].value.subentries < 1 { fail .Broken("an account owns less than it should") }
+  l.accounts.rows[owner].value.subentries -= 1
+  if l.accounts.rows[owner].value.extensions >= 2 {
+    if l.accounts.rows[owner].value.signer_sponsors[slot] is .Some(id) { l.release(owner, id, 1)? }
+    let _ = l.accounts.rows[owner].value.signer_sponsors.remove(slot) catch { std.NotFound => fail no_slot() }
+  }
+  let _ = l.accounts.rows[owner].value.signers.remove(slot) catch { std.NotFound => fail no_slot() }
+}

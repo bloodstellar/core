@@ -1,0 +1,144 @@
+namespace rpc
+
+// far above the largest ledger, low enough to stop a file that unpacks forever
+const MOST_BYTES: u64 = 536_870_912
+
+// how many ledgers are read before their names go into the index
+const BATCH: u64 = 1024
+
+struct Problem { text: str }
+
+/// Opens the ledger files of a directory. It keeps the memory between files.
+struct Reader {
+  directory: str
+  packed: std.bytes.Bytes
+  scratch: std.compress.zstd.DecompressScratch
+}
+
+fn Reader.new(directory: str) -> Reader {
+  Reader {
+    directory: directory.clone(),
+    packed: std.bytes.Bytes.new(),
+    scratch: std.compress.zstd.DecompressScratch.new(),
+  }
+}
+
+fn path_of(directory: str, sequence: u32) -> str { "$directory/$sequence.xdr.zst" }
+
+/// Unpacks a ledger into the memory of `raw`.
+fn Reader.open(mut reader: Reader, sequence: u32, move raw: Vec<u8>) -> Ledger needs { std.sys.Fs } fails { Problem } {
+  let path = path_of(reader.directory, sequence)
+  reader.packed.clear()
+  raw.clear()
+  try { std.sys.Fs.read_into(path, mut reader.packed)? } catch { _ => fail Problem { text: "cannot read $path" } }
+  let ledger = try {
+    std.compress.zstd.decompress_with_scratch_into(reader.packed, MOST_BYTES, mut reader.scratch, mut raw)?
+    Ledger.read(move raw)?
+  } catch {
+    _ => fail Problem { text: "$path is damaged" }
+  }
+  if ledger.sequence != sequence { fail Problem { text: "$path holds ledger ${ledger.sequence}" } }
+  ledger
+}
+
+@derive(Copy)
+struct Moment {
+  sequence: u32
+  close_time: u64
+}
+
+/// The names in one ledger that the index takes.
+struct Names {
+  closed: Moment
+  protocol: u32
+  transactions: Vec<u32>
+  events: Vec<u32>
+}
+
+fn Names.of(ledger: Ledger) -> Names fails { stellar.xdr.Error } {
+  let transactions = Vec.with_capacity<u32>(ledger.transactions.len())
+  for transaction in ledger.transactions {
+    transactions.push(transaction_name(ledger.hash(transaction.hash)))
+    if transaction.inner is .Some(at) { transactions.push(transaction_name(ledger.hash(at))) }
+  }
+  let events = Vec.new<u32>()
+  let topics = Vec.new<Part>()
+  for event in ledger.events {
+    if event.origin is .Diagnostic { continue }
+    let content = Content.read(ledger.raw, event, mut topics)?
+    if content.contract is .Some(id) {
+      events.push(contract_name(id))
+      if !topics.is_empty() { events.push(pair_name(id, topics[0].of(ledger.raw))) }
+    }
+    for i in 0..topics.len() { events.push(topic_name(i, topics[i].of(ledger.raw))) }
+  }
+  events.sort_unstable()
+  events.dedup()
+  Names {
+    closed: Moment { sequence: ledger.sequence, close_time: ledger.close_time },
+    protocol: ledger.protocol,
+    transactions,
+    events,
+  }
+}
+
+/// Which ledgers there are.
+@derive(Copy)
+struct Window {
+  oldest: Moment
+  latest: Moment
+  /// The protocol of the latest one.
+  protocol: u32
+}
+
+/// What all requests share: which ledgers there are and what is in them.
+struct Board {
+  window: Window
+  transactions: Index
+  events: Index
+}
+
+fn Board.add(mut board: Board, names: Names) {
+  if names.closed.sequence == board.window.oldest.sequence { board.window.oldest = names.closed }
+  board.window.latest = names.closed
+  board.window.protocol = names.protocol
+  for name in names.transactions { board.transactions.add(name, names.closed.sequence) }
+  for name in names.events { board.events.add(name, names.closed.sequence) }
+}
+
+/// Reads all ledgers of the directory, on all cores, up to the newest one. If
+/// some are missing in between, it starts after the last gap.
+fn Board.load(directory: str) -> Board needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+  let sequences = Vec.new<u32>()
+  let files = try { std.sys.Fs.list(directory)? } catch { _ => fail Problem { text: "cannot read $directory" } }
+  for file in files {
+    let number = file.name.strip_suffix(".xdr.zst") ?? continue
+    let number = std.text.parse_u64(number) ?? continue
+    if number > 0 && number <= std.i32.MAX.to_u64() { sequences.push(number.to_u32()) }
+  }
+  if sequences.is_empty() { fail Problem { text: "no ledgers in $directory" } }
+  sequences.sort_unstable()
+  let end = sequences.len()
+  let first = end - 1
+  while first > 0 && sequences[first - 1] + 1 == sequences[first] { first -= 1 }
+  let moment = Moment { sequence: sequences[first], close_time: 0 }
+  let board = Board {
+    window: Window { oldest: moment, latest: moment, protocol: 0 },
+    transactions: Index.new(),
+    events: Index.new(),
+  }
+  let from = first
+  while from < end {
+    let count = std.num.min(end - from, BATCH)
+    let batch = std.tasks.all_n<Names, Problem>(count, std.tasks.Tasks.width(), { i => try read_names(directory, sequences[from + i]) })?
+    for names in batch { board.add(names) }
+    from += count
+  }
+  board
+}
+
+fn read_names(directory: str, sequence: u32) -> Names needs { std.sys.Fs } fails { Problem } {
+  let reader = Reader.new(directory)
+  let ledger = reader.open(sequence, [])?
+  try { Names.of(ledger)? } catch { _ => fail Problem { text: "${path_of(directory, sequence)} is damaged" } }
+}

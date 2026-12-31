@@ -1,0 +1,101 @@
+namespace scp_bench
+
+/// Writes a slot the way the recorder does.
+fn put_state(mut out: Vec<u8>, slot: stellar.scp.Slot, me: stellar.scp.Local, expected: Vec<u8>, mut report: Report) {
+  stellar.xdr.put_bool(mut out, slot.validated)
+  stellar.xdr.put_bool(mut out, slot.heard_from_blocking)
+  let n = slot.nomination
+  stellar.xdr.put_bool(mut out, n.started)
+  put(mut out, n.round)
+  put(mut out, n.timeouts)
+  put(mut out, n.leaders.len().to_u32())
+  for leader in n.leaders { stellar.xdr.PublicKey.write(leader, mut out) }
+  put_values(mut out, n.votes)
+  put_values(mut out, n.accepted)
+  put_values(mut out, n.candidates)
+  put_optional(mut out, n.composite)
+  put_envelopes(mut out, n.latest)
+  put_message(mut out, n.sent)
+  put_value(mut out, n.previous)
+  let b = slot.ballots
+  put(mut out, match b.phase { .Prepare => 0, .Confirm => 1, .Externalize => 2 })
+  put_place(mut out, b.current)
+  put_place(mut out, b.prepared)
+  put_place(mut out, b.prepared_prime)
+  put_place(mut out, b.commit)
+  put_place(mut out, b.high)
+  put_optional(mut out, b.locked)
+  put_envelopes(mut out, b.latest)
+  stellar.xdr.put_bool(mut out, b.heard)
+  put(mut out, b.timeouts)
+  put(mut out, b.depth.to_u32())
+  put_message(mut out, b.made)
+  put_message(mut out, b.sent)
+  stellar.xdr.put_bool(mut out, b.unsent)
+
+  put_envelopes(mut out, slot.sent())
+  put_envelopes(mut out, slot.proof(me))
+  put_envelopes(mut out, slot.messages(me, false))
+  put_standings(mut out, slot, me, expected, mut report)
+}
+
+fn put_values(mut out: Vec<u8>, values: Vec<Vec<u8>>) {
+  put(mut out, values.len().to_u32())
+  for value in values { put_value(mut out, value) }
+}
+
+fn put_optional(mut out: Vec<u8>, value: Option<Vec<u8>>) {
+  stellar.xdr.put_bool(mut out, value is .Some(_))
+  if value is .Some(v) { put_value(mut out, v) }
+}
+
+fn put_place(mut out: Vec<u8>, ballot: Option<stellar.xdr.ScpBallot>) {
+  stellar.xdr.put_bool(mut out, ballot is .Some(_))
+  if ballot is .Some(b) { put_ballot(mut out, b) }
+}
+
+fn put_message(mut out: Vec<u8>, envelope: Option<stellar.xdr.ScpEnvelope>) {
+  stellar.xdr.put_bool(mut out, envelope is .Some(_))
+  if envelope is .Some(e) { put_envelope(mut out, e) }
+}
+
+fn put_envelopes(mut out: Vec<u8>, envelopes: Vec<stellar.xdr.ScpEnvelope>) {
+  put(mut out, envelopes.len().to_u32())
+  for envelope in envelopes { put_envelope(mut out, envelope) }
+}
+
+/// The recording names the nodes that it asked about, so they are read from it.
+fn put_standings(mut out: Vec<u8>, slot: stellar.scp.Slot, me: stellar.scp.Local, expected: Vec<u8>, mut report: Report) {
+  let at = out.len()
+  let .Some(count) = (try stellar.xdr.read_u32(expected, mut at)).ok() else { return }
+  put(mut out, count)
+  for _ in 0..count {
+    let .Some(node) = (try stellar.xdr.PublicKey.read(expected, mut at)).ok() else { return }
+    at += 8
+    stellar.xdr.PublicKey.write(node, mut out)
+    put(mut out, standing_code(slot.standing(me, node, false)))
+    let standing = slot.standing(me, node, true)
+    if standing is .Agrees && is_late_by_mistake(slot, me, node) {
+      report.late_by_mistake += 1
+      standing = .Behind
+    }
+    put(mut out, standing_code(standing))
+  }
+}
+
+/// The official code says that a node is late once this one has moved on, even
+/// if the node externalized as well: its test for that is always true.
+fn is_late_by_mistake(slot: stellar.scp.Slot, me: stellar.scp.Local, node: stellar.xdr.PublicKey) -> bool {
+  slot.ballots.phase is .Externalize && slot.ballots.sent is .Some(_) && node != me.id
+    && slot.ballots.latest.any({ envelope => envelope.statement.node_id == node })
+}
+
+fn standing_code(standing: stellar.scp.Standing) -> u32 {
+  match standing {
+    .Unknown => 0,
+    .Agrees => 1,
+    .Missing => 2,
+    .Behind => 3,
+    .Disagrees => 4,
+  }
+}

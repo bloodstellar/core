@@ -1,0 +1,269 @@
+namespace stellar.apply
+
+/// Tells what moved between whom, in the words that the contract of an asset has for it.
+priv struct Teller {
+  network: [u8; 32]
+  memo: stellar.xdr.Memo
+  told: Vec<stellar.xdr.ContractEvent> = []
+}
+
+/// What an operation without a contract moved, for one that went through in this version of the
+/// protocol. `changes` is what it did to the ledger. The network tells it since version 23, so that
+/// nobody who follows the money has to know every operation.
+pub fn Tx.moves(
+  tx: Tx,
+  network: [u8; 32],
+  version: u32,
+  index: u64,
+  answer: stellar.xdr.OperationResultTr,
+  changes: Vec<stellar.xdr.LedgerEntryChange>,
+) -> Vec<stellar.xdr.ContractEvent> fails { Error } {
+  let op = tx.body.operations[index]
+  let source = address_of(op.source_account ?? tx.body.source_account)
+  let t = Teller { network, memo: tx.body.memo.clone() }
+  match op.body {
+    .CreateAccount(o) => t.pay(.Native, source, .Account(o.destination), o.starting_balance)?,
+    .Payment(o) => t.pay(o.asset, source, address_of(o.destination), o.amount)?,
+    .AccountMerge(into) => {
+      let .AccountMerge(.Success(amount)) = answer else { fail unlike() }
+      t.pay(.Native, source, address_of(into), amount)?
+    },
+    .PathPaymentStrictReceive(o) => {
+      let .PathPaymentStrictReceive(.Success(done)) = answer else { fail unlike() }
+      t.trade(source, done.offers)?
+      t.pay(o.dest_asset, source, address_of(o.destination), done.last.amount)?
+    },
+    .PathPaymentStrictSend(o) => {
+      let .PathPaymentStrictSend(.Success(done)) = answer else { fail unlike() }
+      t.trade(source, done.offers)?
+      t.pay(o.dest_asset, source, address_of(o.destination), done.last.amount)?
+    },
+    .ManageSellOffer(_) | .CreatePassiveSellOffer(_) | .ManageBuyOffer(_) => match answer {
+      .ManageSellOffer(.Success(done)) => t.trade(source, done.offers_claimed)?,
+      .CreatePassiveSellOffer(.Success(done)) => t.trade(source, done.offers_claimed)?,
+      .ManageBuyOffer(.Success(done)) => t.trade(source, done.offers_claimed)?,
+      _ => fail unlike(),
+    },
+    .Inflation => {
+      let .Inflation(.Success(payouts)) = answer else { fail unlike() }
+      for payout in payouts { t.tell(.Native, "mint", [.Account(payout.destination)], number(payout.amount))? }
+    },
+    .CreateClaimableBalance(o) => {
+      let .CreateClaimableBalance(.Success(id)) = answer else { fail unlike() }
+      t.pay(o.asset, source, .ClaimableBalance(id), o.amount)?
+    },
+    .ClaimClaimableBalance(o) => {
+      let claim = claim_in(changes)?
+      t.pay(claim.asset, .ClaimableBalance(o.balance_id), source, claim.amount)?
+    },
+    .Clawback(o) => t.tell(o.asset, "clawback", [address_of(o.from_)], number(o.amount))?,
+    .ClawbackClaimableBalance(o) => {
+      let claim = claim_in(changes)?
+      t.tell(claim.asset, "clawback", [.ClaimableBalance(o.balance_id)], number(claim.amount))?
+    },
+    .AllowTrust(o) => t.permit(tx.call(index), issued_by(tx.call(index).source, o.asset), o.trustor, changes)?,
+    .SetTrustLineFlags(o) => t.permit(tx.call(index), o.asset, o.trustor, changes)?,
+    .LiquidityPoolDeposit(o) => {
+      for (asset, amount) in growth(changes, o.liquidity_pool_id)? { t.pay(asset, source, .LiquidityPool(o.liquidity_pool_id), amount)? }
+    },
+    .LiquidityPoolWithdraw(o) => {
+      for (asset, amount) in growth(changes, o.liquidity_pool_id)? { t.pay(asset, .LiquidityPool(o.liquidity_pool_id), source, -amount)? }
+    },
+    _ => (),
+  }
+  if version < 8 && !(op.body is .Inflation) { t.even_out(source, changes)? }
+  t.told.clone()
+}
+
+priv fn unlike() -> Error { .Broken("an operation did not do what its answer says") }
+
+fn address_of(account: stellar.xdr.MuxedAccount) -> stellar.xdr.ScAddress {
+  match account {
+    .Ed25519(key) => .Account(.PublicKeyTypeEd25519(key)),
+    .MuxedEd25519(m) => .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: m.id, ed25519: m.ed25519 }),
+  }
+}
+
+/// The account behind an address, if there is one.
+priv fn owner_of(address: stellar.xdr.ScAddress) -> Option<stellar.xdr.PublicKey> {
+  match address {
+    .Account(key) => .Some(key),
+    .MuxedAccount(m) => .Some(.PublicKeyTypeEd25519(m.ed25519)),
+    _ => .None,
+  }
+}
+
+fn number(amount: i64) -> stellar.xdr.ScVal {
+  .I128(stellar.xdr.Int128Parts { hi: if amount < 0 { -1 } else { 0 }, lo: amount.cast_unsigned() })
+}
+
+fn event(contract: stellar.xdr.ScAddress, topics: Vec<stellar.xdr.ScVal>, data: stellar.xdr.ScVal) -> stellar.xdr.ContractEvent fails { Error } {
+  let .Contract(id) = contract else { fail .Broken("an asset has no contract") }
+  let body = stellar.xdr.ContractEventV0 { topics: topics.clone(), data: data.clone() }
+  stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(id), type_: .Contract, body: .V0(body) }
+}
+
+/// What people call an asset, with the account that makes it.
+priv fn asset_text(asset: stellar.xdr.Asset) -> Vec<u8> {
+  let (code, maker) = match asset {
+    .Native => return std.bytes.of_str("native"),
+    .CreditAlphanum4(a) => (a.asset_code.to_vec(), a.issuer),
+    .CreditAlphanum12(a) => (a.asset_code.to_vec(), a.issuer),
+  }
+  let .PublicKeyTypeEd25519(key) = maker
+  let out = [letter for letter in code if letter != 0]
+  out.push_bytes(std.bytes.of_str(":${stellar.strkey.show(.Account(key))}"))
+  out
+}
+
+priv fn Teller.tell(
+  mut t: Teller,
+  asset: stellar.xdr.Asset,
+  what: str,
+  who: Vec<stellar.xdr.ScAddress>,
+  data: stellar.xdr.ScVal,
+) fails { Error } {
+  let topics: Vec<stellar.xdr.ScVal> = [.Symbol(std.bytes.of_str(what))]
+  for address in who { topics.push(.Address(if owner_of(address) is .Some(key) { .Account(key) } else { address })) }
+  topics.push(.String(asset_text(asset)))
+  let contract = stellar.tx.asset_contract(t.network, asset) catch { why => fail unreadable(why) }
+  t.told.push(event(contract, topics, data)?)
+}
+
+/// An asset has no amount in the hands of the one who makes it: what comes from there is new, and
+/// what goes there is gone.
+priv fn Teller.move_to(
+  mut t: Teller,
+  asset: stellar.xdr.Asset,
+  from: stellar.xdr.ScAddress,
+  to: stellar.xdr.ScAddress,
+  amount: i64,
+  data: stellar.xdr.ScVal,
+) fails { Error } {
+  let maker = issuer(asset)
+  let made = maker is .Some(_) && owner_of(from) == maker
+  let gone = maker is .Some(_) && owner_of(to) == maker
+  if made == gone { return t.tell(asset, "transfer", [from, to], data)? }
+  if made { t.tell(asset, "mint", [to], data)? } else { t.tell(asset, "burn", [from], number(amount))? }
+}
+
+/// Tells of money that was meant for someone. Many people can be behind one account, and then the
+/// address or the memo says who of them it is for.
+priv fn Teller.pay(
+  mut t: Teller,
+  asset: stellar.xdr.Asset,
+  from: stellar.xdr.ScAddress,
+  to: stellar.xdr.ScAddress,
+  amount: i64,
+) fails { Error } {
+  let who: Option<stellar.xdr.ScVal> = match to {
+    .MuxedAccount(m) => .Some(.U64(m.id)),
+    .Account(_) => match t.memo {
+      .None => .None,
+      .Text(text) => .Some(.String(text.clone())),
+      .Id(id) => .Some(.U64(id)),
+      .Hash(hash) => .Some(.Bytes(hash.to_vec())),
+      .Return(hash) => .Some(.Bytes(hash.to_vec())),
+    },
+    _ => .None,
+  }
+  let data = number(amount)
+  if who is .Some(id) {
+    data = .Map(.Some([
+      stellar.xdr.ScMapEntry { key: .Symbol(std.bytes.of_str("amount")), val: number(amount) },
+      stellar.xdr.ScMapEntry { key: .Symbol(std.bytes.of_str("to_muxed_id")), val: id.clone() },
+    ]))
+  }
+  t.move_to(asset, from, to, amount, data)?
+}
+
+/// Tells of all that `taker` bought on the way, and of what that cost.
+priv fn Teller.trade(mut t: Teller, taker: stellar.xdr.ScAddress, trades: Vec<stellar.xdr.ClaimAtom>) fails { Error } {
+  for trade in trades {
+    let (maker, cost, paid, goods, got) = match trade {
+      .V0(a) => (stellar.xdr.ScAddress.Account(.PublicKeyTypeEd25519(a.seller_ed25519)), a.asset_bought, a.amount_bought, a.asset_sold, a.amount_sold),
+      .OrderBook(a) => (stellar.xdr.ScAddress.Account(a.seller_id), a.asset_bought, a.amount_bought, a.asset_sold, a.amount_sold),
+      .LiquidityPool(a) => (stellar.xdr.ScAddress.LiquidityPool(a.liquidity_pool_id), a.asset_bought, a.amount_bought, a.asset_sold, a.amount_sold),
+    }
+    t.move_to(cost, taker, maker, paid, number(paid))?
+    t.move_to(goods, maker, taker, got, number(got))?
+  }
+}
+
+/// Tells what the owner of a line may do with it now, and before that what came out of the pools
+/// that they had to leave.
+priv fn Teller.permit(
+  mut t: Teller,
+  call: Call,
+  asset: stellar.xdr.Asset,
+  owner: stellar.xdr.PublicKey,
+  changes: Vec<stellar.xdr.LedgerEntryChange>,
+) fails { Error } {
+  // before version 3 an issuer could allow itself something, and nothing came of it
+  if owner == call.source { return }
+  let pools: Vec<Name> = []
+  let flags: Option<u32> = .None
+  for change in changes {
+    if change is .Removed(.Trustline(line)) && line.asset is .PoolShare(id) { pools.push(Name { hash: id }) }
+    if change is .Updated(entry) && entry.data is .Trustline(line) && line.asset == line_asset(asset) { flags = .Some(line.flags) }
+  }
+  pools.sort()
+  for pool in pools {
+    let id = pool.hash
+    for (part, amount) in growth(changes, id)? {
+      if amount == 0 { continue }
+      let to: stellar.xdr.ScAddress = if issuer(part) == .Some(owner) { .Account(owner) } else {
+        let name = share_claim(call, id, part) catch { stop => fail stop.why() }
+        .ClaimableBalance(.ClaimableBalanceIdTypeV0(name))
+      }
+      t.move_to(part, .LiquidityPool(id), to, -amount, number(-amount))?
+    }
+  }
+  let .Some(now) = flags else { fail unlike() }
+  t.tell(asset, "set_authorized", [.Account(owner)], .Bool(now & AUTHORIZED != 0))?
+}
+
+/// Before version 8 an operation could go by an account as it was before another one, and so make
+/// lumens out of nothing or lose some. Whoever ran it is said to have made or burned them.
+priv fn Teller.even_out(mut t: Teller, source: stellar.xdr.ScAddress, changes: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
+  let more: i64 = 0
+  for change in changes {
+    match change {
+      .State(entry) => if entry.data is .Account(account) { more -= account.balance },
+      .Created(entry) | .Updated(entry) => if entry.data is .Account(account) { more += account.balance },
+      _ => (),
+    }
+  }
+  if more < 0 { t.tell(.Native, "burn", [source], number(-more))? }
+  if more > 0 {
+    let later = std.mem.replace(mut t.told, [])
+    t.tell(.Native, "mint", [source], number(more))?
+    t.told.append_move(later)
+  }
+}
+
+/// The claimable balance that an operation took out of the ledger.
+priv fn claim_in(changes: Vec<stellar.xdr.LedgerEntryChange>) -> stellar.xdr.ClaimableBalanceEntry fails { Error } {
+  for change in changes { if change is .State(entry) && entry.data is .ClaimableBalance(claim) { return claim.clone() } }
+  fail unlike()
+}
+
+/// How much more a pool has of its two assets than before an operation. One that is gone has
+/// nothing.
+priv fn growth(changes: Vec<stellar.xdr.LedgerEntryChange>, id: [u8; 32]) -> Vec<(stellar.xdr.Asset, i64)> fails { Error } {
+  let (before, after) = (Option<stellar.xdr.LiquidityPoolEntryConstantProduct>.None, Option<stellar.xdr.LiquidityPoolEntryConstantProduct>.None)
+  for change in changes {
+    let (entry, is_old) = match change {
+      .State(entry) => (entry.clone(), true),
+      .Updated(entry) => (entry.clone(), false),
+      _ => continue,
+    }
+    let .LiquidityPool(pool) = entry.data else { continue }
+    if pool.liquidity_pool_id != id { continue }
+    let .LiquidityPoolConstantProduct(body) = pool.body
+    if is_old { before = .Some(body) } else { after = .Some(body) }
+  }
+  let .Some(old) = before else { fail unlike() }
+  let (a, b) = if after is .Some(new) { (new.reserve_a, new.reserve_b) } else { (0i64, 0i64) }
+  [(old.params.asset_a, a - old.reserve_a), (old.params.asset_b, b - old.reserve_b)]
+}

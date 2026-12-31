@@ -1,0 +1,176 @@
+namespace stellar.apply
+
+/// One entry of the ledger. A row stays in its table after the entry is gone,
+/// so a row number is good for as long as the table is.
+pub struct Row<V> {
+  pub value: V
+  pub live: bool = true
+  /// The ledger that last touched the entry.
+  pub modified: u32 = 0
+  /// Entries that were ever sponsored keep an empty slot for a sponsor.
+  pub sponsorable: bool = false
+  pub sponsor: Option<stellar.xdr.PublicKey> = .None
+}
+
+/// What a row was before it changed. `old` is `.None` for an entry that did
+/// not exist.
+struct Note<V> {
+  at: u64
+  old: Option<Row<V>>
+  noted: u64
+}
+
+/// Where a level starts, and where the one around it does.
+@derive(Copy)
+pub struct Mark {
+  outer: u64
+  start: u64
+}
+
+/// All entries of one kind, with a log of what they were before they changed.
+/// A level is a stretch of the log: going back undoes it, and the first note
+/// about each row in it says what the level changed.
+pub struct Table<K, V> {
+  index: Map<K, u64>
+  pub rows: Vec<Row<V>>
+  /// For each row, how long the log was after its last note.
+  noted: Vec<u64>
+  log: Vec<Note<V>>
+  /// How many notes were dropped from the front of the log.
+  dropped: u64
+  /// Where the innermost level starts.
+  start: u64
+  /// How often a key was asked for that this table has never seen.
+  pub unknown: u64
+}
+
+pub fn Table.new<K, V>() -> Table<K, V> {
+  Table { index: Map.new(), rows: [], noted: [], log: [], dropped: 0, start: 0, unknown: 0 }
+}
+
+fn Table.row_of<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> Option<u64> {
+  if t.index.index_of_opt(key) is .Some(slot) { .Some(t.index.values_view()[slot]) } else { .None }
+}
+
+/// The row of an entry, to read it.
+pub fn Table.find<K: std.Eq + std.Hash, V>(mut t: Table<K, V>, key: K) -> Option<u64> {
+  let .Some(at) = t.row_of(key) else {
+    t.unknown += 1
+    return .None
+  }
+  if t.rows[at].live { .Some(at) } else { .None }
+}
+
+/// If there is such an entry, for a caller that does not mind if there is not.
+pub fn Table.has<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> bool {
+  if t.row_of(key) is .Some(at) { t.rows[at].live } else { false }
+}
+
+/// The row of an entry, to change it in ledger `ledger`.
+pub fn Table.open<K: std.Eq + std.Hash, V: std.Clone>(
+  mut t: Table<K, V>,
+  key: K,
+  ledger: u32,
+) -> Option<u64> {
+  let .Some(at) = t.find(key) else { return .None }
+  t.open_row(at, ledger)
+  .Some(at)
+}
+
+pub fn Table.open_row<K, V: std.Clone>(mut t: Table<K, V>, at: u64, ledger: u32) {
+  t.touch(at)
+  t.rows[at].modified = ledger
+}
+
+fn Table.touch<K, V: std.Clone>(mut t: Table<K, V>, at: u64) {
+  if t.is_touched(at) { return }
+  let old: Option<Row<V>> = if t.rows[at].live { .Some(t.rows[at].clone()) } else { .None }
+  t.log.push(Note { at, old, noted: t.noted[at] })
+  t.noted[at] = t.dropped + t.log.len()
+}
+
+/// If the innermost level has touched a row.
+pub fn Table.is_touched<K, V>(t: Table<K, V>, at: u64) -> bool { t.noted[at] > t.start }
+
+/// Adds an entry, or brings one back that is gone.
+pub fn Table.add<K: std.Eq + std.Hash, V: std.Clone>(
+  mut t: Table<K, V>,
+  move key: K,
+  move row: Row<V>,
+) -> u64 {
+  if t.row_of(key) is .Some(at) {
+    t.touch(at)
+    t.rows[at] = row
+    return at
+  }
+  let at = t.rows.len()
+  t.log.push(Note { at, old: .None, noted: 0 })
+  t.rows.push(row)
+  t.noted.push(t.dropped + t.log.len())
+  t.index.insert(key, at)
+  at
+}
+
+pub fn Table.remove<K, V: std.Clone>(mut t: Table<K, V>, at: u64) {
+  t.touch(at)
+  t.rows[at].live = false
+}
+
+/// Opens a level inside the current one.
+pub fn Table.enter<K, V>(mut t: Table<K, V>) -> Mark {
+  let outer = t.start
+  t.start = t.dropped + t.log.len()
+  Mark { outer, start: t.start }
+}
+
+/// Closes the level, and any left open inside it, and leaves what it changed to
+/// the outer one.
+pub fn Table.leave<K, V>(mut t: Table<K, V>, mark: Mark) { t.start = mark.outer }
+
+/// The row that `step_back` would change, or `.None` at the start of the level.
+pub fn Table.last_change<K, V>(t: Table<K, V>, mark: Mark) -> Option<u64> {
+  if t.dropped + t.log.len() <= mark.start { return .None }
+  .Some(t.log[t.log.len() - 1].at)
+}
+
+pub fn Table.step_back<K, V>(mut t: Table<K, V>) {
+  let .Some(note) = t.log.try_pop() else { return }
+  let at = note.at
+  t.noted[at] = note.noted
+  match move note.old {
+    .Some(row) => { t.rows[at] = row },
+    .None => { t.rows[at].live = false },
+  }
+}
+
+/// Closes the level and takes back what it changed.
+pub fn Table.undo<K, V>(mut t: Table<K, V>, mark: Mark) {
+  while t.last_change(mark) is .Some(_) { t.step_back() }
+  t.leave(mark)
+}
+
+/// Forgets how to undo what happened so far.
+pub fn Table.settle<K, V>(mut t: Table<K, V>) {
+  t.dropped += t.log.len()
+  t.start = t.dropped
+  t.log.clear()
+}
+
+/// The rows the level touched, each once, and the note that says what each was
+/// when the level started.
+pub fn Table.touched<K, V>(t: Table<K, V>) -> Vec<(u64, u64)> { t.touched_from(t.start - t.dropped) }
+
+/// The same for everything since the last `settle`, whatever levels are open.
+fn Table.touched_in_all<K, V>(t: Table<K, V>) -> Vec<(u64, u64)> { t.touched_from(0) }
+
+fn Table.touched_from<K, V>(t: Table<K, V>, first: u64) -> Vec<(u64, u64)> {
+  let seen: Set<u64> = Set.new()
+  let found: Vec<(u64, u64)> = []
+  for note in first..t.log.len() {
+    let at = t.log[note].at
+    if seen.insert(at) { found.push((at, note)) }
+  }
+  found
+}
+
+pub fn Table.before<K, V>(t: Table<K, V>, note: u64) -> view Option<Row<V>> { t.log[note].old }

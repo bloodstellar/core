@@ -1,0 +1,150 @@
+namespace stellar.values
+
+fn list_of(type: stellar.xdr.ScSpecTypeDef) -> stellar.xdr.ScSpecTypeDef { .Vec(std.Box.new(stellar.xdr.ScSpecTypeVec { element_type: type.clone() })) }
+
+fn map_of(key: stellar.xdr.ScSpecTypeDef, val: stellar.xdr.ScSpecTypeDef) -> stellar.xdr.ScSpecTypeDef {
+  .Map(std.Box.new(stellar.xdr.ScSpecTypeMap { key_type: key.clone(), value_type: val.clone() }))
+}
+
+fn named(name: str) -> stellar.xdr.ScSpecTypeDef { .Udt(stellar.xdr.ScSpecTypeUdt { name: std.bytes.of_str(name) }) }
+
+fn field(name: str, type: stellar.xdr.ScSpecTypeDef) -> stellar.xdr.ScSpecUdtStructFieldV0 {
+  stellar.xdr.ScSpecUdtStructFieldV0 { doc: [], name: std.bytes.of_str(name), type_: type.clone() }
+}
+
+// a struct, a list with a name, an enum that holds things, a numbered one, and an error
+fn types() -> Vec<stellar.xdr.ScSpecEntry> {
+  let whole = std.bytes.of_str("Whole")
+  let parts = std.bytes.of_str("Parts")
+  [
+    .UdtStructV0(stellar.xdr.ScSpecUdtStructV0 {
+      doc: [], lib: [], name: std.bytes.of_str("Order"),
+      fields: [field("who", .Address), field("amount", .I128), field("note", .Option(std.Box.new(stellar.xdr.ScSpecTypeOption { value_type: .Symbol })))],
+    }),
+    .UdtStructV0(stellar.xdr.ScSpecUdtStructV0 { doc: [], lib: [], name: std.bytes.of_str("Pair"), fields: [field("0", .U32), field("1", .Bool)] }),
+    .UdtUnionV0(stellar.xdr.ScSpecUdtUnionV0 {
+      doc: [], lib: [], name: std.bytes.of_str("Share"),
+      cases: [
+        .VoidV0(stellar.xdr.ScSpecUdtUnionCaseVoidV0 { doc: [], name: whole }),
+        .TupleV0(stellar.xdr.ScSpecUdtUnionCaseTupleV0 { doc: [], name: std.bytes.of_str("Part"), type_: [.U32] }),
+        .TupleV0(stellar.xdr.ScSpecUdtUnionCaseTupleV0 { doc: [], name: parts, type_: [.U32, .U32] }),
+      ],
+    }),
+    .UdtEnumV0(stellar.xdr.ScSpecUdtEnumV0 {
+      doc: [], lib: [], name: std.bytes.of_str("Color"),
+      cases: [stellar.xdr.ScSpecUdtEnumCaseV0 { doc: [], name: std.bytes.of_str("Red"), value: 3 }],
+    }),
+    .UdtErrorEnumV0(stellar.xdr.ScSpecUdtErrorEnumV0 {
+      doc: [], lib: [], name: std.bytes.of_str("Error"),
+      cases: [stellar.xdr.ScSpecUdtErrorEnumCaseV0 { doc: std.bytes.of_str("Nothing is left."), name: std.bytes.of_str("Empty"), value: 7 }],
+    }),
+  ]
+}
+
+const WHO: str = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ"
+const MUXED: str = "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAACJUQ"
+const CONTRACT: str = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"
+
+test "a value is read from what it is shown as" {
+  let same = [
+    (stellar.xdr.ScSpecTypeDef.Bool, "true"),
+    (.Void, "null"),
+    (.U32, "4294967295"),
+    (.I32, "-2147483648"),
+    (.U64, "\"18446744073709551615\""),
+    (.I64, "\"-9223372036854775808\""),
+    (.Timepoint, "\"1750000000\""),
+    (.Duration, "\"0\""),
+    (.U128, "\"340282366920938463463374607431768211455\""),
+    (.I128, "\"-170141183460469231731687303715884105728\""),
+    (.I128, "\"170141183460469231731687303715884105727\""),
+    (.U256, "\"115792089237316195423570985008687907853269984665640564039457584007913129639935\""),
+    (.I256, "\"-57896044618658097711785492504343953926634992332820282019728792003956564819968\""),
+    (.Bytes, "\"00ff10\""),
+    (.BytesN(stellar.xdr.ScSpecTypeBytesN { n: 2 }), "\"a0b1\""),
+    (.String, "\"a \\\"quoted\\\" text\\n\""),
+    (.Symbol, "\"up_to_32_letters_digits_and__\""),
+    (.Address, "\"$WHO\""),
+    (.Address, "\"$CONTRACT\""),
+    (.MuxedAddress, "\"$MUXED\""),
+    (list_of(.U32), "[1,2,3]"),
+    (list_of(list_of(.Bool)), "[[],[true]]"),
+    (map_of(.Symbol, .U32), "{\"a\":1,\"b\":2}"),
+    (.Tuple(stellar.xdr.ScSpecTypeTuple { value_types: [.U32, .Symbol] }), "[5,\"five\"]"),
+    (named("Pair"), "[5,false]"),
+    (named("Share"), "\"Whole\""),
+    (named("Share"), "{\"Part\":4}"),
+    (named("Share"), "{\"Parts\":[4,5]}"),
+    (named("Color"), "\"Red\""),
+    (.Val, "{\"u64\":\"5\"}"),
+    (.Val, "null"),
+  ]
+  for (type, json) in same { assert show_as(read(json, type, types())?, type, types()) == json }
+}
+
+test "a struct is read whatever the order of its fields" {
+  let v = read("{\"note\":null,\"amount\":5,\"who\":\"$WHO\"}", named("Order"), types())?
+  assert show(v) == "{\"amount\":\"5\",\"note\":null,\"who\":\"$WHO\"}"
+  // what may be missing can be left out
+  assert show(read("{\"who\":\"$WHO\",\"amount\":\"5\"}", named("Order"), types())?) == show(v)
+}
+
+test "what does not fit a type is refused with the reason" {
+  let wrong = [
+    (stellar.xdr.ScSpecTypeDef.U32, "4294967296", "4294967296 is not a whole number of 32 bits without a sign"),
+    (.U32, "-1", "-1 is not a whole number of 32 bits without a sign"),
+    (.U32, "1.5", "1.5 is not a whole number of 32 bits without a sign"),
+    (.I32, "2147483648", "2147483648 is not a whole number of 32 bits"),
+    (.I128, "\"170141183460469231731687303715884105728\"", "\"170141183460469231731687303715884105728\" is not a whole number of 128 bits"),
+    (.Bool, "1", "1 is not true or false"),
+    (.Bytes, "\"0f0\"", "\"0f0\" is not bytes, two digits each"),
+    (.BytesN(stellar.xdr.ScSpecTypeBytesN { n: 2 }), "\"00\"", "\"00\" is not 2 bytes"),
+    (.Symbol, "\"no spaces\"", "\"no spaces\" is not a symbol: up to 32 letters, digits and underscores"),
+    (.Address, "\"$MUXED\"", "\"$MUXED\" is not an address that starts with G or C"),
+    (.Address, "\"GABC\"", "\"GABC\" is not an address"),
+    (list_of(.U32), "5", "5 is not a list"),
+    (map_of(.U32, .U32), "[[1,2],[1,3]]", "[[1,2],[1,3]] is not a map: a key is there twice"),
+    (named("Order"), "{\"who\":\"$WHO\"}", "the field `amount` of Order is missing"),
+    (named("Order"), "{\"what\":1}", "Order has no field `what`"),
+    (named("Share"), "\"Half\"", "Share has no case `Half`"),
+    (named("Share"), "{\"Whole\":1}", "`Whole` holds nothing"),
+    (named("Share"), "{\"Parts\":[1]}", "[1] is not a list of the 2 values of `Parts`"),
+    (named("Color"), "\"Blue\"", "\"Blue\" is not a case of Color"),
+    (named("Shape"), "1", "the contract does not describe the type Shape"),
+    (.Val, "5", "5 is not a value with its type, such as {\"u32\":5}"),
+    (.U32, "{", "this is no JSON: {"),
+  ]
+  for (type, json, why) in wrong {
+    let told = try { show(read(json, type, types())?) } catch { e => e.text }
+    assert told == why
+  }
+}
+
+test "arguments go by their names or their places" {
+  let input = stellar.xdr.ScSpecFunctionInputV0 { doc: [], name: std.bytes.of_str("a"), type_: .U32 }
+  let f = stellar.xdr.ScSpecFunctionV0 { doc: [], name: std.bytes.of_str("add"), inputs: [input, stellar.xdr.ScSpecFunctionInputV0 { name: std.bytes.of_str("b"), ..input.clone() }], outputs: [.U32] }
+  for json in ["{\"b\":2,\"a\":1}", "[1,2]"] { assert [show(v) for v in read_args(json, f, [])?] == ["1", "2"] }
+  let wrong = [
+    ("[1]", "`add` takes a, b, and got 1 of them"),
+    ("{\"a\":1}", "`add` takes a, b: `b` is missing"),
+    ("{\"c\":1}", "`add` takes a, b, not `c`"),
+    ("5", "5 is not a list or an object: `add` takes a, b"),
+  ]
+  for (json, why) in wrong {
+    let told = try { "${read_args(json, f, [])?.len()}" } catch { e => e.text }
+    assert told == why
+  }
+}
+
+test "the keys of a map are in the order of the ledger" {
+  let numbers = map_of(.I64, .Bool)
+  assert show_as(read("[[5,true],[-5,true],[0,true]]", numbers, [])?, numbers, []) == "[[\"-5\",true],[\"0\",true],[\"5\",true]]"
+  // as bytes, so capitals come before the underscore and that before small letters
+  assert show(read("{\"b\":1,\"_\":1,\"B\":1,\"aa\":1,\"a\":1}", map_of(.Symbol, .U32), [])?) == "{\"B\":1,\"_\":1,\"a\":1,\"aa\":1,\"b\":1}"
+}
+
+test "errors have the names that the contract gave them" {
+  assert explain_as(.Contract(7), types()) == "Error.Empty, error 7 of the contract: Nothing is left."
+  assert explain_as(.Contract(8), types()) == "error 8 of the contract"
+  assert explain_as(.Auth(.InvalidAction), types()) == "the permissions: that is not allowed"
+}

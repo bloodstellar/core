@@ -1,0 +1,469 @@
+namespace stellar.apply
+
+/// Whose side a trade rounds to. A payment along a path has to move an exact
+/// amount at one end.
+@derive(Copy, Eq)
+pub enum Rounding {
+  Normal
+  StrictSend
+  StrictReceive
+}
+
+/// What both sides of a trade allow. The resting offer gives wheat and is paid
+/// in sheep.
+@derive(Copy)
+pub struct Bounds {
+  pub wheat_send: i64 = MOST
+  pub wheat_receive: i64 = MOST
+  pub sheep_send: i64 = MOST
+  pub sheep_receive: i64 = MOST
+}
+
+@derive(Copy)
+pub struct Trade {
+  pub wheat: i64
+  pub sheep: i64
+  /// If the offer still has something to give after the trade.
+  pub wheat_stays: bool
+}
+
+fn exact(answer: Option<i64>) -> i64 fails { Stop } {
+  let .Some(amount) = answer else { fail .Broken("a trade is worth more than an amount can hold") }
+  amount
+}
+
+fn value_of(n: i32, d: i32, send: i64, receive: i64) -> Big {
+  times(send, n.to_i64()).least(times(receive, d.to_i64()))
+}
+
+/// The most that can be sent at this price, without losing a last unit of what
+/// is received to rounding.
+fn amount_worth(n: i32, d: i32, send: i64, receive: i64) -> i64 fails { Stop } {
+  let limit = times(receive, d.to_i64()).plus(Big { hi: 0, lo: d.to_u64() - 1 }).least(times(MOST, d.to_i64()))
+  exact(times(send, n.to_i64()).least(limit).over(n.to_i64(), false))?
+}
+
+/// The trade before the check that rounding did not move the price too far.
+pub fn raw_trade(
+  version: u32,
+  price: stellar.xdr.Price,
+  bounds: Bounds,
+  rounding: Rounding,
+) -> Trade fails { Stop } {
+  let n = price.n.to_i64()
+  let d = price.d.to_i64()
+  let offered = value_of(price.n, price.d, bounds.wheat_send, bounds.sheep_receive)
+  let wanted = value_of(price.d, price.n, bounds.sheep_send, bounds.wheat_receive)
+  let wheat_stays = offered > wanted
+  let wheat: i64 = 0
+  let sheep: i64 = 0
+  if wheat_stays {
+    if rounding == .StrictSend {
+      wheat = exact(wanted.over(n, false))?
+      sheep = std.num.min(bounds.sheep_send, bounds.sheep_receive)
+    } else if n > d || rounding == .StrictReceive {
+      wheat = exact(wanted.over(n, false))?
+      sheep = exact(share(wheat, n, d, true))?
+    } else {
+      sheep = if version >= 29 {
+        amount_worth(price.d, price.n, bounds.sheep_send, bounds.wheat_receive)?
+      } else {
+        exact(wanted.over(d, false))?
+      }
+      wheat = exact(share(sheep, d, n, false))?
+    }
+  } else if n > d {
+    wheat = if version >= 29 {
+      amount_worth(price.n, price.d, bounds.wheat_send, bounds.sheep_receive)?
+    } else {
+      exact(offered.over(n, false))?
+    }
+    sheep = exact(share(wheat, n, d, false))?
+  } else {
+    sheep = exact(offered.over(d, false))?
+    wheat = exact(share(sheep, d, n, true))?
+  }
+  if wheat > std.num.min(bounds.wheat_receive, bounds.wheat_send) { fail .Broken("wheat out of bounds") }
+  if sheep > std.num.min(bounds.sheep_receive, bounds.sheep_send) { fail .Broken("sheep out of bounds") }
+  Trade { wheat, sheep, wheat_stays }
+}
+
+/// If the trade is within one percent of the price.
+fn fair(price: stellar.xdr.Price, wheat: i64, sheep: i64, may_favor_wheat: bool) -> bool {
+  let given = times(100 * price.n.to_i64(), wheat)
+  let paid = times(100 * price.d.to_i64(), sheep)
+  if may_favor_wheat && paid > given { return true }
+  let off = if given > paid { given.minus(paid) } else { paid.minus(given) }
+  off <= times(price.n.to_i64(), wheat)
+}
+
+pub fn trade(
+  version: u32,
+  price: stellar.xdr.Price,
+  bounds: Bounds,
+  rounding: Rounding,
+) -> Trade fails { Stop } {
+  let deal = raw_trade(version, price, bounds, rounding)?
+  if deal.wheat > 0 && deal.sheep > 0 {
+    let given = times(deal.wheat, price.n.to_i64())
+    let paid = times(deal.sheep, price.d.to_i64())
+    if deal.wheat_stays && paid < given { fail .Broken("rounding favored the taker") }
+    if !deal.wheat_stays && paid > given { fail .Broken("rounding favored the offer") }
+    if fair(price, deal.wheat, deal.sheep, rounding != .Normal) { return deal }
+    if rounding != .Normal { fail .Broken("rounding moved the price too far") }
+  } else if rounding == .StrictSend {
+    if deal.sheep == 0 { fail .Broken("nothing was sent") }
+    return deal
+  }
+  Trade { wheat: 0, sheep: 0, wheat_stays: deal.wheat_stays }
+}
+
+/// How much of an offer can still trade.
+pub fn adjusted(version: u32, price: stellar.xdr.Price, wheat_send: i64, sheep_receive: i64) -> i64 fails { Stop } {
+  trade(version, price, Bounds { wheat_send, sheep_receive }, .Normal)?.wheat
+}
+
+/// What versions before 10 let an offer of `wheat` trade, and if the bounds
+/// made it less.
+pub fn old_trade(
+  version: u32,
+  price: stellar.xdr.Price,
+  wheat: i64,
+  bounds: Bounds,
+) -> (Trade, bool) fails { Stop } {
+  let n = price.n.to_i64()
+  let d = price.d.to_i64()
+  let reduced = wheat > bounds.wheat_receive
+  let given = std.num.min(wheat, bounds.wheat_receive)
+  let paid = share(given, n, d, version >= 3)
+  if version >= 3 && paid is .None { reduced = true }
+  let sheep = paid ?? MOST
+  reduced = reduced || sheep > bounds.sheep_send
+  sheep = std.num.min(sheep, bounds.sheep_send)
+  let worth = share(sheep, d, n, false)
+  let received = if version >= 3 { std.num.min(given, worth ?? MOST) } else { exact(worth)? }
+  (Trade { wheat: received, sheep, wheat_stays: false }, reduced)
+}
+
+/// What a trader wants from the market: up to `wheat_receive` of one asset for
+/// up to `sheep_send` of another.
+pub struct Wish {
+  pub trader: stellar.xdr.PublicKey
+  pub sheep: stellar.xdr.Asset
+  pub wheat: stellar.xdr.Asset
+  pub sheep_send: i64
+  pub wheat_receive: i64
+  pub rounding: Rounding
+  /// The most the trader pays for one unit of wheat. A payment takes any price.
+  pub price: Option<stellar.xdr.Price> = .None
+  /// If offers at exactly that price are left alone.
+  pub passive: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+  Done
+  Partial
+  BadPrice
+  CrossSelf
+  TooMany
+}
+
+pub struct Deal {
+  pub outcome: Outcome
+  pub sheep: i64 = 0
+  pub wheat: i64 = 0
+  pub trail: Vec<stellar.xdr.ClaimAtom> = []
+}
+
+fn atom(version: u32, offer: stellar.xdr.OfferEntry, wheat: i64, sheep: i64) -> stellar.xdr.ClaimAtom {
+  if version < 18 {
+    let .PublicKeyTypeEd25519(seller_ed25519) = offer.seller_id
+    return .V0(stellar.xdr.ClaimOfferAtomV0 {
+      seller_ed25519,
+      offer_id: offer.offer_id,
+      asset_sold: offer.selling,
+      amount_sold: wheat,
+      asset_bought: offer.buying,
+      amount_bought: sheep,
+    })
+  }
+  .OrderBook(stellar.xdr.ClaimOfferAtom {
+    seller_id: offer.seller_id,
+    offer_id: offer.offer_id,
+    asset_sold: offer.selling,
+    amount_sold: wheat,
+    asset_bought: offer.buying,
+    amount_bought: sheep,
+  })
+}
+
+/// Reserves what an offer can still trade in the purses of its seller, or with
+/// `sign` -1 gives it back.
+pub fn Ledger.hold(mut l: Ledger, at: u64, sign: i64) fails { Stop } {
+  let offer = l.offers.rows[at].value
+  let (seller, selling, buying) = (offer.seller_id, offer.selling, offer.buying)
+  let most = raw_trade(l.version(), offer.price, Bounds { wheat_send: offer.amount }, .Normal)?
+  let into = l.open_purse(seller, buying)
+  l.promise_to_take(into, sign * most.sheep)?
+  let from = l.open_purse(seller, selling)
+  l.promise_to_give(from, sign * most.wheat)?
+}
+
+/// Takes an offer out of the ledger. Its liabilities are gone already.
+pub fn Ledger.close_offer(mut l: Ledger, at: u64) fails { Stop } {
+  let .Some(owner) = l.open_account(l.offers.rows[at].value.seller_id) else {
+    fail .Broken("an offer has no account")
+  }
+  l.drop_subentry(owner, 1, l.offers.rows[at].sponsor)?
+  l.remove_offer(at)
+}
+
+/// Trades with one offer. Returns `.None` when nothing can be traded, which only
+/// happens before version 10.
+priv fn Ledger.cross(mut l: Ledger, at: u64, wish: Wish) -> Option<(Trade, bool)> fails { Stop } {
+  if l.version() < 10 { return l.old_cross(at, wish)? }
+  let seller = l.offers.rows[at].value.seller_id
+  if l.accounts.find(seller) is .None { fail .Broken("an offer has no account") }
+  l.hold(at, -1)?
+  let into = l.open_purse(seller, wish.sheep)
+  let from = l.open_purse(seller, wish.wheat)
+  let version = l.version()
+  let price = l.offers.rows[at].value.price
+  let amount = l.offers.rows[at].value.amount
+  let left = adjusted(version, price, std.num.min(amount, l.can_give(from)?), l.can_take(into)?)?
+  let bounds = Bounds {
+    wheat_send: std.num.min(left, l.can_give(from)?),
+    wheat_receive: wish.wheat_receive,
+    sheep_send: wish.sheep_send,
+    sheep_receive: l.can_take(into)?,
+  }
+  let deal = trade(version, price, bounds, wish.rounding)?
+  if !l.move_balance(into, deal.sheep)? { fail .Broken("a seller got too much") }
+  if !l.move_balance(from, - deal.wheat)? { fail .Broken("a seller gave too much") }
+  left = if deal.wheat_stays {
+    adjusted(version, price, std.num.min(left - deal.wheat, l.can_give(from)?), l.can_take(into)?)?
+  } else {
+    0
+  }
+  l.offers.rows[at].value.amount = left
+  if left == 0 { l.close_offer(at)? } else { l.hold(at, 1)? }
+  .Some((deal, left == 0))
+}
+
+priv fn Ledger.old_cross(mut l: Ledger, at: u64, wish: Wish) -> Option<(Trade, bool)> fails { Stop } {
+  let seller = l.offers.rows[at].value.seller_id
+  let price = l.offers.rows[at].value.price
+  let amount = l.offers.rows[at].value.amount
+  if l.accounts.find(seller) is .None { fail .Broken("an offer has no account") }
+  let into = l.find_purse(seller, wish.sheep)
+  let from = l.find_purse(seller, wish.wheat)
+  let worth = if wish.sheep is .Native {
+    MOST
+  } else {
+    share(l.can_take(into)?, price.d.to_i64(), price.n.to_i64(), false) ?? MOST
+  }
+  let most = std.num.min(amount, std.num.min(worth, l.can_give(from)?))
+  let bounds = Bounds { wheat_receive: wish.wheat_receive, sheep_send: wish.sheep_send }
+  let (deal, reduced) = old_trade(l.version(), price, most, bounds)?
+  let taken = false
+  if deal.wheat == 0 || deal.sheep == 0 {
+    if reduced { return .None }
+    deal = Trade { wheat: 0, sheep: 0, wheat_stays: false }
+    taken = true
+  }
+  taken = taken || amount <= deal.wheat
+  let left = if taken { 0 } else { most - deal.wheat }
+  if left == 0 { l.close_offer(at)? } else { l.offers.rows[at].value.amount = left }
+  if deal.sheep != 0 {
+    let into = l.open_purse(seller, wish.sheep)
+    if !l.move_balance(into, deal.sheep)? { return .None }
+  }
+  if deal.wheat != 0 {
+    let from = l.open_purse(seller, wish.wheat)
+    if !l.move_balance(from, - deal.wheat)? { return .None }
+  }
+  .Some((deal, left == 0))
+}
+
+const TRADING_OFF: u32 = 1
+const WHOLE: i64 = 10000
+const KEPT: i64 = WHOLE - POOL_FEE.to_i64()
+
+const LOST_OFFER: i64 = 289733046
+/// Who sponsors that offer in ledger 34793621 of the public network. The
+/// network lost track of it, and its history can only be applied by writing it
+/// down here.
+const LOST_SPONSOR: [u8; 32] = [
+  0x25, 0xb1, 0x42, 0x56, 0xd9, 0xc9, 0xaf, 0xa0, 0xbd, 0x50, 0xec, 0xa1, 0x33, 0xea, 0xf1, 0x4d,
+  0xe0, 0x1e, 0x27, 0xb3, 0xa9, 0x50, 0xd2, 0xc8, 0x8d, 0x79, 0x93, 0x4d, 0x2c, 0x78, 0x6e, 0xd3,
+]
+
+/// Trades with the order book, best offer first.
+priv fn Ledger.trade_book(mut l: Ledger, wish: Wish, most: i64) -> Deal fails { Stop } {
+  let deal = Deal { outcome: .Done }
+  let version = l.version()
+  let left = Wish { ..wish.clone() }
+  if left.sheep_send <= 0 || left.wheat_receive <= 0 { return deal }
+  if most == 0 && version >= 18 {
+    deal.outcome = .TooMany
+    return deal
+  }
+  while l.best_offer(wish.wheat, wish.sheep) is .Some(at) {
+    let level = l.enter()
+    l.offers.open_row(at, l.header.ledger_seq)
+    if l.header.ledger_seq == 34793621 && l.offers.rows[at].value.offer_id == LOST_OFFER && l.network == MAINNET {
+      l.offers.rows[at].sponsorable = true
+      l.offers.rows[at].sponsor = .Some(.PublicKeyTypeEd25519(LOST_SPONSOR))
+    }
+    let offer = l.offers.rows[at].value
+    let refusal: Option<Outcome> = if wish.refuses(offer.price) {
+      .Some(.BadPrice)
+    } else if offer.seller_id == wish.trader {
+      .Some(.CrossSelf)
+    } else {
+      .None
+    }
+    if refusal is .Some(outcome) {
+      l.undo(level)
+      deal.outcome = outcome
+      return deal
+    }
+    if l.freezes(offer.seller_id, offer.selling) || l.freezes(offer.seller_id, offer.buying) {
+      l.hold(at, -1)?
+      l.close_offer(at)?
+      l.leave(level)
+      continue
+    }
+    if deal.trail.len().to_i64() >= most {
+      l.undo(level)
+      deal.outcome = .TooMany
+      return deal
+    }
+    let resting = offer.clone()
+    let .Some((swap, taken)) = l.cross(at, left)? else {
+      l.undo(level)
+      deal.outcome = .Partial
+      return deal
+    }
+    l.leave(level)
+    deal.trail.push(atom(version, resting, swap.wheat, swap.sheep))
+    deal.sheep += swap.sheep
+    deal.wheat += swap.wheat
+    left.sheep_send -= swap.sheep
+    left.wheat_receive -= swap.wheat
+    if swap.wheat_stays || left.sheep_send <= 0 || left.wheat_receive <= 0 { return deal }
+    if !taken {
+      deal.outcome = .Partial
+      return deal
+    }
+  }
+  if version >= 10 { deal.outcome = .Partial }
+  deal
+}
+
+/// If the trader does not want to pay this much.
+fn Wish.refuses(wish: Wish, price: stellar.xdr.Price) -> bool {
+  let .Some(limit) = wish.price else { return false }
+  let asked = price.n.to_i64() * limit.d.to_i64()
+  let offered = limit.n.to_i64() * price.d.to_i64()
+  asked > offered || (wish.passive && asked == offered)
+}
+
+/// If the network froze the line of an account for this asset.
+pub fn Ledger.freezes_line(l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> bool {
+  if l.frozen_lines.is_empty() || asset is .Native { return false }
+  l.frozen_lines.contains(LineKey { owner, asset: line_asset(asset) })
+}
+
+/// If the network froze what holds this asset for an account.
+pub fn Ledger.freezes(l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> bool {
+  if asset is .Native { return l.frozen_accounts.contains(owner) }
+  l.freezes_line(owner, asset)
+}
+
+pub fn pool_id(x: stellar.xdr.Asset, y: stellar.xdr.Asset) -> [u8; 32] {
+  let params = if x < y { parameters(x, y) } else { parameters(y, x) }
+  let out: Vec<u8> = []
+  stellar.xdr.LiquidityPoolParameters.write(.LiquidityPoolConstantProduct(params), mut out)
+  std.crypto.sha256(out)
+}
+
+/// What the pool of the two assets would take and give, or `.None` if it cannot
+/// serve this trade.
+priv fn Ledger.quote(mut l: Ledger, wish: Wish, most: i64) -> Option<(i64, i64)> {
+  let version = l.version()
+  if version < 18 || wish.rounding == .Normal || l.flags() & TRADING_OFF != 0 { return .None }
+  if most == 0 && version < 29 { return .None }
+  let .Some(at) = l.pools.find(Name { hash: pool_id(wish.sheep, wish.wheat) }) else { return .None }
+  let pool = l.pools.rows[at].value
+  if pool.reserve_a <= 0 || pool.reserve_b <= 0 { return .None }
+  let (into, from) = if wish.sheep == pool.a {
+    (pool.reserve_a, pool.reserve_b)
+  } else {
+    (pool.reserve_b, pool.reserve_a)
+  }
+  if wish.rounding == .StrictSend {
+    sent_to_pool(into, from, wish.sheep_send)
+  } else {
+    taken_from_pool(into, from, wish.wheat_receive)
+  }
+}
+
+/// What goes into a pool and what comes out of it if `sheep` go in. `into` and `from` say how much
+/// there is on both sides.
+pub fn sent_to_pool(into: i64, from: i64, sheep: i64) -> Option<(i64, i64)> {
+  if sheep > MOST - into { return .None }
+  let wheat = big_share(KEPT, times(from, sheep), times(WHOLE, into).plus(times(KEPT, sheep)), false)?
+  if wheat == 0 { .None } else { .Some((sheep, wheat)) }
+}
+
+/// The same if `wheat` are to come out.
+pub fn taken_from_pool(into: i64, from: i64, wheat: i64) -> Option<(i64, i64)> {
+  if wheat >= from { return .None }
+  let sheep = big_share(WHOLE, times(into, wheat), times(from - wheat, KEPT), true)?
+  if sheep > MOST - into { .None } else { .Some((sheep, wheat)) }
+}
+
+/// Trades with the order book or with a pool, whichever gives the better price.
+/// `most` is how many offers may still be crossed.
+pub fn Ledger.trade(mut l: Ledger, wish: Wish, mut most: i64) -> Deal fails { Stop } {
+  let version = l.version()
+  let quote = l.quote(wish, most)
+  let level = l.enter()
+  let deal = l.trade_book(wish, most)?
+  let crossed = deal.trail.len().to_i64()
+  let .Some((sheep, wheat)) = quote else {
+    l.leave(level)
+    most -= crossed
+    return deal
+  }
+  if deal.outcome == .Done && times(sheep, deal.wheat) > times(wheat, deal.sheep) {
+    l.leave(level)
+    most -= crossed
+    return deal
+  }
+  l.undo(level)
+  if version >= 27 {
+    if version < 29 && crossed >= most { return Deal { outcome: .TooMany } }
+    most -= crossed
+  }
+  let id = pool_id(wish.sheep, wish.wheat)
+  let .Some(at) = l.open_pool(id) else { fail .Broken("a pool is gone") }
+  if wish.sheep == l.pools.rows[at].value.a {
+    l.pools.rows[at].value.reserve_a += sheep
+    l.pools.rows[at].value.reserve_b -= wheat
+  } else {
+    l.pools.rows[at].value.reserve_b += sheep
+    l.pools.rows[at].value.reserve_a -= wheat
+  }
+  if version < 29 { most -= 1 }
+  let atom = stellar.xdr.ClaimLiquidityAtom {
+    liquidity_pool_id: id,
+    asset_sold: wish.wheat,
+    amount_sold: wheat,
+    asset_bought: wish.sheep,
+    amount_bought: sheep,
+  }
+  Deal { outcome: .Done, sheep, wheat, trail: [.LiquidityPool(atom)] }
+}

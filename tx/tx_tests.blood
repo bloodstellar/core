@@ -1,0 +1,84 @@
+namespace stellar.tx
+
+fn network(name: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str(name)) }
+
+fn someone(name: str) -> Key { Key { secret: std.crypto.sha256(name) } }
+
+// a call of a contract on testnet, in ledger 6,524,493
+const CALL: str = "AAAAAgAAAADhXaYgEwB/aTD+wdcFTCJPNyNU+cY17NK13Qc7W1YWLwAAHeAAY3+vAAAADQAAAAIAAAAAAAAAAQAAAAAAY45XAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAYAAAAAAAAAAFtiXU8cjtIf65zb4Hi8BSQXwVBZ4WtmsATDa/5OEMmTQAAAAlpbmNyZW1lbnQAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAAAAdRKjq+SiRpJywXXoyL02HfG6axuRMKNYwbyDOn0wBd+QAAAAEAAAAGAAAAAW2JdTxyO0h/rnNvgeLwFJBfBUFnha2awBMNr/k4QyZNAAAAFAAAAAEAAwCNAAAAAAAAAIQAAAAAAAAdfAAAAAFbVhYvAAAAQEg4dTVlzivdCt7qoLvBx3fhZFwaInfy2eJPpvMpfNPxvkWPIyUlGDNWRl52GFOHVgMQDqoLxgbAjMzKuNSLYQw="
+
+test "a transaction is known by the hash that the network gives it" {
+  let envelope = stellar.xdr.TransactionEnvelope.decode(std.enc.base64_decode_vec(CALL, .Standard)?)?
+  let id = hash(network("Test SDF Network ; September 2015"), envelope)?
+  assert std.enc.hex_str(id) == "028c9852bd05b168c4c80a242e7445928475ae765d73ec198f101df344507ef0"
+  let .Tx(e) = envelope else { return }
+  let .Ed25519(source) = e.tx.source_account else { return }
+  assert std.crypto.ed25519_verify(source, id.to_vec(), e.signatures[0].signature) is .Valid
+  // on another network the same transaction is another one
+  let elsewhere = hash(network("Public Global Stellar Network ; September 2015"), envelope)?
+  assert std.crypto.ed25519_verify(source, elsewhere.to_vec(), e.signatures[0].signature) is .Invalid
+}
+
+test "the oldest envelope and the present one hold the same transaction" {
+  let key = someone("anna")
+  let id = network("Test SDF Network ; September 2015")
+  let old = stellar.xdr.TransactionV0 {
+    source_account_ed25519: key.public(),
+    fee: 100,
+    seq_num: 7,
+    time_bounds: .Some(stellar.xdr.TimeBounds { min_time: 0, max_time: 9 }),
+    memo: .None,
+    operations: [stellar.xdr.Operation { source_account: .None, body: .Inflation }],
+    ext: .V0,
+  }
+  let hash_of_old = hash(id, .TxV0(stellar.xdr.TransactionV0Envelope { tx: old.clone(), signatures: [] }))?
+  let sent: stellar.xdr.TransactionEnvelope = .TxV0(stellar.xdr.TransactionV0Envelope { tx: old, signatures: [key.sign(hash_of_old)] })
+  let .Tx(e) = modern(sent) else { assert false; return }
+  assert hash(id, .Tx(e.clone()))? == hash_of_old && e.signatures.len() == 1 && e.tx.cond is .Time(_)
+  assert modern(.Tx(e)) is .Tx(_)
+}
+
+test "a key is read from its text, and only from that" {
+  let key = someone("anna")
+  let read = Key.read(key.reveal()) ?? someone("nobody")
+  assert read.secret == key.secret
+  assert Key.read(stellar.strkey.show(.Account(key.public()))) is .None
+  assert Key.read("") is .None
+}
+
+test "someone signs only what is asked of them" {
+  let (anna, ben) = (someone("anna"), someone("ben"))
+  let id = network("a network")
+  let entry = stellar.xdr.SorobanAuthorizationEntry {
+    credentials: .Address(stellar.xdr.SorobanAddressCredentials { address: anna.address(), nonce: 5, signature_expiration_ledger: 0, signature: .Void }),
+    root_invocation: stellar.xdr.SorobanAuthorizedInvocation {
+      function: .ContractFn(stellar.xdr.InvokeContractArgs { contract_address: .Contract([1; 32]), function_name: b"pay".to_vec(), args: [.U32(1)] }),
+      sub_invocations: [],
+    },
+  }
+  assert stellar.tx.asked(entry) is .Some(.Account(who)) && who == anna.id()
+  let .Address(agreed) = permitted(entry, 100, anna.vouch(permission_hash(id, entry, 100)?)).credentials else { return }
+  assert agreed.signature_expiration_ledger == 100 && agreed.nonce == 5
+  // who pays for a transaction has agreed to it by that
+  let own = stellar.xdr.SorobanAuthorizationEntry { credentials: .SourceAccount, ..entry.clone() }
+  assert stellar.tx.asked(own) is .None && permitted(own, 100, .Void).credentials is .SourceAccount
+  // whose permission it is belongs to what is signed in the newer kind, and not in the older
+  let .Address(form) = entry.credentials else { return }
+  let newer = stellar.xdr.SorobanAuthorizationEntry { credentials: .AddressV2(form.clone()), ..entry.clone() }
+  let to_ben = stellar.xdr.SorobanAuthorizationEntry { credentials: .AddressV2(stellar.xdr.SorobanAddressCredentials { address: ben.address(), ..form.clone() }), ..entry.clone() }
+  assert permission_hash(id, newer, 100)? != permission_hash(id, entry, 100)?
+  assert permission_hash(id, newer, 100)? != permission_hash(id, to_ben, 100)?
+  assert permitted(newer, 100, .Void).credentials is .AddressV2(given) && given.signature_expiration_ledger == 100
+  // and to what those sign who do it for someone else
+  let contract: stellar.xdr.ScAddress = .Contract([1; 32])
+  let along = delegated(entry, [contract, ben.address()])
+  assert permission_hash(id, along, 100)? == permission_hash(id, newer, 100)?
+  let others = delegates_of(countersigned(permitted(along, 100, .Void), 1, .U32(7)))
+  assert others.len() == 2 && others[0] is .Account(_) && others[1] is .Contract(_)
+}
+
+test "a result is told in words" {
+  assert explain(.TxBadSeq) == "another transaction of the account came first"
+  assert explain(.TxFailed([.OpInner(.InvokeHostFunction(.Trapped))])) == "it was stopped"
+  assert explain(.TxFailed([.OpNoAccount])) == "the operation was refused"
+}

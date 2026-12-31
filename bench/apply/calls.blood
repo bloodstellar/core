@@ -1,0 +1,374 @@
+namespace apply_bench
+
+/// Runs the contracts of 64 ledgers of mainnet that end with a checkpoint, and
+/// compares what each did with what the network recorded. With `wanted` it only
+/// says which entries are missing for that, and with `codes` it writes the code
+/// of every contract into a folder. With such a folder behind the rest, contracts
+/// run what lies there under the name of their own code, and with `whole` they
+/// run their own in the same way.
+fn calls(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  match args.len() {
+    3 if args[0] != "codes" => repeat(args)?,
+    4 if args[0] == "codes" => repeat(args)?,
+    4 if args[0] == "calls" => provide { Afresh } { repeat(args)? },
+    _ => fail usage(),
+  }
+}
+
+/// The files of a folder that `codes` has made, by the hash in their names.
+fn codes_in(folder: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { Problem } {
+  let codes: Map<str, Vec<u8>> = Map.new()
+  let entries = std.sys.Fs.list(folder) catch { _ => fail Problem { text: "cannot look into $folder" } }
+  for entry in entries {
+    let name = entry.name
+    if !name.ends_with(".wasm") { continue }
+    let hash = name[..name.len() - 5]
+    codes.insert("$hash", std.sys.Fs.read("$folder/$name") catch { _ => fail Problem { text: "cannot read $folder/$name" } })
+  }
+  codes
+}
+
+fn Desk.write_codes(d: Desk, folder: str) needs { std.sys.Fs } fails { Problem } {
+  let .Some(l) = d.ledger else { return }
+  std.sys.Fs.make_dir_all(folder) catch { _ => fail Problem { text: "cannot make $folder" } }
+  for row in l.pieces.rows {
+    if !row.live || !row.value.is_code() { continue }
+    let code = row.value.code() catch { why => fail Problem { text: "the code of a contract: $why" } }
+    let name = std.enc.hex_32(std.crypto.sha256(code))
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(code)
+    std.sys.Fs.write("$folder/$name.wasm", bytes) catch { _ => fail Problem { text: "cannot write into $folder" } }
+  }
+}
+
+/// The official host, but it reads the code of a contract in the ledger for every
+/// call, where the network gets it ready once. Since that is more work than the
+/// calls have asked for, they may do as much as they need.
+layer Afresh: stellar.apply.Contracts needs { stellar.apply.Contracts } {
+  fn room() -> u64 { stellar.apply.Contracts.room() }
+
+  fn start(room: u64, version: u32) { stellar.apply.Contracts.start(room, version) }
+
+  fn learn(_room: u64, _code: [u8]) {}
+
+  fn forget(_room: u64, _name: stellar.apply.Name) {}
+
+  fn call(
+    room: u64,
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+  ) -> stellar.apply.Ran {
+    let (free, roomy) = (tx.clone(), terms.clone())
+    if tx.body.ext is .V1(data) {
+      let resources = stellar.xdr.SorobanResources { instructions: std.u32.MAX, ..data.resources.clone() }
+      free.body.ext = .V1(stellar.xdr.SorobanTransactionData { resources, ..data.clone() })
+    }
+    roomy.settings.compute.tx_memory_limit = std.u32.MAX
+    let ran = stellar.apply.Contracts.call(room, roomy, header, free, scene)
+    stellar.apply.Ran { instructions: 0, memory: 0, ..ran }
+  }
+}
+
+fn repeat(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  let dir = args[1]
+  let last = number(args[2])?
+  let ledgers: Vec<Closed> = []
+  let scratch = std.compress.zstd.DecompressScratch.new()
+  for seq in last - CHECKPOINT + 1..=last {
+    let raw = load("$dir/$seq.xdr.zst", mut scratch)?
+    let batch = stellar.xdr.LedgerCloseMetaBatch.decode(raw) catch { e => fail Problem { text: "ledger $seq: $e" } }
+    for meta in batch.ledger_close_metas { ledgers.push(closed(meta)) }
+  }
+  let desk = Desk.new(60)
+  desk.runs = true
+  if args[0] == "calls" && args.len() > 3 && args[3] != "whole" { desk.codes = .Some(codes_in(args[3])?) }
+  let buckets = top_buckets(dir, last)?
+  let library = (try std.sys.Fs.read("$dir/library.xdr")).ok() ?? Vec.new<u8>()
+  try {
+    desk.open(library, buckets, ledgers)?
+    if args[0] == "codes" {
+      desk.write_codes(args[3])?
+      return
+    }
+    for i in 1..ledgers.len() { desk.close(ledgers[i])? }
+  } catch {
+    Problem { text } => fail Problem { text },
+    stellar.apply.Error.Broken(why) => fail Problem { text: why },
+    e => fail Problem { text: "$e" },
+  }
+  if args[0] == "wanted" {
+    let keys = ""
+    for key in desk.wanted.items() { keys.push("$key\n") }
+    try { std.sys.Stdio.write_out(keys)? } catch { _ => fail Problem { text: "cannot write" } }
+    return
+  }
+  say_counts(desk.counts, desk.report)?
+}
+
+/// The upper levels of the bucket list of a checkpoint, as far as they are
+/// there, older ones first.
+fn top_buckets(dir: str, seq: u32) -> Vec<stellar.buckets.Bucket> needs { std.sys.Fs } fails { Problem } {
+  let has = std.sys.Fs.read("$dir/history-${hex(seq)}.json") catch { _ => fail Problem { text: "no state of ledger $seq" } }
+  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
+  let out: Vec<stellar.buckets.Bucket> = []
+  for level in state.live {
+    let file = "$dir/bucket-${std.enc.hex_32(level.snap)}.xdr.gz"
+    let there = std.sys.Fs.exists(file) catch { _ => fail Problem { text: "cannot look for $file" } }
+    if !there { break }
+    out.push(bucket_of(dir, level.curr)?)
+    out.push(bucket_of(dir, level.snap)?)
+  }
+  out.reverse()
+  out
+}
+
+/// Gathers what is known about the state before `ledgers`: what never changed
+/// since, what the upper buckets say about later, and what the records of the
+/// ledgers themselves say about earlier.
+fn Desk.open(
+  mut d: Desk,
+  library: [u8],
+  buckets: Vec<stellar.buckets.Bucket>,
+  ledgers: Vec<Closed>,
+) needs { stellar.apply.Contracts } fails { stellar.xdr.Error, stellar.apply.Error } {
+  let first = ledgers[0].header.ledger_seq
+  let l = stellar.apply.Ledger.new(d.network, ledgers[0].header.clone())
+  d.look_through(mut l, library, first)?
+  // the library says what is gone by now, and not since when
+  d.doubted = d.gone.clone()
+  for bucket in buckets { d.look_through(mut l, bucket.bytes, first)? }
+  let seen: Set<Vec<u8>> = Set.new()
+  for now in ledgers {
+    for tx in now.applied { d.look_back(mut l, tx.fees, mut seen)? }
+    for tx in now.applied {
+      let done = effects(tx.meta)
+      d.look_back(mut l, done.before, mut seen)?
+      for changes in done.operations { d.look_back(mut l, changes, mut seen)? }
+      d.look_back(mut l, done.after, mut seen)?
+    }
+    for tx in now.applied { d.look_back(mut l, tx.refunds, mut seen)? }
+    for upgrade in now.upgrades { d.look_back(mut l, upgrade.changes, mut seen)? }
+  }
+  for tx in ledgers[0].applied { take_all(mut l, tx)? }
+  for upgrade in ledgers[0].upgrades { take(mut l, upgrade.changes)? }
+  l.settle()
+  l.wake()?
+  d.ledger = .Some(l)
+}
+
+/// Takes over what has been as it is since before ledger `first`. The sizes of
+/// the state are those that count for all ledgers but that one.
+fn Desk.look_through(mut d: Desk, mut l: stellar.apply.Ledger, raw: [u8], first: u32) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    stellar.xdr.advance(raw, mut at, 4)?
+    match move stellar.xdr.BucketEntry.read(raw, mut at)? {
+      .Liveentry(entry) | .Initentry(entry) => {
+        let sizes = entry.data is .ConfigSetting(.LiveSorobanStateSizeWindow(_))
+        if entry.last_modified_ledger_seq < first || sizes {
+          let _ = d.doubted.remove(stellar.apply.piece_name(stellar.state.key_of(entry))?)
+          l.put(entry)?
+        }
+      },
+      .Deadentry(key) => {
+        l.drop(key)?
+        let _ = d.gone.insert(stellar.apply.piece_name(key)?)
+      },
+      .Metaentry(_) => (),
+    }
+  }
+}
+
+/// The first thing that is recorded about an entry says what it was before.
+fn Desk.look_back(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  changes: Vec<stellar.xdr.LedgerEntryChange>,
+  mut seen: Set<Vec<u8>>,
+) fails { stellar.xdr.Error } {
+  for change in changes {
+    let key = match change {
+      .Created(entry) | .Updated(entry) | .State(entry) | .Restored(entry) => stellar.state.key_of(entry),
+      .Removed(key) => key.clone(),
+    }
+    if !seen.insert(stellar.state.key_bytes(key)?) { continue }
+    let _ = d.doubted.remove(stellar.apply.piece_name(key)?)
+    match change {
+      .State(entry) => l.put(entry.clone())?,
+      .Created(_) => {
+        l.drop(key)?
+        let _ = d.gone.insert(stellar.apply.piece_name(key)?)
+      },
+      .Restored(entry) if entry.data is .ContractData(_) || entry.data is .ContractCode(_) => {
+        l.drop(key)?
+        l.archive(entry)?
+      },
+      _ => (),
+    }
+  }
+}
+
+/// If enough is known to run a contract. Lifetimes that nothing was recorded
+/// about were not raised, so they are taken to be as long as they can be.
+fn Desk.can_run(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  terms: stellar.apply.Terms,
+  footprint: stellar.xdr.LedgerFootprint,
+) -> bool fails { stellar.xdr.Error } {
+  let can = true
+  let until = l.header.ledger_seq + terms.settings.archival.max_entry_ttl - 1
+  for keys in [footprint.read_only.clone(), footprint.read_write.clone()] {
+    for key in keys {
+      let name = stellar.apply.piece_name(key)?
+      if !l.knows(key)? && !d.gone.contains(name) {
+        let _ = d.wanted.insert(base64(stellar.state.key_bytes(key)?))
+        can = false
+        continue
+      }
+      if l.read(key)? is .Some(entry) && (entry.data is .ContractData(_) || entry.data is .ContractCode(_)) {
+        let life = stellar.xdr.LedgerKeyTtl { key_hash: name.hash }
+        if l.read(.Ttl(life))? is .None {
+          let data = stellar.xdr.TtlEntry { key_hash: name.hash, live_until_ledger_seq: until }
+          l.put(stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .Ttl(data), ext: .V0 })?
+        }
+      }
+    }
+  }
+  can
+}
+
+/// Gives other code to what a call runs. What the network has counted in the
+/// code stays, so the work that a call may do is the same.
+fn Desk.exchange(mut d: Desk, mut l: stellar.apply.Ledger, footprint: stellar.xdr.LedgerFootprint) fails { stellar.xdr.Error } {
+  let codes = d.codes.take() ?? return
+  for keys in [footprint.read_only.clone(), footprint.read_write.clone()] {
+    for key in keys {
+      let .ContractCode(_) = key else { continue }
+      let .Some(entry) = l.read(key)? else { continue }
+      let .ContractCode(code) = entry.data else { continue }
+      let other = codes.get(std.enc.hex_32(code.hash)) ?? continue
+      if code.code != other {
+        bump(mut d.counts, "times that a contract got other code")
+        l.put(stellar.xdr.LedgerEntry { data: .ContractCode(stellar.xdr.ContractCodeEntry { code: other, ..code.clone() }), ..entry.clone() })?
+      }
+    }
+  }
+  d.codes = .Some(codes)
+}
+
+/// Runs a contract and compares what it did with what is recorded about it. The
+/// record is what counts for those that come after it.
+fn Desk.call(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  terms: stellar.apply.Terms,
+  tx: stellar.apply.Tx,
+  index: u64,
+  fee: i64,
+  official: Applied,
+  mut later: Map<stellar.apply.Name, u32>,
+) needs { stellar.apply.Contracts } fails { stellar.xdr.Error, stellar.apply.Error } {
+  let .V1(data) = tx.body.ext else { return }
+  if operation_results(official.result) is .None { return }
+  let footprint = data.resources.footprint
+  for key in footprint.read_write {
+    let name = stellar.apply.piece_name(key)?
+    if later.remove(name) is .Some(until) { l.raise(name, until) }
+  }
+  let version = l.version()
+  let what = "version $version ${operation_name(tx.body.operations[0].body)}"
+  if !d.can_run(mut l, terms, footprint)? {
+    bump(mut d.counts, "$what: not run, entries are missing")
+    return
+  }
+  d.exchange(mut l, footprint)?
+  let level = l.enter()
+  let raises: Map<stellar.apply.Name, u32> = Map.new()
+  let ours = stellar.apply.Effects { wanted: true }
+  let (verdict, used) = l.run_contract(terms, tx, l.seed(index), mut raises, mut ours)?
+  let answer = tx.answer(verdict, fee, version)
+  let own_fixed = terms.fixed_fee(tx, version)
+  let (fixed, rest) = resources_paid(official.meta)
+  // what is recorded is the result after the refund
+  l.give_back(tx, tx.resource_fee() - own_fixed - rest, mut answer)?
+  l.undo(level)
+  let theirs = effects(official.meta).operations
+  let place = "${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} $what"
+  let how = if official.result.result is .TxSuccess(_) || official.result.result is .TxFeeBumpInnerSuccess(_) { "ok" } else { "failed" }
+  let notes: Vec<str> = []
+  if result_bytes(answer)? != result_bytes(official.result)? {
+    notes.push("result\n  official ${base64(result_bytes(official.result)?)}\n  ours     ${base64(result_bytes(answer)?)}")
+  }
+  let same_changes = same_operations(ours.operations, theirs)?
+  if !same_changes { notes.push("changes") }
+  if own_fixed != fixed { notes.push("fixed fee, official $fixed ours $own_fixed") }
+  if notes.is_empty() && used != rest && l.guessed(footprint)? {
+    bump(mut d.counts, "$what $how: same, but for rent over a lifetime that is not known")
+    return
+  }
+  if notes.is_empty() && used < rest && d.codes is .Some(_) {
+    bump(mut d.counts, "$what $how: same, but for less rent of the code")
+    return
+  }
+  if used != rest { notes.push("refundable fee, official $rest ours $used") }
+  if notes.is_empty() {
+    bump(mut d.counts, "$what $how: same")
+    return
+  }
+  if d.doubts(footprint)? {
+    bump(mut d.counts, "$what $how: differs, but something that is gone may have been there")
+    return
+  }
+  bump(mut d.counts, "$what $how: DIFFERS")
+  for note in notes { d.say("$place $note") }
+  if !same_changes && !ours.operations.is_empty() { d.differences(ours.operations[0], theirs[0])? }
+}
+
+/// If a contract may have looked at something that is gone by now.
+fn Desk.doubts(d: Desk, footprint: stellar.xdr.LedgerFootprint) -> bool fails { stellar.xdr.Error } {
+  for key in footprint.read_only { if d.doubted.contains(stellar.apply.piece_name(key)?) { return true } }
+  for key in footprint.read_write { if d.doubted.contains(stellar.apply.piece_name(key)?) { return true } }
+  false
+}
+
+/// If a lifetime that a contract may have paid for is one of those that nothing
+/// was recorded about.
+priv fn stellar.apply.Ledger.guessed(
+  l: stellar.apply.Ledger,
+  footprint: stellar.xdr.LedgerFootprint,
+) -> bool fails { stellar.xdr.Error } {
+  for key in footprint.read_write {
+    let life = stellar.xdr.LedgerKeyTtl { key_hash: stellar.apply.piece_name(key)?.hash }
+    if l.read(.Ttl(life))? is .Some(entry) && entry.last_modified_ledger_seq == 0 { return true }
+  }
+  false
+}
+
+/// Takes over what is recorded about a contract. That it paid for something it
+/// only read shows after its stage.
+fn take_call(
+  mut l: stellar.apply.Ledger,
+  tx: stellar.apply.Tx,
+  official: Applied,
+  mut later: Map<stellar.apply.Name, u32>,
+) fails { stellar.xdr.Error } {
+  let .V1(data) = tx.body.ext else { return }
+  let reads: Set<stellar.apply.Name> = Set.new()
+  for key in data.resources.footprint.read_only { let _ = reads.insert(stellar.apply.piece_name(key)?) }
+  for changes in effects(official.meta).operations {
+    for change in changes {
+      if change is .Updated(entry) && entry.data is .Ttl(life) {
+        let name = stellar.apply.Name { hash: life.key_hash }
+        if reads.contains(name) {
+          later.insert(name, std.num.max(later.get(name) ?? 0, life.live_until_ledger_seq))
+          continue
+        }
+      }
+      if change is .State(entry) && entry.data is .Ttl(_) { continue }
+      take(mut l, [change.clone()])?
+    }
+  }
+}

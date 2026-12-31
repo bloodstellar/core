@@ -1,0 +1,105 @@
+namespace town
+
+/// Someone who owns nothing that would keep them from leaving, but for those who sign for them. The
+/// versions 5 to 7 pay out twice what someone has who leaves twice, which has to stay little.
+fn Town.someone_free(mut t: Town) -> Option<u64> {
+  let l = t.ledger
+  let free = [at for at in t.sight.accounts if {
+    let a = l.accounts.rows[at].value
+    a.id != t.id(0) && !(t.crowded && a.id == t.id(1)) && !t.outcasts.contains(a.id) && a.subentries.to_u64() == a.signers.len() && a.sponsoring == 0 && !a.immutable() &&
+      (l.version() >= 8 || a.balance < 1_000_000 * COIN)
+  }]
+  t.one_of(free)
+}
+
+/// Someone leaves, hands over all they have, and then goes on as if they were still there. At
+/// times they come back in between.
+fn Town.parting(mut t: Town) -> Option<Scene> {
+  let version = t.ledger.version()
+  let at = t.someone_free()?
+  let account = t.ledger.accounts.rows[at].value.clone()
+  let who = account.id
+  let heir = t.resident()
+  // whoever pays for them is a good heir too
+  let payers: Vec<stellar.xdr.PublicKey> = []
+  if t.ledger.accounts.rows[at].sponsor is .Some(id) { payers.push(id) }
+  for payer in account.signer_sponsors { if payer is .Some(id) { payers.push(id) } }
+  if !payers.is_empty() && t.chance(60) { heir = payers[t.below(payers.len())] }
+  if heir == who { return .None }
+  let deeds: Vec<Deed> = []
+  if t.chance(40) { deeds.push(Deed { by: who, body: trusts_key(t.signer_key(who), 1 + t.below(3).to_u32()) }) }
+  if version >= 10 && t.chance(20) {
+    let start = (t.ledger.header.ledger_seq.to_i64() + 1) << 32
+    deeds.push(Deed { by: who, body: .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to: start - 2 + t.below(3).to_i64() }) })
+  }
+  // then they leave more behind than they had when the transaction began
+  if t.chance(40) { deeds.push(Deed { by: heir, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(who), asset: .Native, amount: 1 + t.below(COIN.to_u64()).to_i64() }) }) }
+  deeds.push(Deed { by: who, body: .AccountMerge(t.muxed(heir)) })
+  let own = [n for n in 1..ISSUERS + 1 if t.id(n) == who]
+  for _ in 0..t.below(5) {
+    let reserve = t.ledger.header.base_reserve.to_i64()
+    if !own.is_empty() && t.chance(50) {
+      let asset = t.assets[own[0]]
+      deeds.push(Deed { by: who, body: allows(asset, t.taker(asset), 1)? })
+      continue
+    }
+    let next: stellar.xdr.OperationBody = match t.below(8) {
+      0 | 1 => .AccountMerge(t.muxed(if t.chance(70) { heir } else { t.resident() })),
+      2 => .Payment(stellar.xdr.PaymentOp { destination: t.muxed(t.resident()), asset: .Native, amount: 1 + t.below(COIN.to_u64()).to_i64() }),
+      3 => .CreateAccount(stellar.xdr.CreateAccountOp { destination: t.anyone(), starting_balance: reserve * 3 }),
+      4 => .SetOptions(t.options(who)),
+      5 => {
+        deeds.push(Deed { by: t.id(0), body: .CreateAccount(stellar.xdr.CreateAccountOp { destination: who, starting_balance: reserve * (2 + t.below(4).to_i64()) }) })
+        continue
+      },
+      _ => {
+        let deed = t.some_deed(who)
+        if deed.by == t.id(0) { continue }
+        deeds.push(deed)
+        continue
+      },
+    }
+    deeds.push(Deed { by: who, body: next })
+  }
+  .Some(Scene { by: if t.chance(70) { who } else { t.resident() }, deeds })
+}
+
+/// Someone pays for one who signs for someone else, who then leaves.
+fn Town.adoption(mut t: Town) -> Option<Scene> {
+  let at = t.someone_free()?
+  let who = t.ledger.accounts.rows[at].value.id
+  let payer = t.resident()
+  let heir = if t.chance(50) { payer } else { t.resident() }
+  if payer == who || heir == who { return .None }
+  let deeds: Vec<Deed> = [
+    Deed { by: payer, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: who }) },
+    Deed { by: who, body: trusts_key(t.signer_key(who), 1) },
+  ]
+  if t.chance(85) { deeds.push(Deed { by: who, body: .EndSponsoringFutureReserves }) }
+  deeds.push(Deed { by: who, body: .AccountMerge(t.muxed(heir)) })
+  .Some(Scene { by: if t.chance(50) { who } else { payer }, deeds })
+}
+
+/// The one who only gives out an asset and owns nothing, so that they can leave at any time.
+fn Town.publisher(t: Town) -> stellar.xdr.PublicKey { t.id(ISSUERS) }
+
+/// What the publisher does. At times they are gone for good, and what they gave out stays.
+fn Town.publish(mut t: Town) -> Deed {
+  let by = t.publisher()
+  let asset = t.assets[ISSUERS]
+  match t.below(8) {
+    0 => if t.outcasts.contains(by) { Deed { by, body: .Inflation } } else {
+      let heir = t.resident()
+      Deed { by, body: .AccountMerge(t.muxed(heir)) }
+    },
+    1 => {
+      let flags = 1 + t.below(3).to_u32()
+      let (set_flags, clear_flags) = if t.chance(50) { (Option.Some(flags), Option<u32>.None) } else { (Option<u32>.None, Option.Some(flags)) }
+      Deed { by, body: .SetOptions(stellar.xdr.SetOptionsOp { set_flags, clear_flags, ..no_option() }) }
+    },
+    _ => {
+      let destination = t.taker(asset)
+      Deed { by, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(destination), asset, amount: t.amount(10_000 * COIN) }) }
+    },
+  }
+}

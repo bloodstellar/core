@@ -1,0 +1,144 @@
+namespace stellar.ledger
+
+// the start of the topics of a call: three of them, the first the symbol
+// fn_call, the second 32 bytes
+const CALL_TOPICS: [u8; 28] = b"\x00\x00\x00\x03\x00\x00\x00\x0f\x00\x00\x00\x07fn_call\x00\x00\x00\x00\x0d\x00\x00\x00\x20"
+
+/// Appends the rows of a LedgerCloseMetaBatch to `out`. It walks the bytes once
+/// and builds no values, so it checks lengths and unions but not the enums,
+/// flags and padding inside what it passes over.
+pub fn skim(src: [u8], mut out: Vec<u8>) -> Totals fails { stellar.xdr.Error } {
+  let totals = Totals {}
+  let at: u64 = 0
+  stellar.xdr.advance(src, mut at, 8)?
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+    skim_ledger(src, mut at, mut totals, mut out)?
+  }
+  if at != src.len() { fail stellar.xdr.Error.Trailing }
+  totals
+}
+
+fn skim_ledger(src: [u8], mut at: u64, mut totals: Totals, mut out: Vec<u8>) fails { stellar.xdr.Error } {
+  let version = stellar.xdr.read_u32(src, mut at)?
+  if version > 2 { fail stellar.xdr.Error.Value }
+  if version > 0 { stellar.xdr.LedgerCloseMetaExt.skip(src, mut at)? }
+  let header = stellar.xdr.LedgerHeaderHistoryEntry.read(src, mut at)?.header
+  if version > 0 {
+    stellar.xdr.GeneralizedTransactionSet.skip(src, mut at)?
+  } else {
+    stellar.xdr.TransactionSet.skip(src, mut at)?
+  }
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 64)? {
+    if version > 1 { stellar.xdr.ExtensionPoint.skip(src, mut at)? }
+    let tx_hash = stellar.xdr.take(src, mut at, 32)?
+    let fee_charged = stellar.xdr.read_i64(src, mut at)?
+    let ahead = at
+    let code = stellar.xdr.read_i32(src, mut ahead)?
+    totals.count(code == 0 || code == 1)
+    stellar.xdr.TransactionResultResult.skip(src, mut at)?
+    stellar.xdr.TransactionResultExt.skip(src, mut at)?
+    skip_changes(src, mut at)?
+    if skim_meta(src, mut at)? is .Some(call) {
+      totals.calls += 1
+      Row {
+        sequence: header.ledger_seq,
+        close_time: header.scp_value.close_time,
+        fee_charged,
+        tx_hash,
+        contract: call.contract,
+        function: call.function,
+        args: call.args,
+      }.write(mut out)
+    }
+    if version > 1 { skip_changes(src, mut at)? }
+  }
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 8)? {
+    stellar.xdr.UpgradeEntryMeta.skip(src, mut at)?
+  }
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+    stellar.xdr.ScpHistoryEntry.skip(src, mut at)?
+  }
+  if version > 0 {
+    stellar.xdr.advance(src, mut at, 8)?
+    for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+      stellar.xdr.LedgerKey.skip(src, mut at)?
+    }
+  }
+  if version == 1 {
+    for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 12)? {
+      stellar.xdr.LedgerEntry.skip(src, mut at)?
+    }
+  }
+}
+
+@derive(Copy)
+struct Call {
+  contract: [u8]
+  function: [u8]
+  args: [u8]
+}
+
+fn skip_changes(src: [u8], mut at: u64) fails { stellar.xdr.Error } {
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 8)? {
+    stellar.xdr.LedgerEntryChange.skip(src, mut at)?
+  }
+}
+
+/// Walks a TransactionMeta. Versions 0 to 2 end before contracts existed.
+fn skim_meta(src: [u8], mut at: u64) -> Option<Call> from { src } fails { stellar.xdr.Error } {
+  let ahead = at
+  let version = stellar.xdr.read_i32(src, mut ahead)?
+  if version < 3 {
+    stellar.xdr.TransactionMeta.skip(src, mut at)?
+    return .None
+  }
+  if version > 4 { fail stellar.xdr.Error.Value }
+  at = ahead
+  stellar.xdr.ExtensionPoint.skip(src, mut at)?
+  skip_changes(src, mut at)?
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+    if version == 3 {
+      stellar.xdr.OperationMeta.skip(src, mut at)?
+    } else {
+      stellar.xdr.OperationMetaV2.skip(src, mut at)?
+    }
+  }
+  skip_changes(src, mut at)?
+  let is_soroban = stellar.xdr.read_bool(src, mut at)?
+  if version == 3 {
+    if !is_soroban { return .None }
+    stellar.xdr.SorobanTransactionMetaExt.skip(src, mut at)?
+    for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 24)? {
+      stellar.xdr.ContractEvent.skip(src, mut at)?
+    }
+    stellar.xdr.ScVal.skip(src, mut at)?
+  } else {
+    if is_soroban { stellar.xdr.SorobanTransactionMetaV2.skip(src, mut at)? }
+    for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 28)? {
+      stellar.xdr.TransactionEvent.skip(src, mut at)?
+    }
+  }
+  let found: Option<Call> = .None
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 28)? {
+    if is_soroban && found is .None { found = call_at(src, at)? }
+    stellar.xdr.DiagnosticEvent.skip(src, mut at)?
+  }
+  found
+}
+
+/// The call in the diagnostic event that starts at `from`, if it reports one.
+/// The first such event is the top-level call; later ones are calls between contracts.
+fn call_at(src: [u8], from: u64) -> Option<Call> from { src } fails { stellar.xdr.Error } {
+  let at = from
+  stellar.xdr.advance(src, mut at, 8)?
+  if stellar.xdr.read_bool(src, mut at)? { stellar.xdr.advance(src, mut at, 32)? }
+  stellar.xdr.advance(src, mut at, 8)?
+  if src.len() - at < 28 || !src[at..at + 28].eq(CALL_TOPICS) { return .None }
+  at += 28
+  let contract = stellar.xdr.take(src, mut at, 32)?
+  if stellar.xdr.read_i32(src, mut at)? != 15 { return .None }
+  let function = stellar.xdr.take_bytes(src, mut at, 32)?
+  let args_from = at
+  stellar.xdr.ScVal.skip(src, mut at)?
+  .Some(Call { contract, function, args: src[args_from..at] })
+}

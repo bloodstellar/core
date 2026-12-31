@@ -1,0 +1,10 @@
+Package {
+  name: "rpc"
+  entry: "rpc.main"
+  deps: [
+    Dep { name: "stellar.xdr" }
+    Dep { name: "stellar.ledger" }
+    Dep { name: "stellar.strkey" }
+    Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+  ]
+}

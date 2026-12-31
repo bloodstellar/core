@@ -1,0 +1,180 @@
+namespace stellar.buckets
+
+fn name(n: u8) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519([n; 32]) }
+
+fn note(n: u8, text: str, value: str, ledger: u32) -> stellar.xdr.LedgerEntry {
+  stellar.xdr.LedgerEntry {
+    last_modified_ledger_seq: ledger,
+    data: .Data(stellar.xdr.DataEntry {
+      account_id: name(n),
+      data_name: std.bytes.of_str(text),
+      data_value: std.bytes.of_str(value),
+      ext: .V0,
+    }),
+    ext: .V0,
+  }
+}
+
+fn note_key(n: u8, text: str) -> stellar.xdr.LedgerKey {
+  .Data(stellar.xdr.LedgerKeyData { account_id: name(n), data_name: std.bytes.of_str(text) })
+}
+
+fn fresh(version: u32, batch: Batch) -> Bucket { Bucket.fresh(version, .Live, batch) ?? Bucket.new() }
+
+/// What a bucket says, in one line.
+fn told(b: Bucket) -> str {
+  let out = ""
+  let at: u64 = 0
+  while at < b.bytes.len() {
+    at += 4
+    let .Some(entry) = (try stellar.xdr.BucketEntry.read(b.bytes, mut at)).ok() else { return "broken" }
+    let word = match entry {
+      .Metaentry(m) => "v${m.ledger_version}",
+      .Initentry(e) => "+${value_of(e)}",
+      .Liveentry(e) => "=${value_of(e)}",
+      .Deadentry(_) => "-",
+    }
+    if !out.is_empty() { out.push(" ") }
+    out.push(word)
+  }
+  out
+}
+
+fn value_of(entry: stellar.xdr.LedgerEntry) -> str {
+  if entry.data is .Data(d) { std.text.from_utf8(d.data_value) ?? "?" } else { "?" }
+}
+
+fn told_together(older: Bucket, newer: Bucket, young: [Level], last: bool) -> str {
+  let .Some(both) = (try merge(older, newer, young, last)).ok() else { return "refused" }
+  told(both)
+}
+
+test "the newer bucket has the last word" {
+  let first = fresh(12, Batch { made: [note(1, "a", "one", 5), note(1, "b", "two", 5)] })
+  let second = fresh(12, Batch { changed: [note(1, "a", "three", 6)], gone: [note_key(1, "b"), note_key(1, "c")] })
+  assert told(first) == "v12 +one +two"
+  assert told_together(first, second, [], false) == "v12 +three -"
+  assert told_together(first, second, [], true) == "v12 +three"
+  // whatever was gone and is made again was only changed
+  let third = fresh(12, Batch { made: [note(1, "c", "four", 7)] })
+  assert told_together(second, third, [], false) == "v12 =three - =four"
+  assert told_together(first, first, [], false) == "refused"
+}
+
+test "old versions say nothing about themselves and skip what younger levels know" {
+  let older = fresh(10, Batch { made: [note(1, "a", "one", 5), note(1, "b", "two", 5)] })
+  let newer = fresh(10, Batch { gone: [note_key(1, "b"), note_key(1, "c")] })
+  assert told(older) == "=one =two"
+  let young = [Level { curr: Bucket.new(), snap: fresh(10, Batch { gone: [note_key(1, "b")] }), next: .None }]
+  assert told_together(older, newer, young, false) == "=one -"
+  // from version 11 on only a change can be skipped
+  let young = [Level { curr: fresh(11, Batch { gone: [note_key(1, "a"), note_key(1, "b")] }), snap: Bucket.new(), next: .None }]
+  assert told_together(older, newer, young, false) == "v11 - -"
+  assert told_together(older, newer, [], false) == "=one - -"
+}
+
+test "an empty bucket of a version that names itself is not empty" {
+  assert told(fresh(10, Batch {})) == ""
+  assert fresh(10, Batch {}).hash == [0; 32]
+  assert told(fresh(11, Batch {})) == "v11"
+  assert told_together(Bucket.new(), Bucket.new(), [], false) == ""
+}
+
+fn key_of(value: stellar.xdr.ScVal) -> Vec<u8> {
+  let body: Vec<u8> = []
+  stellar.xdr.put_i32(mut body, GONE)
+  let key: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData {
+    contract: .Contract([7; 32]),
+    key: value.clone(),
+    durability: .Persistent,
+  })
+  stellar.xdr.LedgerKey.write(key, mut body) ?? ()
+  let out: Vec<u8> = []
+  sort_key(body, mut out) ?? ()
+  out
+}
+
+test "keys of contract data sort by what they mean" {
+  let ascending: Vec<stellar.xdr.ScVal> = [
+    .Bool(false),
+    .Bool(true),
+    .Void,
+    .I32(-2),
+    .I32(-1),
+    .I32(3),
+    .I64(std.i64.MIN),
+    .I64(0),
+    .I128(stellar.xdr.Int128Parts { hi: -1, lo: 9 }),
+    .I128(stellar.xdr.Int128Parts { hi: 0, lo: 1 }),
+    .Bytes([0]),
+    .Bytes([0, 0]),
+    .Bytes([0, 1]),
+    .Bytes([1]),
+    .Symbol(std.bytes.of_str("aa")),
+    .Symbol(std.bytes.of_str("b")),
+    .Vec(.None),
+    .Vec(.Some([])),
+    .Vec(.Some([.U32(1)])),
+    .Vec(.Some([.U32(1), .U32(0)])),
+    .Vec(.Some([.U32(2)])),
+    .LedgerKeyContractInstance,
+    .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: -5 }),
+    .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: 5 }),
+  ]
+  let keys = [key_of(value) for value in ascending]
+  for i in 1..keys.len() { assert std.bytes.cmp(keys[i - 1], keys[i]) == .Less }
+}
+
+test "levels hand down their entries when they are half full" {
+  assert spills(2, 0) && !spills(3, 0) && spills(8, 1) && !spills(4, 1) && spills(32, 2)
+  assert spills(524_288, 9) && !spills(2_097_152, 10)
+  // a level that is about to leave does not wait for what comes in
+  let alone = [ledger for ledger in 1..33u32 if spills(ledger, 0) && leaves_first(ledger, 1)]
+  assert alone == [6u32, 14, 22, 30]
+}
+
+test "a list started again goes on as before" {
+  let whole = BucketList.new(.Live)
+  let half = BucketList.new(.Live)
+  for ledger in 1..200u32 {
+    let n = (ledger % 50).to_u8()
+    let batch = Batch { made: [note(n, "$ledger", "x", ledger)] }
+    whole.add(ledger, 23, batch) ?? ()
+    if ledger == 77 {
+      for i in 0..LEVELS {
+        half.levels[i].curr = Bucket.of(whole.levels[i].curr.bytes.clone())?
+        half.levels[i].snap = Bucket.of(whole.levels[i].snap.bytes.clone())?
+      }
+      half.resume(ledger) ?? ()
+    }
+    if ledger > 77 { half.add(ledger, 23, batch) ?? () }
+  }
+  assert whole.hash() == half.hash()
+}
+
+// everything that is in a list, the newest of each entry
+fn whole(l: BucketList) -> str {
+  let all = Bucket.new()
+  for i in 0..LEVELS {
+    let level = l.levels[LEVELS - 1 - i]
+    all = merge(all, level.snap, [], false) ?? Bucket.new()
+    all = merge(all, level.curr, [], false) ?? Bucket.new()
+  }
+  told(all)
+}
+
+test "ledgers can be left out in the rhythm of the buckets" {
+  let now = Buckets.new()
+  let later = Buckets.new()
+  let ahead: u32 = 0
+  for ledger in 1..3_000u32 {
+    // three times it is suddenly much later
+    if ledger % 700 == 0 { ahead += later.rhythm() * 5 }
+    let batch = Batch {}
+    if ledger % 7 == 0 { batch.changed = [note((ledger % 50).to_u8(), "x", "$ledger", ledger)] }
+    now.live.add(ledger, 23, batch)?
+    later.live.add(ledger + ahead, 23, batch)?
+    if ledger % 97 == 0 { assert whole(later.live) == whole(now.live) }
+  }
+  assert ahead > 5_000
+}

@@ -1,0 +1,211 @@
+namespace rpc
+
+// what the official server allows by default
+const FEW_EVENTS: u64 = 100
+const MOST_EVENTS: u64 = 10_000
+
+// a search that has to open more ledgers than this hands back what it has, and
+// its cursor tells where to go on
+const MOST_OPENED: u64 = 1_000
+
+/// Where an event lies: the position of its operation and its number there.
+/// Written as text it names the event and serves as a cursor.
+@derive(Copy)
+struct Place {
+  position: u64
+  number: u64
+}
+
+fn Place.parse(text: str) -> Option<Place> {
+  let parts = std.text.split_once(text, "-") ?? return .None
+  let position = std.text.parse_u64(parts.before) ?? return .None
+  let number = std.text.parse_u64(parts.after) ?? return .None
+  if position > std.i64.MAX.to_u64() || number > std.u32.MAX.to_u64() { return .None }
+  .Some(Place { position, number })
+}
+
+/// The place behind everything in a ledger.
+fn Place.end_of(ledger: u32) -> Place {
+  Place { position: position(ledger, LAST_TRANSACTION, LAST_OPERATION), number: std.u32.MAX.to_u64() }
+}
+
+fn Place.is_before(place: Place, other: Place) -> bool {
+  place.position < other.position || place.position == other.position && place.number < other.number
+}
+
+fn Place.put(place: Place, mut out: std.bytes.Bytes) {
+  out.push_byte('"')
+  put_digits(mut out, place.position, 19)
+  out.push_byte('-')
+  put_digits(mut out, place.number, 10)
+  out.push_str("\",")
+}
+
+@derive(Copy)
+struct Placed {
+  place: Place
+  event: Event
+  /// The transaction that it comes from, counted from zero.
+  source: u64
+}
+
+/// The events of a ledger in the order of their places. First come those before
+/// all transactions, then those of each transaction with its operations, and at
+/// last those after all transactions.
+fn Ledger.placed_events(ledger: Ledger) -> Vec<Placed> {
+  let placed = Vec.with_capacity<Placed>(ledger.events.len())
+  ledger.place_outer(.BeforeAll, 0, mut placed)
+  for source in 0..ledger.transactions.len() {
+    let events = ledger.transactions[source].events
+    let current: u32 = 0
+    let number: u64 = 0
+    for i in events.from..events.to {
+      let event = ledger.events[i.to_u64()]
+      let operation = match event.origin {
+        .Operation(operation) => operation,
+        .AfterOne => LAST_OPERATION,
+        _ => continue,
+      }
+      if operation != current {
+        current = operation
+        number = 0
+      }
+      let place = Place { position: position(ledger.sequence, source.to_u32() + 1, operation), number }
+      placed.push(Placed { place, event, source })
+      number += 1
+    }
+  }
+  ledger.place_outer(.AfterAll, LAST_TRANSACTION, mut placed)
+  placed
+}
+
+/// Places the events before or after all transactions, which are counted over
+/// the whole ledger.
+fn Ledger.place_outer(ledger: Ledger, origin: Origin, transaction: u32, mut placed: Vec<Placed>) {
+  let number: u64 = 0
+  for source in 0..ledger.transactions.len() {
+    let events = ledger.transactions[source].events
+    for i in events.from..events.to {
+      let event = ledger.events[i.to_u64()]
+      if event.origin != origin { continue }
+      let place = Place { position: position(ledger.sequence, transaction, 0), number }
+      placed.push(Placed { place, event, source })
+      number += 1
+    }
+  }
+}
+
+fn Ledger.put_event(ledger: Ledger, placed: Placed, content: Content, topics: Vec<Part>, time: str, mut out: std.bytes.Bytes) {
+  let position = placed.place.position
+  out.push_byte('{')
+  put_text(mut out, "type", match content.kind {
+    0 => "system",
+    1 => "contract",
+    _ => "diagnostic",
+  })
+  put_number(mut out, "ledger", ledger.sequence.to_u64())
+  put_text(mut out, "ledgerClosedAt", time)
+  put_text(mut out, "contractId", if content.contract is .Some(id) { stellar.strkey.contract_address(id) } else { "" })
+  put_name(mut out, "id")
+  placed.place.put(mut out)
+  put_number(mut out, "operationIndex", position & 0xFFF)
+  put_number(mut out, "transactionIndex", position >> 12 & 0xFFFFF)
+  put_hex(mut out, "txHash", ledger.hash(ledger.transactions[placed.source].hash))
+  if !topics.is_empty() {
+    put_name(mut out, "topic")
+    out.push_byte('[')
+    for topic in topics { put_base64_item(mut out, topic.of(ledger.raw)) }
+    close(mut out, "]")
+  }
+  put_base64(mut out, "value", content.data.of(ledger.raw))
+  close(mut out, "}")
+}
+
+struct EventsRequest {
+  filters: Vec<Filter>
+  /// The first place that counts.
+  start: Place
+  /// The first ledger that does not count, or 0.
+  end: u32
+  limit: u64
+}
+
+fn EventsRequest.read(params: std.json.DocNode) -> EventsRequest fails { Refusal } {
+  let first = ledger_of(params, "startLedger")?
+  let end = ledger_of(params, "endLedger")?
+  let page = Page.read(params)?
+  let filters = read_filters(params)?
+  check_format(params, INVALID_PARAMS)?
+  let start = Place { position: position(first, 0, 0), number: 0 }
+  if page.cursor is .Some(text) {
+    start = Place.parse(text) ?? fail unusable("invalid event id $text")
+    start.number += 1
+    if first != 0 || end != 0 { fail invalid("ledger ranges and cursor cannot both be set") }
+  } else if first == 0 {
+    fail invalid("startLedger must be positive")
+  }
+  if page.limit > MOST_EVENTS { fail invalid("limit must not exceed $MOST_EVENTS") }
+  EventsRequest { filters, start, end, limit: if page.limit == 0 { FEW_EVENTS } else { page.limit } }
+}
+
+fn get_events(mut desk: Desk, board: view std.sync.Mutex<Board>, params: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let request = EventsRequest.read(params)?
+  let first = (request.start.position >> 32).to_u32()
+  let window = board.with({ mut board => board.window })
+  if first < window.oldest.sequence || first > window.latest.sequence {
+    fail Refusal {
+      code: INVALID_REQUEST,
+      message: "startLedger must be within the ledger range: ${window.oldest.sequence} - ${window.latest.sequence}",
+    }
+  }
+  let end = std.num.min(window.latest.sequence + 1, first + MOST_LEDGERS.to_u32())
+  if request.end != 0 { end = std.num.min(end, request.end) }
+  let cursor = Place.end_of(end - 1)
+  let marks = board.with({ mut board => board.events.search(request.filters, first, std.num.max(first, end)) })
+  let topics = Vec.new<Part>()
+  let budget = Budget {}
+  let count: u64 = 0
+  let opened: u64 = 0
+  let last = request.start
+  let is_full = false
+  put_name(mut out, "events")
+  out.push_byte('[')
+  for sequence in first..end {
+    if !marks.has(sequence) { continue }
+    if opened == MOST_OPENED {
+      cursor = Place.end_of(sequence - 1)
+      break
+    }
+    opened += 1
+    let ledger = desk.open(sequence)?
+    let raw = ledger.raw.view_of()
+    let seconds = ledger.close_time.to_i64()
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    for placed in ledger.placed_events() {
+      if placed.place.is_before(request.start) { continue }
+      let content = try { Content.read(raw, placed.event, mut topics)? } catch { _ => fail unreadable(sequence) }
+      let is_wanted = request.filters.is_empty() || request.filters.any({ filter => filter.allows(raw, content, topics) })
+      if !is_wanted { continue }
+      let size = base64_length(content.data.of(raw))
+      for topic in topics { size += base64_length(topic.of(raw)) }
+      is_full = !budget.fits(size)
+      if is_full { break }
+      ledger.put_event(placed, content, topics, time, mut out)
+      last = placed.place
+      count += 1
+      is_full = count == request.limit
+      if is_full { break }
+    }
+    if is_full {
+      cursor = last
+      break
+    }
+  }
+  close(mut out, "]")
+  put_name(mut out, "cursor")
+  cursor.put(mut out)
+  put_number(mut out, "latestLedger", window.latest.sequence.to_u64())
+  put_number(mut out, "oldestLedger", window.oldest.sequence.to_u64())
+  put_quoted_number(mut out, "latestLedgerCloseTime", window.latest.close_time)
+  put_quoted_number(mut out, "oldestLedgerCloseTime", window.oldest.close_time)
+}

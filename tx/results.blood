@@ -1,0 +1,82 @@
+namespace stellar.tx
+
+/// How a transaction with a contract ended, for people.
+pub fn explain(result: stellar.xdr.TransactionResultResult) -> str {
+  match result {
+    .TxSuccess(_) => "it worked",
+    .TxFailed(ops) => if !ops.is_empty() && ops[0] is .OpInner(answer) { explain_operation(answer) } else { "the operation was refused" },
+    .TxFeeBumpInnerSuccess(_) => "it worked",
+    .TxFeeBumpInnerFailed(_) => "the transaction inside failed",
+    .TxTooEarly => "it came too early",
+    .TxTooLate => "it came too late",
+    .TxBadSeq => "another transaction of the account came first",
+    .TxBadAuth | .TxBadAuthExtra => "the signatures are not the right ones",
+    .TxInsufficientBalance => "the account has not enough lumens",
+    .TxNoAccount => "the account does not exist",
+    .TxInsufficientFee => "it offers less than the network wants",
+    .TxSorobanInvalid => "it asks for more than it may, or pays too little for that",
+    _ => "it is not valid",
+  }
+}
+
+fn explain_operation(result: stellar.xdr.OperationResultTr) -> str {
+  match result {
+    .InvokeHostFunction(why) => match why {
+      .Success(_) => "it worked",
+      .Malformed => "it is malformed",
+      .Trapped => "it was stopped",
+      .ResourceLimitExceeded => "it used more than it asked for",
+      .EntryArchived => "something that it needs is archived",
+      .InsufficientRefundableFee => "it paid too little",
+    },
+    .RestoreFootprint(_) => "nothing came back from the archive",
+    _ => "the operation was refused",
+  }
+}
+
+/// What a contract wrote with `log`.
+pub struct Line {
+  pub who: Option<stellar.xdr.ScAddress>
+  pub text: str
+  /// The values behind the text.
+  pub values: Vec<stellar.xdr.ScVal>
+}
+
+/// The lines that contracts wrote with `log`, out of all that was reported.
+pub fn logs(seen: Vec<stellar.xdr.DiagnosticEvent>) -> Vec<Line> {
+  let out: Vec<Line> = []
+  for event in seen {
+    let .V0(body) = event.event.body
+    if !(event.event.type_ is .Diagnostic) || body.topics.len() != 1 { continue }
+    if !(body.topics[0] is .Symbol(name) && name == b"log") { continue }
+    let who: Option<stellar.xdr.ScAddress> = if event.event.contract_id is .Some(id) { .Some(.Contract(id)) } else { .None }
+    let parts: Vec<stellar.xdr.ScVal> = if body.data is .Vec(.Some(several)) { several.clone() } else { [body.data.clone()] }
+    let text = if parts[0] is .String(text) { std.text.from_utf8_lossy(text) } else { "" }
+    out.push(Line { who, text, values: parts[1..].to_vec() })
+  }
+  out
+}
+
+/// An error of a contract that the host hides from those who called it.
+@derive(Copy)
+pub struct Hidden {
+  /// The account that did not agree, or nothing if a constructor refused to make its contract.
+  pub who: Option<stellar.xdr.ScAddress>
+  pub error: stellar.xdr.ScError
+}
+
+/// The host replaces the errors of constructors and of contracts that are accounts, and tells
+/// the original only in its diagnostics.
+pub fn hidden(seen: Vec<stellar.xdr.DiagnosticEvent>) -> Option<Hidden> {
+  for event in seen {
+    let .V0(body) = event.event.body
+    let .Vec(.Some(said)) = body.data else { continue }
+    if said.is_empty() { continue }
+    let .String(text) = said[0] else { continue }
+    if text == b"constructor invocation has failed with error" && said.len() == 2 && said[1] is .SError(error) { return .Some(Hidden { who: .None, error }) }
+    if text == b"failed account authentication with error" && said.len() == 3 && said[1] is .Address(who) && said[2] is .SError(error) {
+      return .Some(Hidden { who: .Some(who), error })
+    }
+  }
+  .None
+}

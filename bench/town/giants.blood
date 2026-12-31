@@ -1,0 +1,154 @@
+namespace town
+
+/// An amount near one of the ends of what an amount can be.
+fn Town.giant(mut t: Town) -> i64 {
+  let whole = std.i64.MAX
+  let part = whole / [1i64, 1, 2, 3, 4, 100, 10_000][t.below(7)]
+  part - t.below(3).to_i64()
+}
+
+/// A price that makes a lot of a little or the other way round.
+fn Town.steep(mut t: Town) -> stellar.xdr.Price {
+  let most = std.i32.MAX
+  // the last two are different, but not once they are rounded
+  let (n, d) = [(2i32, 1i32), (1, 2), (3, 2), (2, 3), (1, 1), (most, 1), (1, most), (100, 1), (1, 100), (most, most - 1), (most - 1, most - 2)][t.below(11)]
+  stellar.xdr.Price { n, d }
+}
+
+/// Those who give out assets promise each other more than anyone can count.
+fn Town.giants(mut t: Town) -> Option<Scene> {
+  let issuers = [n for n in 1..ISSUERS + 1 if t.ledger.accounts.has(t.id(n))]
+  if issuers.len() < 2 { return .None }
+  t.luck.shuffle(mut issuers)
+  let (m, n) = (issuers[0], issuers[1])
+  let (taker, maker) = (t.id(m), t.id(n))
+  let (sheep, wheat) = (t.assets[m], t.assets[n])
+  let deeds: Vec<Deed> = [Deed { by: maker, body: trusts(sheep, std.i64.MAX) }, Deed { by: taker, body: trusts(wheat, std.i64.MAX) }]
+  if t.chance(20) {
+    // nobody has as many lumens as someone may ask for here
+    taker = t.id(0)
+    sheep = .Native
+    deeds = [Deed { by: taker, body: trusts(wheat, std.i64.MAX) }]
+  }
+  for _ in 0..1 + t.below(3) {
+    deeds.push(Deed { by: maker, body: .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: wheat, buying: sheep, amount: t.giant(), price: t.steep(), offer_id: 0 }) })
+  }
+  for _ in 0..1 + t.below(2) {
+    let body: stellar.xdr.OperationBody = match t.below(if t.ledger.version() >= 12 { 4 } else { 2 }) {
+      0 => .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset: sheep, send_max: std.i64.MAX, destination: t.muxed(maker), dest_asset: wheat, dest_amount: t.giant(), path: [] }),
+      1 => .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: sheep, buying: wheat, amount: t.giant(), price: t.steep(), offer_id: 0 }),
+      2 => .ManageBuyOffer(stellar.xdr.ManageBuyOfferOp { selling: sheep, buying: wheat, buy_amount: t.giant(), price: t.steep(), offer_id: 0 }),
+      _ => .PathPaymentStrictSend(stellar.xdr.PathPaymentStrictSendOp { send_asset: sheep, send_amount: t.giant(), destination: t.muxed(maker), dest_asset: wheat, dest_min: 1, path: [] }),
+    }
+    deeds.push(Deed { by: taker, body })
+  }
+  // offers of this size would swallow whatever anyone else wants to trade
+  let left = [at for at in t.sight.offers if t.ledger.offers.rows[at].value.amount > std.i64.MAX / 100_000]
+  if t.one_of(left) is .Some(at) {
+    let offer = t.ledger.offers.rows[at].value.clone()
+    deeds.push(Deed { by: offer.seller_id, body: .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: offer.selling, buying: offer.buying, amount: 0, price: offer.price, offer_id: offer.offer_id }) })
+  }
+  .Some(Scene { by: taker, deeds })
+}
+
+/// Trades so small that rounding decides what comes out.
+fn Town.crumbs(mut t: Town) -> Option<Scene> {
+  let issuers = [n for n in 1..ISSUERS + 1 if t.ledger.accounts.has(t.id(n))]
+  if issuers.len() < 2 { return .None }
+  t.luck.shuffle(mut issuers)
+  let (m, n) = (issuers[0], issuers[1])
+  let (taker, maker) = (t.id(m), t.id(n))
+  let (sheep, wheat) = (t.assets[m], t.assets[n])
+  let deeds: Vec<Deed> = [Deed { by: maker, body: trusts(sheep, std.i64.MAX) }, Deed { by: taker, body: trusts(wheat, std.i64.MAX) }]
+  let offered: Vec<i64> = []
+  for _ in 0..1 + t.below(4) {
+    let price = stellar.xdr.Price { n: 1 + t.below(40).to_i32(), d: 1 + t.below(40).to_i32() }
+    let amount = 1 + t.below(200).to_i64()
+    offered.push(amount)
+    deeds.push(Deed { by: maker, body: .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: wheat, buying: sheep, amount, price, offer_id: 0 }) })
+  }
+  for _ in 0..1 + t.below(3) {
+    let price = stellar.xdr.Price { n: 1 + t.below(40).to_i32(), d: 1 + t.below(40).to_i32() }
+    // at times just as much as one of them has
+    let amount = if t.chance(40) { offered[t.below(offered.len())] } else { 1 + t.below(200).to_i64() }
+    let body: stellar.xdr.OperationBody = match t.below(if t.ledger.version() >= 12 { 4 } else { 2 }) {
+      0 => .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset: sheep, send_max: std.i64.MAX, destination: t.muxed(maker), dest_asset: wheat, dest_amount: amount, path: [] }),
+      1 => .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: sheep, buying: wheat, amount, price, offer_id: 0 }),
+      2 => .ManageBuyOffer(stellar.xdr.ManageBuyOfferOp { selling: sheep, buying: wheat, buy_amount: amount, price, offer_id: 0 }),
+      _ => .PathPaymentStrictSend(stellar.xdr.PathPaymentStrictSendOp { send_asset: sheep, send_amount: amount, destination: t.muxed(maker), dest_asset: wheat, dest_min: 1, path: [] }),
+    }
+    deeds.push(Deed { by: taker, body })
+  }
+  .Some(Scene { by: taker, deeds })
+}
+
+/// The offers that sell `selling` for `buying`, best first.
+fn Town.book(t: Town, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) -> Vec<stellar.xdr.OfferEntry> {
+  let l = t.ledger
+  let found = [l.offers.rows[at].value.clone() for at in t.sight.offers if l.offers.rows[at].value.selling == selling && l.offers.rows[at].value.buying == buying]
+  found.sort_by({ a, b =>
+    let (left, right) = (a.price.n.to_i64() * b.price.d.to_i64(), b.price.n.to_i64() * a.price.d.to_i64())
+    if left == right { a.offer_id.cmp(b.offer_id) } else { left.cmp(right) }
+  })
+  found
+}
+
+fn Town.has_pool(t: Town, a: stellar.xdr.Asset, b: stellar.xdr.Asset) -> bool {
+  t.ledger.pools.has(stellar.apply.Name { hash: stellar.apply.pool_id(a, b) })
+}
+
+/// In a crowded town someone takes as many of the smallest offers as one operation can, or almost,
+/// or a few more, and goes on trading with what they got.
+fn Town.long_march(mut t: Town) -> Option<Scene> {
+  let version = t.ledger.version()
+  let (by, usd) = (t.id(1), t.assets[1])
+  if !t.ledger.accounts.has(by) { return .None }
+  let book = t.book(.Native, usd)
+  let count = [999u64, 1000, 1000, 1000, 1000, 1001, 500, 334][t.below(8)]
+  if book.len() < count { return .None }
+  let (sheep, wheat) = (0i64, 0i64)
+  for offer in book.view_of()[..count] {
+    wheat = wheat.saturating_add(offer.amount)
+    sheep = sheep.saturating_add(offer.amount.saturating_mul(offer.price.n.to_i64()))
+  }
+  let deeds: Vec<Deed> = []
+  let shares: stellar.xdr.ChangeTrustAsset = .PoolShare(.LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolConstantProductParameters { asset_a: .Native, asset_b: usd, fee: stellar.apply.POOL_FEE }))
+  let liquidity_pool_id = stellar.apply.pool_id(.Native, usd)
+  if version >= 18 && t.chance(50) {
+    // a pool that gives more than any offer does
+    let wide = stellar.xdr.Price { n: std.i32.MAX, d: 1 }
+    deeds.push(Deed { by, body: .ChangeTrust(stellar.xdr.ChangeTrustOp { line: shares, limit: std.i64.MAX }) })
+    deeds.push(Deed { by, body: .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp {
+      liquidity_pool_id, max_amount_a: 10 * COIN, max_amount_b: 4 * COIN, min_price: stellar.xdr.Price { n: 1, d: std.i32.MAX }, max_price: wide,
+    }) })
+  } else if t.has_pool(.Native, usd) {
+    let own = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == by && t.ledger.lines.rows[at].value.asset == .PoolShare(liquidity_pool_id)]
+    if t.one_of(own) is .Some(at) && t.ledger.lines.rows[at].value.balance > 0 {
+      let amount = t.ledger.lines.rows[at].value.balance
+      deeds.push(Deed { by, body: .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { liquidity_pool_id, amount, min_amount_a: 0, min_amount_b: 0 }) })
+    }
+  }
+  // where to go on, best by way of a pool
+  let others = [asset for asset in t.assets.view_of()[2..] if t.has_pool(.Native, asset)]
+  let other = if others.is_empty() { t.assets[2 + t.below(3)] } else { others[t.below(others.len())] }
+  let destination = t.muxed(by)
+  let zigzag: Vec<stellar.xdr.Asset> = [.Native, usd]
+  let body: stellar.xdr.OperationBody = if version >= 12 && t.chance(60) {
+    let (path, dest_asset) = match t.below(3) {
+      0 => (Vec<stellar.xdr.Asset>.new(), stellar.xdr.Asset.Native),
+      1 => (Vec.filled(1, stellar.xdr.Asset.Native), other),
+      _ => (zigzag, stellar.xdr.Asset.Native),
+    }
+    .PathPaymentStrictSend(stellar.xdr.PathPaymentStrictSendOp { send_asset: usd, send_amount: sheep, destination, dest_asset, dest_min: 1, path })
+  } else {
+    // here the last trade comes first
+    let (path, send_asset) = match t.below(3) {
+      0 => (Vec<stellar.xdr.Asset>.new(), usd),
+      1 => (Vec.filled(1, usd), other),
+      _ => (zigzag, usd),
+    }
+    .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset, send_max: std.i64.MAX, destination, dest_asset: .Native, dest_amount: wheat, path })
+  }
+  deeds.push(Deed { by, body })
+  .Some(Scene { by, deeds })
+}

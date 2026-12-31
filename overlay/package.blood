@@ -1,0 +1,5 @@
+Package {
+  name: "stellar.overlay"
+  deps: [Dep { name: "stellar.xdr" }]
+  caps: []
+}

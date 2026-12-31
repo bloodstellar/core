@@ -1,0 +1,190 @@
+namespace stellar.apply
+
+/// The newest version of the protocol that this engine knows.
+pub const NEWEST: u32 = 30
+const HEADER_FLAGS: u32 = 7
+/// The first version in which contracts run.
+const CONTRACTS: u32 = 20
+
+/// What the public network calls itself, hashed.
+const MAINNET: [u8; 32] = [
+  0x7a, 0xc3, 0x39, 0x97, 0x54, 0x4e, 0x31, 0x75, 0xd2, 0x66, 0xbd, 0x02, 0x24, 0x39, 0xb2, 0x2c,
+  0xdb, 0x16, 0x50, 0x8c, 0x01, 0x16, 0x3f, 0x26, 0xe5, 0xcb, 0x2a, 0x3e, 0x10, 0x45, 0xa9, 0x79,
+]
+/// Who made offer 289733046, which the public network had to repair.
+const LOST_SELLER: [u8; 32] = [
+  0x4c, 0xfe, 0xea, 0xa3, 0x96, 0xa9, 0xb2, 0xf2, 0xb9, 0x39, 0x18, 0x3e, 0x30, 0x63, 0x67, 0xf0,
+  0x87, 0x0e, 0xeb, 0xc5, 0x4c, 0xec, 0xaf, 0x12, 0x98, 0x07, 0xe7, 0xe5, 0x5c, 0xea, 0x6e, 0x85,
+]
+/// What an error of version 23 took out of the fee pool of the public network.
+const LOST_FEES: i64 = 31_879_035
+
+/// If the ledger may take this upgrade.
+pub fn Ledger.accepts(l: Ledger, upgrade: stellar.xdr.LedgerUpgrade) -> bool {
+  match upgrade {
+    .Version(v) => v <= NEWEST && v > l.version(),
+    .BaseFee(fee) => fee != 0,
+    .MaxTxSetSize(_) => true,
+    .BaseReserve(reserve) => reserve != 0,
+    .Flags(flags) => l.version() >= 18 && flags & HEADER_FLAGS == flags,
+    .Config(key) => l.version() >= CONTRACTS && (try l.proposal(key)).ok() is .Some(.Some(_)),
+    .MaxSorobanTxSetSize(_) => l.version() >= CONTRACTS,
+  }
+}
+
+/// Changes what the validators agreed to change.
+pub fn Ledger.upgrade(mut l: Ledger, upgrade: stellar.xdr.LedgerUpgrade) fails { Error } {
+  match upgrade {
+    .Version(v) => l.raise_version(v)?,
+    .BaseFee(fee) => l.header.base_fee = fee,
+    .MaxTxSetSize(size) => l.header.max_tx_set_size = size,
+    .BaseReserve(reserve) => {
+      let raised = reserve > l.header.base_reserve
+      l.header.base_reserve = reserve
+      if l.version() >= 10 && raised { l.recount_promises() catch { stop => fail stop.why() } }
+    },
+    .Flags(flags) => l.header.ext = .V1(stellar.xdr.LedgerHeaderExtensionV1 { flags, ext: .V0 }),
+    .Config(key) => {
+      let .Some(.Some(changes)) = (try l.proposal(key)).ok() else { fail .Broken("a proposal is gone") }
+      l.adopt(changes)?
+    },
+    .MaxSorobanTxSetSize(most) => l.limit_calls(most),
+  }
+}
+
+priv fn Ledger.raise_version(mut l: Ledger, version: u32) fails { Error } {
+  let before = l.version()
+  l.header.ledger_version = version
+  if before < 10 && version >= 10 { l.recount_promises() catch { stop => fail stop.why() } }
+  if before == 15 && version == 16 { l.repair_offer() }
+  if before < CONTRACTS && version >= CONTRACTS { l.start_contracts() }
+  if before < 21 && version >= 21 { l.reprice(KINDS_21, WORK_21, MEMORY_21)? }
+  if before < 22 && version >= 22 { l.reprice(KINDS_22, WORK_22, MEMORY_22)? }
+  if before < 23 && version >= 23 { l.start_groups()? }
+  if before < 25 && version >= 25 { l.reprice(KINDS_25, WORK_25, MEMORY_25)? }
+  if before < 26 && version >= 26 {
+    l.reprice(KINDS_26, WORK_26, MEMORY_26)?
+    l.start_freezing()
+  }
+  if before < 30 && version >= 30 { l.reprice(KINDS_30, WORK_30, MEMORY_30)? }
+  if before == 23 && version == 24 && l.network == MAINNET { l.header.fee_pool += LOST_FEES }
+  if version >= 23 { l.recount_size()? }
+}
+
+priv fn Ledger.repair_offer(mut l: Ledger) {
+  if l.network != MAINNET { return }
+  let seller: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(LOST_SELLER)
+  let .Some(at) = l.open_offer(seller, LOST_OFFER) else { return }
+  if l.accounts.find(seller) is .Some(owner) && l.accounts.rows[owner].value.extensions >= 2 { return }
+  if l.offers.rows[at].sponsor == .Some(.PublicKeyTypeEd25519(LOST_SPONSOR)) {
+    l.offers.rows[at].sponsorable = false
+    l.offers.rows[at].sponsor = .None
+  }
+}
+
+/// What the offers of an account promise of one asset.
+@derive(Copy)
+priv struct Sum {
+  buying: i64 = 0
+  selling: i64 = 0
+  /// If it is more than an amount can hold.
+  too_much_buying: bool = false
+  too_much_selling: bool = false
+}
+
+priv fn Sum.add(mut s: Sum, buying: i64, selling: i64) {
+  if moved(s.buying, buying, MOST) is .Some(sum) { s.buying = sum } else { s.too_much_buying = true }
+  if moved(s.selling, selling, MOST) is .Some(sum) { s.selling = sum } else { s.too_much_selling = true }
+}
+
+/// Works out anew what all offers of the ledger promise. Version 10 was the
+/// first to hold sellers to it. Offers that promise more than their seller has
+/// come to an end.
+priv fn Ledger.recount_promises(mut l: Ledger) fails { Stop } {
+  let sellers: Map<stellar.xdr.PublicKey, Vec<u64>> = Map.new()
+  for at in 0..l.offers.rows.len() {
+    if !l.offers.rows[at].live { continue }
+    l.offers.open_row(at, l.header.ledger_seq)
+    sellers.push_entry(l.offers.rows[at].value.seller_id, at)
+  }
+  // when an offer ends its sponsor needs less, which must not matter to others
+  let reserves: Map<stellar.xdr.PublicKey, i64> = Map.new()
+  for seller in sellers.keys_view() {
+    let .Some(at) = l.open_account(seller) else { fail .Broken("an offer has no account") }
+    reserves.insert(seller, l.reserve(l.accounts.rows[at].value)?)
+  }
+  for (seller, offers) in sellers.entries() { l.recount_seller(seller, offers, reserves.get(seller) ?? 0)? }
+}
+
+priv fn Ledger.recount_seller(
+  mut l: Ledger,
+  seller: stellar.xdr.PublicKey,
+  offers: Vec<u64>,
+  reserve: i64,
+) fails { Stop } {
+  let version = l.version()
+  let wanted: Map<stellar.xdr.Asset, Sum> = Map.new()
+  for at in offers { l.sum_up(at, mut wanted)? }
+  let .Some(owner) = l.open_account(seller) else { fail .Broken("an offer has no account") }
+  let balance = l.accounts.rows[owner].value.balance
+  let kept: Map<stellar.xdr.Asset, Sum> = Map.new()
+  for at in offers {
+    let offer = l.offers.rows[at].value
+    let (selling, buying, price, amount) = (offer.selling, offer.buying, offer.price, offer.amount)
+    let give = wanted.get(selling) ?? Sum {}
+    let take = wanted.get(buying) ?? Sum {}
+    let (has, _) = l.without_promises(seller, selling, balance - reserve, balance)
+    let (_, room) = l.without_promises(seller, buying, balance - reserve, balance)
+    let fits = !give.too_much_selling && give.selling <= has && !take.too_much_buying && take.buying <= room
+    let left = if fits { adjusted(version, price, amount, MOST)? } else { 0 }
+    if left == 0 {
+      l.drop_subentry(owner, 1, l.offers.rows[at].sponsor)?
+      l.remove_offer(at)
+      continue
+    }
+    l.offers.rows[at].value.amount = left
+    l.sum_up(at, mut kept)?
+  }
+  for (asset, sum) in kept.entries() {
+    let purse = l.open_purse(seller, asset)
+    let (buying, selling) = match purse {
+      .Native(at) => (l.accounts.rows[at].value.buying, l.accounts.rows[at].value.selling),
+      .Line(at) => (l.lines.rows[at].value.buying, l.lines.rows[at].value.selling),
+      .Issuer | .Missing => continue,
+    }
+    l.promise_to_give(purse, sum.selling - selling)?
+    l.promise_to_take(purse, sum.buying - buying)?
+  }
+}
+
+/// Adds what an offer can still trade to the sums of its two assets. Nobody
+/// owes himself what he issues.
+priv fn Ledger.sum_up(l: Ledger, at: u64, mut sums: Map<stellar.xdr.Asset, Sum>) fails { Stop } {
+  let offer = l.offers.rows[at].value
+  let most = raw_trade(l.version(), offer.price, Bounds { wheat_send: offer.amount }, .Normal)?
+  let sheep = if issuer(offer.buying) == .Some(offer.seller_id) { 0 } else { most.sheep }
+  let wheat = if issuer(offer.selling) == .Some(offer.seller_id) { 0 } else { most.wheat }
+  let into = sums.ensure(offer.buying, Sum {})
+  sums.with_value_mut(into, { sum => sum.add(sheep, 0) })
+  let from = sums.ensure(offer.selling, Sum {})
+  sums.with_value_mut(from, { sum => sum.add(0, wheat) })
+}
+
+/// How much of an asset an account could give and take if it had no offers.
+priv fn Ledger.without_promises(
+  mut l: Ledger,
+  owner: stellar.xdr.PublicKey,
+  asset: stellar.xdr.Asset,
+  spendable: i64,
+  balance: i64,
+) -> (i64, i64) {
+  match l.find_purse(owner, asset) {
+    .Native(_) => (spendable, MOST - balance),
+    .Issuer => (MOST, MOST),
+    .Missing => (0, 0),
+    .Line(at) => {
+      let line = l.lines.rows[at].value
+      if line.maintains() { (line.balance, line.limit - line.balance) } else { (0, 0) }
+    },
+  }
+}

@@ -1,0 +1,71 @@
+namespace stellar.apply
+
+/// One entry that a contract may use. There is no more to say about a key
+/// without an entry, or about how long something lasts that pays no rent.
+pub struct Held {
+  pub entry: Vec<u8> = []
+  pub name: Name
+  pub live_until: u32 = 0
+  /// How many bytes the rent is for.
+  pub size: u32 = 0
+}
+
+/// What a contract finds when it starts.
+pub struct Scene {
+  pub network: [u8; 32]
+  pub source: stellar.xdr.PublicKey
+  /// What all its random numbers come from.
+  pub seed: [u8; 32]
+  /// The entries of the footprint, in its order.
+  pub held: Vec<Held>
+  /// Which of the entries it may write just came back from the archive.
+  pub restored: Vec<u32>
+}
+
+/// What a contract leaves behind.
+pub struct Yield {
+  pub value: Vec<u8>
+  /// Entries that are new or changed, and new lifetimes. What the contract
+  /// could write and is not here is gone.
+  pub entries: Vec<Vec<u8>>
+  pub events: Vec<Vec<u8>>
+  pub rent: i64
+}
+
+pub enum End {
+  Good(Yield)
+  /// The contract went wrong, or whoever called it. Says why in the words of the machine.
+  Failed(str)
+  /// The machine itself went wrong.
+  Broken(str)
+}
+
+pub struct Ran {
+  pub end: End
+  pub instructions: u64
+  pub memory: u64
+}
+
+/// The machine that contracts run on. It has to count every instruction exactly
+/// as the rest of the network does, so it is brought from outside.
+pub service Contracts {
+  /// A new place for the contracts of one ledger, never 0.
+  fn room() -> u64
+  /// Starts a room anew for a version of the protocol, without any contract.
+  fn start(room: u64, version: u32)
+  /// Makes a contract ready to run. One that is not costs more to call.
+  fn learn(room: u64, code: [u8])
+  fn forget(room: u64, name: Name)
+  fn call(room: u64, terms: Terms, header: stellar.xdr.LedgerHeader, tx: Tx, scene: Scene) -> Ran
+}
+
+/// For ledgers from the time before contracts.
+pub layer NoContracts: Contracts {
+  fn room() -> u64 { 1 }
+  fn start(_room: u64, _version: u32) {}
+  fn learn(_room: u64, _code: [u8]) {}
+  fn forget(_room: u64, _name: Name) {}
+  fn call(_room: u64, _terms: Terms, _header: stellar.xdr.LedgerHeader, _tx: Tx, _scene: Scene) -> Ran {
+    Ran { end: .Broken("nothing here runs contracts"), instructions: 0, memory: 0 }
+  }
+}

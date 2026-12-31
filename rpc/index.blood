@@ -1,0 +1,102 @@
+namespace rpc
+
+const BUCKETS: u64 = 65_536
+
+/// Tells which ledgers hold a name: a transaction, or a contract or a topic of
+/// an event. A name counts by four bytes only, so a ledger that is told may
+/// turn out not to hold it. Each name takes eight bytes for each ledger.
+struct Index {
+  /// The first half of a name picks the bucket. An entry is the name and the
+  /// ledger, and the ledgers of a bucket never fall.
+  buckets: Vec<Vec<u64>>
+  entries: u64
+}
+
+fn Index.new() -> Index {
+  let buckets = Vec.with_capacity<Vec<u64>>(BUCKETS)
+  for _ in 0..BUCKETS { buckets.push([]) }
+  Index { buckets, entries: 0 }
+}
+
+/// Ledgers have to be added in their order.
+fn Index.add(mut index: Index, name: u32, sequence: u32) {
+  let entry = entry_of(name, sequence)
+  let bucket = (name >> 16).to_u64()
+  let i = index.buckets[bucket].len()
+  while i > 0 {
+    let other = index.buckets[bucket][i - 1]
+    if other == entry { return }
+    if other.to_u32() != sequence { break }
+    i -= 1
+  }
+  index.buckets[bucket].push(entry)
+  index.entries += 1
+}
+
+/// The ledgers from `from` up to but not including `to` that hold the name.
+fn Index.find(index: Index, name: u32, from: u32, to: u32) -> Vec<u32> {
+  let found = Vec.new<u32>()
+  let bucket = index.buckets[(name >> 16).to_u64()]
+  let low: u64 = 0
+  let high = bucket.len()
+  while low < high {
+    let middle = (low + high) / 2
+    if bucket[middle].to_u32() < from { low = middle + 1 } else { high = middle }
+  }
+  for i in low..bucket.len() {
+    let sequence = bucket[i].to_u32()
+    if sequence >= to { break }
+    if bucket[i] == entry_of(name, sequence) { found.push(sequence) }
+  }
+  found
+}
+
+fn entry_of(name: u32, sequence: u32) -> u64 { name.to_u64() << 32 | sequence.to_u64() }
+
+/// The name of a transaction. Its hash is random already.
+fn transaction_name(hash: [u8]) -> u32 { std.bytes.load_u32_be(hash, 0) }
+
+fn contract_name(id: [u8]) -> u32 { std.hash.xxh64(id, 0).to_u32() }
+
+/// The name of the topic at `position`, counted from zero.
+fn topic_name(position: u64, topic: [u8]) -> u32 { std.hash.xxh64(topic, position + 1).to_u32() }
+
+/// The name of a contract together with the first topic of an event. Apart they
+/// tell little, as most ledgers hold the busiest contracts and topics, but few
+/// hold what a contract seldom does.
+fn pair_name(id: [u8], topic: [u8]) -> u32 { std.hash.xxh64(topic, std.hash.xxh64(id, 0)).to_u32() }
+
+/// Some of the ledgers from `from` up to but not including `to`.
+struct Marks {
+  from: u32
+  to: u32
+  /// One bit for each ledger.
+  words: Vec<u64>
+}
+
+fn Marks.new(from: u32, to: u32, has_all: bool) -> Marks {
+  let count = (to - from).to_u64()
+  Marks { from, to, words: Vec.filled((count + 63) / 64, if has_all { std.u64.MAX } else { 0 }) }
+}
+
+fn Marks.add(mut marks: Marks, sequences: Vec<u32>) {
+  for sequence in sequences {
+    let at = (sequence - marks.from).to_u64()
+    marks.words[at / 64] |= 1 << (at % 64)
+  }
+}
+
+fn Marks.has(marks: Marks, sequence: u32) -> bool {
+  let at = (sequence - marks.from).to_u64()
+  marks.words[at / 64] >> (at % 64) & 1 == 1
+}
+
+/// Keeps what both have.
+fn Marks.keep(mut marks: Marks, other: Marks) {
+  for i in 0..marks.words.len() { marks.words[i] &= other.words[i] }
+}
+
+/// Takes in what the other has.
+fn Marks.join(mut marks: Marks, other: Marks) {
+  for i in 0..marks.words.len() { marks.words[i] |= other.words[i] }
+}

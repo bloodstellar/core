@@ -1,0 +1,199 @@
+namespace town
+
+/// The first and the last of what a code can hold, and the signs right next to them.
+const SIGNS: [u8; 12] = ['0', '9', 'A', 'Z', 'a', 'z', '/', ':', '@', '[', '`', '{']
+
+/// An asset whose code is only just right, or only just wrong.
+fn Town.odd_asset(mut t: Town) -> stellar.xdr.Asset {
+  let issuer = t.id(1 + t.below(ISSUERS))
+  let short: [u8; 4] = match t.below(8) {
+    0 => ['A', 0, 'B', 0],
+    1 => [0; 4],
+    2 | 3 => {
+      // five signs are the fewest for the longer form
+      let long: [u8; 12] = ['F', 'I', 'V', 'E', if t.chance(50) { 0 } else { SIGNS[t.below(12)] }, 0, 0, 0, 0, 0, 0, 0]
+      return .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code: long, issuer })
+    },
+    _ => [SIGNS[t.below(12)], 0, 0, 0],
+  }
+  .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: short, issuer })
+}
+
+fn code_of(asset: stellar.xdr.Asset) -> Option<stellar.xdr.AssetCode> {
+  match asset {
+    .Native => .None,
+    .CreditAlphanum4(a) => .Some(.CreditAlphanum4(a.asset_code)),
+    .CreditAlphanum12(a) => .Some(.CreditAlphanum12(a.asset_code)),
+  }
+}
+
+/// An amount that nobody can have, or that is the least or the most.
+fn Town.odd_amount(mut t: Town) -> i64 { [0i64, 0, -1, 1, std.i64.MIN, std.i64.MAX][t.below(6)] }
+
+fn Town.odd_price(mut t: Town) -> stellar.xdr.Price {
+  let (n, d) = [(0i32, 1i32), (1, 0), (-1, 1), (1, -1), (0, 0), (std.i32.MIN, 1), (std.i32.MAX, 1), (1, std.i32.MAX)][t.below(8)]
+  stellar.xdr.Price { n, d }
+}
+
+/// A text with a sign that can just be printed, or just not.
+fn Town.odd_text(mut t: Town) -> Vec<u8> { ['o', [0x1fu8, 0x20, 0x7e, 0x7f, 0x80, 0][t.below(6)], 'k'] }
+
+fn Town.odd_weight(mut t: Town) -> Option<u32> { .Some([254u32, 255, 256, 257, std.u32.MAX][t.below(5)]) }
+
+/// The key of a line that cannot be there, or that hardly anyone asks for.
+fn Town.odd_line(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.LedgerKey {
+  let odd = t.odd_asset()
+  let known = t.assets[1 + t.below(ISSUERS)]
+  let (account_id, asset): (stellar.xdr.PublicKey, stellar.xdr.TrustLineAsset) = match t.below(5) {
+    0 => (by, .Native),
+    1 => (by, .PoolShare(t.salt())),
+    2 => (issuer_of(known) ?? by, line_of(known)),
+    3 => (issuer_of(odd) ?? by, line_of(odd)),
+    _ => (by, line_of(odd)),
+  }
+  .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id, asset })
+}
+
+/// The same thing as `body`, which `by` is about to do, but with a slip of the pen in it.
+fn Town.slip(mut t: Town, by: stellar.xdr.PublicKey, body: stellar.xdr.OperationBody) -> stellar.xdr.OperationBody {
+  let .PublicKeyTypeEd25519(own) = by
+  let me: stellar.xdr.MuxedAccount = if t.chance(50) { .Ed25519(own) } else { .MuxedEd25519(stellar.xdr.MuxedAccountMed25519 { id: 7, ed25519: own }) }
+  let (amount, asset, price) = (t.odd_amount(), t.odd_asset(), t.odd_price())
+  let pick = t.below(4)
+  match body {
+    .CreateAccount(op) => {
+      if pick == 0 { return .CreateAccount(stellar.xdr.CreateAccountOp { destination: by, ..op }) }
+      .CreateAccount(stellar.xdr.CreateAccountOp { starting_balance: amount, ..op })
+    },
+    .Payment(op) => {
+      if pick < 2 { return .Payment(stellar.xdr.PaymentOp { asset, ..op.clone() }) }
+      .Payment(stellar.xdr.PaymentOp { amount, ..op.clone() })
+    },
+    .PathPaymentStrictReceive(op) => {
+      let sent = op.clone()
+      match t.below(5) {
+        0 => { sent.send_max = amount },
+        1 => { sent.dest_amount = amount },
+        2 => { sent.send_asset = asset },
+        3 => { sent.dest_asset = asset },
+        _ => { sent.path = [asset] },
+      }
+      .PathPaymentStrictReceive(sent)
+    },
+    .PathPaymentStrictSend(op) => {
+      let sent = op.clone()
+      match t.below(5) {
+        0 => { sent.dest_min = amount },
+        1 => { sent.send_amount = amount },
+        2 => { sent.send_asset = asset },
+        3 => { sent.dest_asset = asset },
+        _ => { sent.path = [asset] },
+      }
+      .PathPaymentStrictSend(sent)
+    },
+    .ManageSellOffer(op) => {
+      let offer = op.clone()
+      match t.below(6) {
+        0 => { offer.selling = asset },
+        1 => { offer.buying = asset },
+        2 => { offer.buying = offer.selling },
+        3 => { offer.amount = amount },
+        4 => { offer.offer_id = amount },
+        _ => { offer.price = price },
+      }
+      .ManageSellOffer(offer)
+    },
+    .ManageBuyOffer(op) => {
+      let offer = op.clone()
+      match t.below(6) {
+        0 => { offer.selling = asset },
+        1 => { offer.buying = asset },
+        2 => { offer.buying = offer.selling },
+        3 => { offer.buy_amount = amount },
+        4 => { offer.offer_id = amount },
+        _ => { offer.price = price },
+      }
+      .ManageBuyOffer(offer)
+    },
+    .CreatePassiveSellOffer(op) => {
+      let offer = op.clone()
+      match t.below(5) {
+        0 => { offer.selling = asset },
+        1 => { offer.buying = asset },
+        2 => { offer.buying = offer.selling },
+        3 => { offer.amount = amount },
+        _ => { offer.price = price },
+      }
+      .CreatePassiveSellOffer(offer)
+    },
+    .SetOptions(_) => {
+      let odd = no_option()
+      match t.below(8) {
+        0 => { odd.master_weight = t.odd_weight() },
+        1 => { odd.low_threshold = t.odd_weight() },
+        2 => { odd.med_threshold = t.odd_weight() },
+        3 => { odd.high_threshold = t.odd_weight() },
+        4 => { odd.home_domain = .Some(t.odd_text()) },
+        5 => { odd.set_flags = .Some([0u32, 4, 8, 16][t.below(4)]) },
+        6 => { odd.clear_flags = .Some([0u32, 1, 4, 16][t.below(4)]) },
+        _ => { odd.signer = .Some(stellar.xdr.Signer { key: if t.chance(50) { .Ed25519(own) } else { t.signer_key(by) }, weight: t.odd_weight() ?? 0 }) },
+      }
+      .SetOptions(odd)
+    },
+    .ChangeTrust(op) => {
+      if pick == 0 { return trusts(asset, op.limit) }
+      if pick == 1 {
+        let own_asset = [a for a in t.assets if issuer_of(a) == .Some(by)]
+        if !own_asset.is_empty() { return trusts(own_asset[0], op.limit) }
+      }
+      .ChangeTrust(stellar.xdr.ChangeTrustOp { limit: amount, ..op.clone() })
+    },
+    .AllowTrust(op) => match pick {
+      0 => .AllowTrust(stellar.xdr.AllowTrustOp { trustor: by, ..op }),
+      1 => .AllowTrust(stellar.xdr.AllowTrustOp { authorize: 1 + t.below(4).to_u32(), ..op }),
+      _ => .AllowTrust(stellar.xdr.AllowTrustOp { asset: code_of(asset) ?? op.asset, ..op }),
+    },
+    .AccountMerge(_) => .AccountMerge(me),
+    .ManageData(op) => .ManageData(stellar.xdr.ManageDataOp { data_name: t.odd_text(), ..op.clone() }),
+    .BumpSequence(_) => .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to: if amount == std.i64.MAX { 0 } else { amount } }),
+    .CreateClaimableBalance(op) => {
+      let gift = op.clone()
+      match pick {
+        0 => { gift.amount = amount },
+        1 => { gift.asset = asset },
+        2 => { gift.claimants = [] },
+        _ => { gift.claimants.push(gift.claimants[0].clone()) },
+      }
+      if gift.claimants.len() > 10 { let _ = gift.claimants.try_pop() }
+      .CreateClaimableBalance(gift)
+    },
+    .BeginSponsoringFutureReserves(_) => .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: by }),
+    .RevokeSponsorship(_) => .RevokeSponsorship(.LedgerEntry(t.odd_key(by))),
+    .Clawback(op) => match pick {
+      0 => .Clawback(stellar.xdr.ClawbackOp { from_: me, ..op.clone() }),
+      1 => .Clawback(stellar.xdr.ClawbackOp { asset, ..op.clone() }),
+      _ => .Clawback(stellar.xdr.ClawbackOp { amount, ..op.clone() }),
+    },
+    .SetTrustLineFlags(op) => {
+      let (set_flags, clear_flags) = [(1u32, 1u32), (2, 1), (1, 2), (3, 0), (4, 0), (0, 4), (0, 7), (0, 8)][t.below(8)]
+      match pick {
+        0 => .SetTrustLineFlags(stellar.xdr.SetTrustLineFlagsOp { trustor: by, ..op.clone() }),
+        1 => .SetTrustLineFlags(stellar.xdr.SetTrustLineFlagsOp { asset, ..op.clone() }),
+        _ => .SetTrustLineFlags(stellar.xdr.SetTrustLineFlagsOp { set_flags, clear_flags, ..op.clone() }),
+      }
+    },
+    .LiquidityPoolDeposit(op) => match pick {
+      0 => .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { max_amount_a: amount, ..op }),
+      1 => .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { max_amount_b: amount, ..op }),
+      2 => .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { min_price: price, ..op }),
+      _ => .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { max_price: price, ..op }),
+    },
+    .LiquidityPoolWithdraw(op) => match pick {
+      0 => .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { min_amount_a: amount, ..op }),
+      1 => .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { min_amount_b: amount, ..op }),
+      _ => .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { amount, ..op }),
+    },
+    .Inflation | .ClaimClaimableBalance(_) | .EndSponsoringFutureReserves | .ClawbackClaimableBalance(_) |
+      .InvokeHostFunction(_) | .ExtendFootprintTtl(_) | .RestoreFootprint(_) => body.clone(),
+  }
+}

@@ -1,0 +1,61 @@
+namespace town
+
+/// Copies an archive, but gives the ledger where core stopped the header that core has for it. Core
+/// then gets through that ledger as well and can say what it did. The headers after it only follow
+/// so that the chain is whole.
+fn believe(dir: str, core: str, out: str) -> u32 needs { std.sys.Fs } fails { Problem } {
+  let name = ""
+  for file in listed(core)? { if file.starts_with("ledger-") && file > name { name = file.clone() } }
+  if name.is_empty() { fail Problem { text: "core wrote no header down in $core" } }
+  let entries = headers(read("$core/$name")?)?
+  let .Some(last) = entries.try_pop() else { fail Problem { text: "core wrote no header down in $core" } }
+  let own = last.header
+  std.sys.Fs.make_dir_all(out) catch { why => fail Problem { text: "cannot make $out: $why" } }
+  let before: [u8; 32] = [0; 32]
+  let files = listed(dir)?
+  files.sort()
+  for file in files {
+    let bytes = read("$dir/$file")?
+    if !file.starts_with("ledger-") {
+      save("$out/$file", bytes)?
+      continue
+    }
+    let records: Vec<u8> = []
+    for entry in headers(unzipped(bytes, file)?)? {
+      let header = entry.header.clone()
+      if header.ledger_seq == own.ledger_seq { header = own.clone() }
+      if header.ledger_seq > own.ledger_seq { header.previous_ledger_hash = before }
+      before = stellar.apply.header_hash(header) catch { why => fail broken(why) }
+      let record: Vec<u8> = []
+      stellar.xdr.LedgerHeaderHistoryEntry.write(stellar.xdr.LedgerHeaderHistoryEntry { hash: before, header, ext: .V0 }, mut record) catch { why => fail unwritable(why) }
+      put_record(mut records, record)
+    }
+    save("$out/$file", zipped(records))?
+  }
+  own.ledger_seq
+}
+
+fn listed(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+  let files = std.sys.Fs.list(dir) catch { why => fail Problem { text: "cannot read $dir: $why" } }
+  [file.name.clone() for file in files]
+}
+
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+  std.sys.Fs.read(path) catch { why => fail Problem { text: "cannot read $path: $why" } }
+}
+
+fn unzipped(packed: [u8], name: str) -> Vec<u8> fails { Problem } {
+  stellar.archive.gunzip(packed, 1 << 30) catch { why => fail Problem { text: "$name: $why" } }
+}
+
+fn headers(raw: [u8]) -> Vec<stellar.xdr.LedgerHeaderHistoryEntry> fails { Problem } {
+  let out: Vec<stellar.xdr.LedgerHeaderHistoryEntry> = []
+  let at: u64 = 0
+  try {
+    while at < raw.len {
+      let _ = stellar.xdr.read_u32(raw, mut at)?
+      out.push(stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?)
+    }
+  } catch { why => fail Problem { text: "a header cannot be read: $why" } }
+  out
+}

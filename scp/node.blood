@@ -1,0 +1,94 @@
+namespace stellar.scp
+
+// how many slots back a node is looked for before it counts as missing
+const SLOTS_BACK: u64 = 2
+
+/// One node with all its slots.
+pub struct Node {
+  pub me: Local
+  // sorted by index
+  slots: Vec<Slot>
+}
+
+pub fn Node.new(move me: Local) -> Node { Node { me, slots: [] } }
+
+pub fn Node.slot(node: Node, index: u64) -> Option<view Slot> {
+  if node.find(index) is .Some(at) { .Some(node.slots[at]) } else { .None }
+}
+
+fn Node.find(node: Node, index: u64) -> Option<u64> { node.slots.find_index { slot => slot.index == index } }
+
+fn Node.open(mut node: Node, index: u64) -> u64 {
+  let at = node.slots.count { slot => slot.index < index }
+  if at == node.slots.len() || node.slots[at].index != index {
+    let slot = Slot.new(index, node.me)
+    node.slots.insert(at, slot) ?? ()
+  }
+  at
+}
+
+/// `Slot.receive` for the slot of the message. The caller decides which slots
+/// are near enough to be kept, as every number opens one.
+pub fn Node.receive<D: Driver>(
+  mut node: Node,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) -> bool fails { Fault } {
+  let at = node.open(envelope.statement.slot_index)
+  node.slots[at].receive(node.me, mut d, envelope)?
+}
+
+pub fn Node.nominate<D: Driver>(
+  mut node: Node,
+  mut d: D,
+  index: u64,
+  value: Vec<u8>,
+  previous: Vec<u8>,
+) -> bool fails { Fault } {
+  let at = node.open(index)
+  node.slots[at].nominate(node.me, mut d, value, previous)?
+}
+
+pub fn Node.stop_nomination(mut node: Node, index: u64) {
+  if node.find(index) is .Some(at) { node.slots[at].stop_nomination() }
+}
+
+/// `Slot.run_out`. Does nothing if the slot is gone.
+pub fn Node.run_out<D: Driver>(mut node: Node, mut d: D, index: u64, timer: Timer) fails { Fault } {
+  if node.find(index) is .Some(at) { node.slots[at].run_out(node.me, mut d, timer)? }
+}
+
+pub fn Node.restore<D: Driver>(
+  mut node: Node,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) fails { Fault } {
+  let at = node.open(envelope.statement.slot_index)
+  node.slots[at].restore(node.me, mut d, envelope)?
+}
+
+/// Drops all slots outside of `first..=last`, but not the one at `kept`.
+pub fn Node.forget(mut node: Node, first: u64, last: u64, kept: u64) {
+  node.slots.retain { slot => slot.index == kept || (first <= slot.index && slot.index <= last) }
+}
+
+/// The last message of another node, from the newest slot that has one.
+pub fn Node.latest(node: Node, who: stellar.xdr.PublicKey) -> Option<view stellar.xdr.ScpEnvelope> {
+  let at = node.slots.len()
+  while at > 0 {
+    at -= 1
+    if node.slots[at].latest(who) is .Some(envelope) { return .Some(envelope) }
+  }
+  .None
+}
+
+/// Where another node stands at a slot, or at the one before if it is too early
+/// to tell.
+pub fn Node.standing(node: Node, who: stellar.xdr.PublicKey, index: u64) -> Standing {
+  for back in 0..std.num.min(index, SLOTS_BACK) {
+    let .Some(slot) = node.slot(index - back) else { continue }
+    let standing = slot.standing(node.me, who, back > 0)
+    if !(standing is .Unknown) { return standing }
+  }
+  .Missing
+}

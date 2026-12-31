@@ -1,0 +1,162 @@
+namespace stellar.apply
+
+/// Whose permission a call that is only tried may ask for.
+@derive(Copy)
+pub enum Consent {
+  /// Finds out whose, as long as the contract that is called asks for it itself.
+  FirstCall
+  /// Finds out whose, wherever it is asked for.
+  AnyCall
+  /// Only those that come with the call count.
+  Given
+}
+
+/// What a call would do, and what it would need for that.
+pub struct Rehearsed {
+  pub value: Vec<u8>
+  pub events: Vec<Vec<u8>>
+  /// What the contracts and the machine reported on the way, as diagnostic events.
+  pub seen: Vec<Vec<u8>>
+  pub resources: stellar.xdr.SorobanResources
+  /// Which of the entries that it writes come back from the archive with it.
+  pub restored: Vec<u32>
+  /// The permissions that it needs, not signed yet.
+  pub auth: Vec<stellar.xdr.SorobanAuthorizationEntry>
+  pub rent: i64
+  pub changes: Vec<Change>
+}
+
+/// What a call would do to an entry.
+pub struct Change {
+  pub key: stellar.xdr.LedgerKey
+  /// How it would be after that, or nothing if it would be gone.
+  pub after: Option<stellar.xdr.LedgerEntry>
+}
+
+pub enum Attempt {
+  Good(Rehearsed)
+  /// What the contracts reported until then is in `seen`, as diagnostic events.
+  Failed { error: stellar.xdr.ScError, seen: Vec<Vec<u8>> }
+  /// The call wants to see an entry that was not among those it got.
+  Missing(stellar.xdr.LedgerKey)
+  Broken(str)
+}
+
+/// The oldest version whose calls are tried by its own rules. Older ones are tried by those
+/// of the newest version, which is a good guess.
+pub const FIRST_REHEARSED: u32 = 23
+
+/// A machine that can try a call without knowing before what the call needs.
+pub service Rehearsals {
+  /// `keys` are those of the entries in `scene`.
+  fn rehearse(
+    terms: Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: Tx,
+    scene: Scene,
+    keys: Vec<stellar.xdr.LedgerKey>,
+    consent: Consent,
+  ) -> Attempt
+}
+
+// more entries than any network lets a transaction use
+const MOST_TRIES: u64 = 1000
+
+/// Tries the one call of a transaction as if the next ledger had it, which would close at
+/// `close_time`. Of the resources in the transaction only the instructions count.
+pub fn Ledger.rehearse(l: Ledger, tx: Tx, close_time: u64, consent: Consent) -> Attempt needs { Rehearsals } fails { Error } {
+  let .Some(terms) = l.terms()? else { return .Broken("a contract before there were any") }
+  let header = l.header.clone()
+  header.ledger_seq += 1
+  header.scp_value.close_time = close_time
+  let scene = Scene { network: l.network, source: tx.call(0).source, seed: std.crypto.sha256(tx.hash), held: [], restored: [] }
+  let keys: Vec<stellar.xdr.LedgerKey> = []
+  for _ in 0..MOST_TRIES {
+    let attempt = Rehearsals.rehearse(terms, header, tx, scene, keys, consent)
+    let .Missing(key) = attempt else { return attempt }
+    try { l.reveal(terms, key, mut scene)? } catch { why => fail unreadable(why) }
+    keys.push(key.clone())
+  }
+  .Broken("the call uses too much of the ledger")
+}
+
+// By the time that a call is done for real, its transaction has written into the account that
+// pays when it did so. The account needs more room from then on.
+fn as_when_done(held: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerEntry {
+  let .Account(entry) = held.data else { return held.clone() }
+  let account = Account.of(entry.clone())
+  account.extend(3)
+  stellar.xdr.LedgerEntry { data: .Account(account.entry()), ..held.clone() }
+}
+
+// adds what is under a key, also if nobody pays for it any more
+fn Ledger.reveal(l: Ledger, terms: Terms, key: stellar.xdr.LedgerKey, mut scene: Scene) fails { stellar.xdr.Error } {
+  let name = piece_name(key)?
+  if !is_piece(key) {
+    let entry: Vec<u8> = []
+    if l.read(key)? is .Some(held) { stellar.xdr.LedgerEntry.write(as_when_done(held), mut entry)? }
+    scene.held.push(Held { entry, name })
+    return
+  }
+  let row = match l.place_of(name, is_lasting(key)) {
+    .Nowhere => {
+      scene.held.push(Held { name })
+      return
+    },
+    .Paid(at) | .Unpaid(at) => l.pieces.rows[at].clone(),
+    .Archived(at) => l.archived.rows[at].clone(),
+  }
+  let size = row.value.weight(terms.settings.memory, l.version()) ?? 0
+  // what is archived was paid for until some ledger in the past
+  scene.held.push(Held { entry: entry_bytes(row), name, live_until: std.num.max(l.lasts_until(name), 1), size })
+}
+
+/// What it takes to pay longer for things that contracts keep, or to take them back.
+pub enum Upkeep {
+  /// Only what there is something to do for is in the resources.
+  Fine { resources: stellar.xdr.SorobanResources, rent: i64 }
+  Refused(str)
+}
+
+/// Tries an operation that does nothing but pay, as if the next ledger had it.
+pub fn Ledger.try_upkeep(l: Ledger, op: stellar.xdr.OperationBody, footprint: stellar.xdr.LedgerFootprint) -> Upkeep fails { Error } {
+  let .Some(terms) = l.terms()? else { return .Refused("this network has no contracts") }
+  let version = l.version()
+  let next = l.header.ledger_seq + 1
+  let least = terms.settings.archival.min_persistent_ttl
+  let (more, keys) = match op {
+    .ExtendFootprintTtl(longer) => (Option.Some(longer.extend_to), footprint.read_only.clone()),
+    .RestoreFootprint(_) => (Option<u32>.None, footprint.read_write.clone()),
+    _ => return .Refused("this operation does more than to pay for something"),
+  }
+  let rent = Rent {}
+  let bytes: u64 = 0
+  let chosen: Vec<stellar.xdr.LedgerKey> = []
+  for key in keys {
+    if !is_piece(key) || (more is .None && !is_lasting(key)) { return .Refused("one of the keys is not of something that is paid for") }
+    let name = piece_name(key) catch { why => fail unreadable(why) }
+    let until = l.lasts_until(name)
+    let ledgers = if more is .Some(n) {
+      if until == 0 || until >= next + n { continue }
+      if until < next { return .Refused("something has to be taken back before it can be paid for longer") }
+      next + n - until
+    } else {
+      if until >= next { continue }
+      least
+    }
+    let row = l.pieces.row_of(name)
+    let piece = if until > 0 && row is .Some(at) { l.pieces.rows[at].value } else if l.archived.row_of(name) is .Some(at) && l.archived.rows[at].live {
+      l.archived.rows[at].value
+    } else { return .Refused("there is nothing to take back under one of the keys") }
+    if more is .None || version < 23 { bytes += piece.bytes() }
+    rent.add(terms, piece, ledgers, version)?
+    chosen.push(key.clone())
+  }
+  let resources = stellar.xdr.SorobanResources {
+    footprint: if more is .Some(_) { stellar.xdr.LedgerFootprint { read_only: chosen, read_write: [] } } else { stellar.xdr.LedgerFootprint { read_only: [], read_write: chosen } },
+    instructions: 0,
+    disk_read_bytes: bytes.to_u32(),
+    write_bytes: if more is .Some(_) { 0 } else { bytes.to_u32() },
+  }
+  .Fine { resources, rent: rent.total(terms) }
+}

@@ -1,0 +1,93 @@
+namespace stellar.apply
+
+/// Why a whole transaction cannot go on.
+pub enum Error { Broken(str) }
+
+fn unreadable(why: stellar.xdr.Error) -> Error { .Broken("an entry has no wire form: $why") }
+
+/// For work that no operation asked for, so it has nobody to refuse it to.
+fn Stop.why(stop: Stop) -> Error {
+  if stop is .Broken(why) { .Broken(why.clone()) } else { .Broken("the ledger refused what it has to do") }
+}
+
+/// Runs one operation, and tells if it went through. The ledger keeps what it
+/// did only then.
+fn Ledger.run(
+  mut l: Ledger,
+  call: Call,
+  body: stellar.xdr.OperationBody,
+  mut signatures: Signatures,
+  mut effects: Effects,
+) -> (stellar.xdr.OperationResult, bool) fails { Error } {
+  let version = l.version()
+  if !l.supports(body) { return (.OpNotSupported, false) }
+  let .Some(source) = l.source_of(call) else { return (.OpNoAccount, false) }
+  if version < 10 && !signatures.weigh(source.all_signers(), source.thresholds[threshold(body)].to_i32()) {
+    return (.OpBadAuth, false)
+  }
+  if l.objection(call, body) is .Some(why) { return (.OpInner(why), false) }
+  let level = l.enter()
+  let result = l.perform(call, body) catch {
+    stop => {
+      // before version 14 the operations that followed a failed one saw what it
+      // had done, except for offers
+      let offers = body is .ManageSellOffer(_) || body is .ManageBuyOffer(_) || body is .CreatePassiveSellOffer(_)
+      if version >= 14 || offers || stop is .Broken(_) { l.undo(level) } else { l.leave(level) }
+      let answer: stellar.xdr.OperationResult = match stop {
+        .Refused(why) => .OpInner(why),
+        .TooManySubentries => .OpTooManySubentries,
+        .TooManySponsoring => .OpTooManySponsoring,
+        .WorkLimit => .OpExceededWorkLimit,
+        .Broken(why) => fail .Broken(why),
+      }
+      return (answer, false)
+    },
+  }
+  if effects.wanted { effects.operations.push(l.changes()?) }
+  l.leave(level)
+  (.OpInner(result), true)
+}
+
+/// The account that an operation runs for, as it is before it.
+priv fn Ledger.source_of(mut l: Ledger, call: Call) -> Option<Account> {
+  if l.version() < 8 && call.source == call.tx_source && l.stale is .Some(copy) { return .Some(copy.clone()) }
+  let .Some(at) = l.accounts.find(call.source) else { return .None }
+  .Some(l.accounts.rows[at].value.clone())
+}
+
+priv fn Ledger.perform(
+  mut l: Ledger,
+  call: Call,
+  body: stellar.xdr.OperationBody,
+) -> stellar.xdr.OperationResultTr fails { Stop } {
+  match body {
+    .CreateAccount(op) => .CreateAccount(l.create_account(call, op)?),
+    .Payment(op) => .Payment(l.payment(call, op)?),
+    .PathPaymentStrictReceive(op) => .PathPaymentStrictReceive(l.path_receive(call, op)?),
+    .ManageSellOffer(_) | .CreatePassiveSellOffer(_) | .ManageBuyOffer(_) => {
+      let .Some(plan) = plan_of(body) else { fail .Broken("an offer without a plan") }
+      plan.result(.Success(l.manage(call, plan)?))
+    },
+    .SetOptions(op) => .SetOptions(l.set_options(call, op)?),
+    .ChangeTrust(op) => .ChangeTrust(l.change_trust(call, op)?),
+    .AllowTrust(op) => .AllowTrust(l.allow_trust(call, op)?),
+    .AccountMerge(into) => .AccountMerge(l.merge(call, into)?),
+    .Inflation => .Inflation(l.inflate()?),
+    .ManageData(op) => .ManageData(l.manage_data(call, op)?),
+    .BumpSequence(op) => .BumpSequence(l.bump_sequence(call, op)?),
+    .PathPaymentStrictSend(op) => .PathPaymentStrictSend(l.path_send(call, op)?),
+    .CreateClaimableBalance(op) => .CreateClaimableBalance(l.create_claimable_balance(call, op)?),
+    .ClaimClaimableBalance(op) => .ClaimClaimableBalance(l.claim_claimable_balance(call, op)?),
+    .BeginSponsoringFutureReserves(op) => .BeginSponsoringFutureReserves(l.begin_sponsoring(call, op)?),
+    .EndSponsoringFutureReserves => .EndSponsoringFutureReserves(l.end_sponsoring(call)?),
+    .RevokeSponsorship(op) => .RevokeSponsorship(l.revoke_sponsorship(call, op)?),
+    .Clawback(op) => .Clawback(l.clawback(op)?),
+    .ClawbackClaimableBalance(op) => .ClawbackClaimableBalance(l.clawback_claimable_balance(call, op)?),
+    .SetTrustLineFlags(op) => .SetTrustLineFlags(l.set_trust_line_flags(call, op)?),
+    .LiquidityPoolDeposit(op) => .LiquidityPoolDeposit(l.deposit(call, op)?),
+    .LiquidityPoolWithdraw(op) => .LiquidityPoolWithdraw(l.withdraw(call, op)?),
+    .InvokeHostFunction(_) | .ExtendFootprintTtl(_) | .RestoreFootprint(_) => {
+      fail .Broken("contracts run elsewhere")
+    },
+  }
+}

@@ -1,0 +1,202 @@
+namespace rpc
+
+// the official server stops there too when it finds too few items
+const MOST_LEDGERS: u64 = 10_000
+
+const NETWORK: [u8; 32] = std.crypto.sha256(PASSPHRASE)
+
+/// Where an item lies in the history: the numbers of its ledger, transaction
+/// and operation in one number.
+fn position(ledger: u32, transaction: u32, operation: u32) -> u64 {
+  ledger.to_u64() << 32 | transaction.to_u64() << 12 | operation.to_u64()
+}
+
+/// Finds the envelope of a transaction. A ledger keeps the envelopes in another
+/// order than the results, and only the hash says which belong together.
+/// `hashes` keeps those of the first envelopes from one call to the next.
+fn Ledger.envelope_of(ledger: Ledger, transaction: Transaction, mut hashes: Vec<[u8; 32]>) -> Option<Envelope> {
+  let wanted = ledger.hash(transaction.hash)
+  for i in 0..ledger.envelopes.len() {
+    if i == hashes.len() { hashes.push(ledger.envelopes[i].hash(ledger.raw)) }
+    if wanted.eq(hashes[i]) { return .Some(ledger.envelopes[i]) }
+  }
+  .None
+}
+
+/// The hash that names a transaction: of the network, the type and everything
+/// that is signed.
+fn Envelope.hash(envelope: Envelope, raw: [u8]) -> [u8; 32] {
+  let signed = Part { from: envelope.all.from, to: envelope.signed }.of(raw)
+  let hasher = std.crypto.Sha256.new()
+  hasher.update(NETWORK)
+  if envelope.is_old(raw) {
+    // counts as a transaction of today, whose source starts with its type
+    hasher.update(b"\x00\x00\x00\x02\x00\x00\x00\x00")
+    hasher.update(signed[4..])
+  } else {
+    hasher.update(signed)
+  }
+  hasher.finish()
+}
+
+fn Envelope.is_old(envelope: Envelope, raw: [u8]) -> bool { envelope.kind(raw) == 0 }
+
+fn Envelope.kind(envelope: Envelope, raw: [u8]) -> i32 { stellar.xdr.load_i32(raw, envelope.all.from.to_u64()) }
+
+/// Writes the fields of a transaction. The hash is the one that it was asked
+/// for by, or its own.
+fn Ledger.put_transaction(ledger: Ledger, order: u32, envelope: Envelope, hash: str, mut out: std.bytes.Bytes) {
+  let transaction = ledger.transactions[order.to_u64() - 1]
+  let raw = ledger.raw.view_of()
+  put_text(mut out, "status", if transaction.is_success { "SUCCESS" } else { "FAILED" })
+  put_text(mut out, "txHash", hash)
+  put_number(mut out, "applicationOrder", order.to_u64())
+  put_flag(mut out, "feeBump", envelope.kind(raw) == 5)
+  put_base64(mut out, "envelopeXdr", envelope.all.of(raw))
+  put_base64(mut out, "resultXdr", transaction.result.of(raw))
+  put_base64(mut out, "resultMetaXdr", transaction.meta.of(raw))
+  ledger.put_event_list(transaction, "diagnosticEventsXdr", { origin => origin is .Diagnostic }, mut out)
+  put_name(mut out, "events")
+  out.push_byte('{')
+  ledger.put_event_list(
+    transaction,
+    "transactionEventsXdr",
+    { origin => origin is .BeforeAll || origin is .AfterOne || origin is .AfterAll },
+    mut out,
+  )
+  let lists = ledger.event_lists(transaction, envelope)
+  if lists > 0 {
+    put_name(mut out, "contractEventsXdr")
+    out.push_byte('[')
+    for operation in 0..lists {
+      out.push_byte('[')
+      for i in transaction.events.from..transaction.events.to {
+        let event = ledger.events[i.to_u64()]
+        if event.origin == .Operation(operation) { put_base64_item(mut out, event.part.of(raw)) }
+      }
+      close(mut out, "]")
+    }
+    close(mut out, "]")
+  }
+  close(mut out, "}")
+  put_number(mut out, "ledger", ledger.sequence.to_u64())
+}
+
+/// Writes a list of the events that are wanted, or nothing if there are none.
+fn Ledger.put_event_list(ledger: Ledger, transaction: Transaction, name: str, is_wanted: Origin -> bool, mut out: std.bytes.Bytes) {
+  let start = out.len()
+  put_name(mut out, name)
+  out.push_byte('[')
+  let first = out.len()
+  for i in transaction.events.from..transaction.events.to {
+    let event = ledger.events[i.to_u64()]
+    if is_wanted(event.origin) { put_base64_item(mut out, event.part.of(ledger.raw)) }
+  }
+  if out.len() == first { out.truncate(start) } else { close(mut out, "]") }
+}
+
+/// How many bytes of XDR `put_transaction` writes as text.
+fn Ledger.transaction_size(ledger: Ledger, transaction: Transaction, envelope: Envelope) -> u64 {
+  let size: u64 = 0
+  for part in [envelope.all, transaction.result, transaction.meta] { size += base64_length(part.of(ledger.raw)) }
+  for i in transaction.events.from..transaction.events.to {
+    size += base64_length(ledger.events[i.to_u64()].part.of(ledger.raw))
+  }
+  size
+}
+
+fn lost_envelope(sequence: u32, order: u32) -> Refusal {
+  Refusal { code: INTERNAL_ERROR, message: "ledger $sequence has no envelope for transaction $order" }
+}
+
+fn get_transaction(mut desk: Desk, board: view std.sync.Mutex<Board>, params: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let text = text_of(params, "hash")? ?? ""
+  check_format(params, INVALID_PARAMS)?
+  if text.len() / 2 != 32 {
+    fail Refusal { code: INVALID_PARAMS, message: "unexpected hash length (${text.len()})" }
+  }
+  let hash = std.enc.hex_decode_vec(text) ?? fail Refusal { code: INVALID_PARAMS, message: "incorrect hash: '$text'" }
+  let (window, sequences) = board.with({ mut board =>
+    let window = board.window
+    (window, board.transactions.find(transaction_name(hash), window.oldest.sequence, window.latest.sequence + 1))
+  })
+  put_window(mut out, window)
+  for sequence in sequences {
+    let ledger = desk.open(sequence)?
+    for i in 0..ledger.transactions.len() {
+      let transaction = ledger.transactions[i]
+      let is_wanted = ledger.hash(transaction.hash).eq(hash)
+        || transaction.inner is .Some(at) && ledger.hash(at).eq(hash)
+      if !is_wanted { continue }
+      let order = i.to_u32() + 1
+      let envelope = ledger.envelope_of(transaction, mut []) ?? fail lost_envelope(sequence, order)
+      ledger.put_transaction(order, envelope, text, mut out)
+      put_quoted_number(mut out, "createdAt", ledger.close_time)
+      return
+    }
+  }
+  put_text(mut out, "status", "NOT_FOUND")
+  put_text(mut out, "txHash", text)
+  put_number(mut out, "applicationOrder", 0)
+  put_flag(mut out, "feeBump", false)
+  put_name(mut out, "events")
+  out.push_str("{},")
+  put_number(mut out, "ledger", 0)
+  put_quoted_number(mut out, "createdAt", 0)
+}
+
+fn get_transactions(mut desk: Desk, window: Window, params: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let request = ListRequest.read(params, window)?
+  let next = request.start
+  let order: u32 = 1
+  let cursor: u64 = 0
+  if request.cursor is .Some(text) {
+    cursor = std.text.parse_u64(text) ?? std.u64.MAX
+    if cursor > std.i64.MAX.to_u64() {
+      fail Refusal { code: INVALID_PARAMS, message: "cursor ('$text') is not a position" }
+    }
+    next = (cursor >> 32).to_u32()
+    order = (cursor >> 12 & 0xFFFFF).to_u32() + 1
+    if next < window.oldest.sequence {
+      fail Refusal { code: INVALID_PARAMS, message: "database does not contain metadata for ledger: $next" }
+    }
+  }
+  let end = std.num.min(next.to_u64() + MOST_LEDGERS, window.latest.sequence.to_u64() + 1)
+  let count: u64 = 0
+  let budget = Budget {}
+  let is_full = false
+  put_name(mut out, "transactions")
+  out.push_byte('[')
+  while !is_full && next.to_u64() < end {
+    let ledger = desk.open(next)?
+    let hashes = Vec.new<[u8; 32]>()
+    let last: u32 = 0
+    while !is_full && order.to_u64() <= ledger.transactions.len() {
+      let transaction = ledger.transactions[order.to_u64() - 1]
+      let envelope = ledger.envelope_of(transaction, mut hashes) ?? fail lost_envelope(next, order)
+      if !budget.fits(ledger.transaction_size(transaction, envelope)) {
+        is_full = true
+        last = order - 1
+        break
+      }
+      out.push_byte('{')
+      ledger.put_transaction(order, envelope, std.enc.hex_str(ledger.hash(transaction.hash)), mut out)
+      put_number(mut out, "createdAt", ledger.close_time)
+      close(mut out, "}")
+      last = order
+      order += 1
+      count += 1
+      is_full = count == request.limit
+    }
+    // never before the cursor that the client came with
+    cursor = std.num.max(cursor, position(next, last, 1))
+    next += 1
+    order = 1
+  }
+  close(mut out, "]")
+  put_number(mut out, "latestLedger", window.latest.sequence.to_u64())
+  put_number(mut out, "latestLedgerCloseTimestamp", window.latest.close_time)
+  put_number(mut out, "oldestLedger", window.oldest.sequence.to_u64())
+  put_number(mut out, "oldestLedgerCloseTimestamp", window.oldest.close_time)
+  put_text(mut out, "cursor", "$cursor")
+}

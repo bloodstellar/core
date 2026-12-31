@@ -1,0 +1,5 @@
+Package {
+  name: "bench"
+  entry: "bench.main"
+  deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.ledger" }, Dep { name: "stellar.strkey" }]
+}

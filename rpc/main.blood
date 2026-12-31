@@ -1,0 +1,49 @@
+namespace rpc
+
+const PORT: str = "8000"
+
+/// Serves the ledger files of a directory as a Stellar RPC server.
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+  let arguments = std.os.args()
+  if arguments.is_empty() || arguments.len() > 3 {
+    std.sys.Stdio.eprintln("usage: rpc DIRECTORY [PORT [CORES]]")
+    std.sys.Process.exit(2)
+  }
+  provide { std.tasks.PoolTasks } {
+    try {
+      let port = whole(if arguments.len() > 1 { arguments[1] } else { PORT }, std.u16.MAX.to_u64())?
+      let most = std.tasks.Tasks.width()
+      let cores = if arguments.len() > 2 { whole(arguments[2], most)? } else { most }
+      run(arguments[0], port.to_u16(), cores)?
+    } catch {
+      problem => {
+        std.sys.Stdio.eprintln(problem.text)
+        std.sys.Process.exit(1)
+      }
+    }
+  }
+}
+
+fn whole(text: str, most: u64) -> u64 fails { Problem } {
+  let number = std.text.parse_u64(text) ?? 0
+  if number == 0 || number > most { fail Problem { text: "$text is not a number from 1 to $most" } }
+  number
+}
+
+fn run(directory: str, port: u16, cores: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+  let board = std.sync.Mutex.new(Board.load(directory)?)
+  defer drop_board(move board)
+  let listener = http.listen(port) ?? fail Problem { text: "cannot listen on port $port" }
+  defer std.sys.Net.close_quiet(move listener)
+  std.sys.Net.set_nonblocking(listener, true) ?? fail Problem { text: "cannot listen on port $port" }
+  let raw = listener.borrow().raw_fd()
+  let window = board.with({ mut board => board.window })
+  std.sys.Stdio.eprintln("serving ledgers ${window.oldest.sequence} to ${window.latest.sequence} at http://127.0.0.1:$port")
+  // one task takes in new ledgers, and each core has one for its connections
+  let tasks = cores + 1
+  let _ = std.tasks.all_n<(), Problem>(tasks, tasks, { i =>
+    try { if i == 0 { follow(board, directory) } else { serve(board, directory, raw)? } }
+  })?
+}
+
+fn drop_board(move board: std.sync.Mutex<Board>) { let _ = board.into_inner() }

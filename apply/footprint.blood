@@ -1,0 +1,117 @@
+namespace stellar.apply
+
+/// If the key names the code of a contract or something it stores.
+fn is_piece(key: stellar.xdr.LedgerKey) -> bool { key is .ContractData(_) || key is .ContractCode(_) }
+
+/// If what the key names is put away and not dropped when nobody pays for it.
+fn is_lasting(key: stellar.xdr.LedgerKey) -> bool {
+  match key {
+    .ContractCode(_) => true,
+    .ContractData(k) => k.durability == .Persistent,
+    _ => false,
+  }
+}
+
+/// Which of the entries it may write the transaction wants back from the
+/// archive.
+fn wanted_back(data: stellar.xdr.SorobanTransactionData) -> Vec<u32> {
+  if data.ext is .V1(ext) { ext.archived_soroban_entries.clone() } else { [] }
+}
+
+/// How many entries have to come from disk. Contracts are in memory, unless
+/// they are in the archive.
+fn Tx.disk_reads(tx: Tx) -> u64 {
+  let .V1(data) = tx.body.ext else { return 0 }
+  let footprint = data.resources.footprint
+  if tx.body.operations[0].body is .RestoreFootprint(_) { return footprint.read_write.len() }
+  let count = wanted_back(data).len()
+  for key in footprint.read_only { if !is_piece(key) { count += 1 } }
+  for key in footprint.read_write { if !is_piece(key) { count += 1 } }
+  count
+}
+
+/// If a transaction with a contract asks for no more than it may, pays for it,
+/// and names entries that a contract can use.
+fn Tx.keeps_terms(tx: Tx, terms: Terms, version: u32) -> bool fails { Error } {
+  let .V1(data) = tx.body.ext else { return false }
+  let s = terms.settings
+  let asked = data.resources
+  let (reads, writes) = (asked.footprint.read_only.len(), asked.footprint.read_write.len())
+  let modest = asked.instructions.to_i64() <= s.compute.tx_max_instructions &&
+    asked.disk_read_bytes <= s.storage.tx_max_disk_read_bytes && asked.write_bytes <= s.storage.tx_max_write_bytes &&
+    writes <= s.storage.tx_max_write_ledger_entries.to_u64() && tx.size <= s.bandwidth.tx_max_size_bytes
+  if !modest { return false }
+  let from_disk = if version >= 23 { tx.disk_reads() } else { reads + writes }
+  if from_disk > s.storage.tx_max_disk_read_entries.to_u64() { return false }
+  if s.writes is .Some(later) && reads + writes > later.tx_max_footprint_entries.to_u64() { return false }
+  // since version 23 whoever pays for a transaction may have to add the fee
+  let covered = tx.bump is .Some(_) && version >= 23
+  if !covered && data.resource_fee > tx.body.fee.to_i64() { return false }
+  if data.resource_fee < terms.fixed_fee(tx, version) { return false }
+  if !good_restores(data, version) { return false }
+  let seen: Set<Vec<u8>> = Set.new()
+  for keys in [asked.footprint.read_only.view_of(), asked.footprint.read_write.view_of()] {
+    for key in keys {
+      let bytes = try { stellar.state.key_bytes(key)? } catch { why => fail unreadable(why) }
+      if !can_use(key) || bytes.len() > s.key_size.to_u64() || !seen.insert(bytes) { return false }
+    }
+  }
+  true
+}
+
+/// If a contract can use what the key names.
+priv fn can_use(key: stellar.xdr.LedgerKey) -> bool {
+  match key {
+    .Account(_) | .ContractData(_) | .ContractCode(_) => true,
+    .Trustline(k) => match k.asset {
+      .Native => false,
+      .CreditAlphanum4(a) => good_code(a.asset_code, 1) && a.issuer != k.account_id,
+      .CreditAlphanum12(a) => good_code(a.asset_code, 5) && a.issuer != k.account_id,
+      .PoolShare(_) => true,
+    },
+    _ => false,
+  }
+}
+
+/// If the entries that the transaction wants back can be in the archive.
+priv fn good_restores(data: stellar.xdr.SorobanTransactionData, version: u32) -> bool {
+  let .V1(ext) = data.ext else { return true }
+  if version < 23 { return false }
+  let writes = data.resources.footprint.read_write
+  let next: u64 = 0
+  for index in ext.archived_soroban_entries {
+    let at = index.to_u64()
+    if at < next || at >= writes.len() || !is_lasting(writes[at]) { return false }
+    next = at + 1
+  }
+  true
+}
+
+/// If the operation of a contract can be run at all with this footprint.
+fn Tx.fits(tx: Tx, terms: Terms) -> bool {
+  let .V1(data) = tx.body.ext else { return false }
+  let footprint = data.resources.footprint
+  match tx.body.operations[0].body {
+    .InvokeHostFunction(op) => match op.host_function {
+      .UploadContractWasm(code) => code.len() <= terms.settings.code_size.to_u64(),
+      .CreateContract(args) => if args.contract_id_preimage is .Asset(asset) { good_asset(asset) } else { true },
+      _ => true,
+    },
+    .ExtendFootprintTtl(op) => {
+      footprint.read_write.is_empty() && footprint.read_only.all({ key => is_piece(key) }) &&
+        op.extend_to < terms.settings.archival.max_entry_ttl
+    },
+    .RestoreFootprint(_) => footprint.read_only.is_empty() && footprint.read_write.all({ key => is_lasting(key) }),
+    _ => false,
+  }
+}
+
+/// What an operation is answered with that does not fit. Nobody writes down why a call is refused,
+/// so the transaction fails with the answer that every call begins with.
+fn malformed(body: stellar.xdr.OperationBody) -> stellar.xdr.OperationResult {
+  .OpInner(match body {
+    .ExtendFootprintTtl(_) => .ExtendFootprintTtl(.Malformed),
+    .RestoreFootprint(_) => .RestoreFootprint(.Malformed),
+    _ => .InvokeHostFunction(.Success([0; 32])),
+  })
+}

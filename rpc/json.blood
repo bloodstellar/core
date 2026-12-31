@@ -1,0 +1,79 @@
+namespace rpc
+
+// Every field and every item ends with a comma. The end of the object or the
+// list then takes the place of the last one, see `close`.
+
+fn put_name(mut out: std.bytes.Bytes, name: str) {
+  out.push_byte('"')
+  out.push_str(name)
+  out.push_str("\":")
+}
+
+fn put_number(mut out: std.bytes.Bytes, name: str, value: u64) {
+  put_name(mut out, name)
+  out.push_u64(value)
+  out.push_byte(',')
+}
+
+/// A number between quotes, the way the official server writes most times.
+fn put_quoted_number(mut out: std.bytes.Bytes, name: str, value: u64) {
+  put_name(mut out, name)
+  out.push_byte('"')
+  out.push_u64(value)
+  out.push_str("\",")
+}
+
+fn put_flag(mut out: std.bytes.Bytes, name: str, value: bool) {
+  put_name(mut out, name)
+  out.push_str(if value { "true," } else { "false," })
+}
+
+fn put_text(mut out: std.bytes.Bytes, name: str, value: str) {
+  put_name(mut out, name)
+  std.json.push_str(mut out, value)
+  out.push_byte(',')
+}
+
+fn put_hex(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
+  put_name(mut out, name)
+  out.push_byte('"')
+  out.push_str(std.enc.hex_str(bytes))
+  out.push_str("\",")
+}
+
+fn put_base64(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
+  put_name(mut out, name)
+  put_base64_item(mut out, bytes)
+}
+
+fn put_base64_item(mut out: std.bytes.Bytes, bytes: [u8]) {
+  out.push_byte('"')
+  let from = out.len()
+  let to = from + base64_length(bytes)
+  out.resize(to, 0)
+  std.enc.base64_encode_into(bytes, .Standard, mut out.slice_mut(from, to))
+  out.push_str("\",")
+}
+
+fn base64_length(bytes: [u8]) -> u64 { std.enc.base64_encoded_len(bytes.len(), .Standard) }
+
+/// Writes the zeros in front of a number too.
+fn put_digits(mut out: std.bytes.Bytes, value: u64, width: u64) {
+  let from = out.len()
+  out.resize(from + width, '0')
+  let rest = value
+  let at = from + width
+  while rest > 0 && at > from {
+    at -= 1
+    out.set(at, '0' + (rest % 10).to_u8())
+    rest /= 10
+  }
+}
+
+/// Ends the object or the list that `out` is in and starts the next field.
+fn close(mut out: std.bytes.Bytes, end: str) {
+  let last = out.len() - 1
+  if out.view_of()[last] == ',' { out.truncate(last) }
+  out.push_str(end)
+  out.push_byte(',')
+}

@@ -1,0 +1,176 @@
+namespace scp_bench
+
+// A concrete node state of all seats, without folding or trimming, so a path
+// to it is exactly what happens on real nodes.
+@derive(Eq, Hash)
+struct Spot {
+  seats: Vec<u32>
+}
+
+struct WitnessStep {
+  seat: u64
+  event: Event
+  composite: Option<Vec<u8>>
+}
+
+/// Walks concrete states until the real code breaks, keeping a full path per
+/// state so the printed trace is exactly reproducible. Used only after `run`
+/// already found a break.
+fn Explorer.witness(mut e: Explorer) -> str {
+  let spots: Map<Spot, ()> = Map.new()
+  let paths: Vec<Vec<WitnessStep>> = []
+  let first: Vec<u32> = []
+  for seat in 0..e.me.len() {
+    let mind = e.learn(Mind { seat, slot: stellar.scp.Slot.new(SLOT, e.me[seat]), clock: false, restarts: 0 })
+    first.push(e.settle(mind, e.trails.ensure([], ()).to_u32()))
+  }
+  let _ = spots.ensure(Spot { seats: first }, ())
+  paths.push([])
+  let at: u64 = 0
+  // a concrete walk has no symmetry folding, so bound it; the breaks seen so
+  // far are shallow and found well inside this
+  while at < spots.len() && spots.len() < 2_000_000 {
+    let spot = spots.keys_view()[at].seats.clone()
+    let here = paths[at].clone()
+    if e.witness_expand(spot, here, mut spots, mut paths) is .Some(path) {
+      return e.witness_text(path)
+    }
+    at += 1
+  }
+  "no short concrete trace within ${spots.len()} states\n"
+}
+
+fn Explorer.witness_expand(
+  mut e: Explorer,
+  spot: Vec<u32>,
+  here: Vec<WitnessStep>,
+  mut spots: Map<Spot, ()>,
+  mut paths: Vec<Vec<WitnessStep>>,
+) -> Option<Vec<WitnessStep>> {
+  for seat in 0..e.me.len() {
+    let from = spot[seat]
+    if e.is_decided(from) { continue }
+    let mind = e.situations.keys_view()[from.to_u64()].mind
+    let events = e.events(mind)
+    for other in 0..e.me.len() {
+      if other == seat { continue }
+      let trail = e.situations.keys_view()[spot[other].to_u64()].trail
+      for number in e.trails.keys_view()[trail.to_u64()].clone() {
+        for opinion in e.opinions() { events.push((.Hear(number), opinion.clone())) }
+      }
+    }
+    for (event, composite) in events {
+      let path = here.clone()
+      path.push(WitnessStep { seat, event, composite: composite.clone() })
+      let .Some(change) = (try e.happen(mind, event, composite)).ok() else { return .Some(path) }
+      let next = e.witness_after(spot, seat, change)
+      if e.decision(next[seat]) is .Some(value) {
+        for other in 0..e.me.len() {
+          if e.decision(next[other]) is .Some(theirs) && theirs != value { return .Some(path) }
+        }
+      }
+      let count = spots.len()
+      let _ = spots.ensure(Spot { seats: next }, ())
+      if spots.len() > count { paths.push(path) }
+    }
+  }
+  .None
+}
+
+fn Explorer.witness_after(mut e: Explorer, spot: Vec<u32>, seat: u64, change: Change) -> Vec<u32> {
+  let trail = e.join(e.situations.keys_view()[spot[seat].to_u64()].trail, change.said)
+  let next = spot.clone()
+  next[seat] = e.settle(change.mind, trail)
+  next
+}
+
+fn Explorer.witness_text(mut e: Explorer, path: Vec<WitnessStep>) -> str {
+  let text = "the exact events that break the real code:\n"
+  for step in path { text.push("node ${step.seat + 1} ${e.event_text(step.event, step.composite)}\n") }
+  text.push("  ${e.replay_path(path)}\n")
+  text
+}
+
+/// Runs the path on fresh nodes, so the printed trace is proven to break.
+fn Explorer.replay_path(mut e: Explorer, path: Vec<WitnessStep>) -> str {
+  let slots: Vec<stellar.scp.Slot> = []
+  let clocks: Vec<bool> = []
+  for seat in 0..e.me.len() {
+    slots.push(stellar.scp.Slot.new(SLOT, e.me[seat]))
+    clocks.push(false)
+  }
+  for step in path {
+    let seat = step.seat
+    let desk = Desk { others: e.me, liar: e.liar, sent: [], clock: clocks[seat] }
+    slots[seat].nomination.composite = step.composite.clone()
+    let outcome: Option<stellar.scp.Fault> = try {
+      match step.event {
+        .Start(value) => { let _ = slots[seat].bump(e.me[seat], mut desk, e.plan.values[value.to_u64()].clone(), false)? },
+        .Clock => { desk.clock = false; slots[seat].run_out(e.me[seat], mut desk, .Ballot)? },
+        .Restart => {
+          let last = slots[seat].ballots.sent.clone()
+          slots[seat] = stellar.scp.Slot.new(SLOT, e.me[seat])
+          if last is .Some(envelope) && !e.plan.forgets { slots[seat].restore(e.me[seat], mut desk, envelope.clone())? }
+        },
+        .Lie(number) => { let _ = slots[seat].receive(e.me[seat], mut desk, e.lies[number].clone())? },
+        .Hear(number) => { let _ = slots[seat].receive(e.me[seat], mut desk, e.messages.keys_view()[number.to_u64()].clone())? },
+      }
+      .None
+    } catch { fault => .Some(fault) }
+    slots[seat].nomination.composite = .None
+    slots[seat].ballots.timeouts = 0
+    clocks[seat] = desk.clock
+    if outcome is .Some(fault) { return "replay confirms: the real code stops with $fault" }
+  }
+  let decided: Vec<(u64, Vec<u8>)> = []
+  for seat in 0..e.me.len() {
+    if slots[seat].decision() is .Some(value) { decided.push((seat, value.to_owned())) }
+  }
+  for (a, va) in decided {
+    for (b, vb) in decided {
+      if va != vb { return "replay confirms: node ${a + 1} and node ${b + 1} decided differently" }
+    }
+  }
+  "replay did NOT reproduce the break (witness is not faithful)"
+}
+
+fn Explorer.event_text(e: Explorer, event: Event, composite: Option<Vec<u8>>) -> str {
+  let text = match event {
+    .Start(value) => "starts a ballot with ${value_text(e.plan.values[value.to_u64()])}",
+    .Clock => "runs out of time",
+    .Restart => "loses its state and restores its last message",
+    .Lie(number) => "hears the liar say ${pledges_text(e.lies[number].statement.pledges)}",
+    .Hear(number) => {
+      let statement = e.messages.keys_view()[number.to_u64()].statement
+      "hears ${node_text(statement.node_id)} say ${pledges_text(statement.pledges)}"
+    },
+  }
+  if composite is .Some(value) { text.push(", with nomination offering ${value_text(value)}") }
+  text
+}
+
+fn node_text(node: stellar.xdr.PublicKey) -> str {
+  for seat in 0u64..=SEATS {
+    if node == node_at(seat) { return "node ${seat + 1}" }
+  }
+  "the liar"
+}
+
+fn value_text(value: Vec<u8>) -> str { value.to_str() ?? "?" }
+
+fn counter_text(counter: u32) -> str { if counter == std.u32.MAX { "top" } else { "$counter" } }
+
+fn ballot_text(ballot: stellar.xdr.ScpBallot) -> str { "<${counter_text(ballot.counter)},${value_text(ballot.value)}>" }
+
+fn optional_text(ballot: Option<stellar.xdr.ScpBallot>) -> str {
+  if ballot is .Some(b) { ballot_text(b) } else { "-" }
+}
+
+fn pledges_text(pledges: stellar.xdr.ScpStatementPledges) -> str {
+  match pledges {
+    .Prepare(p) => "PREPARE b=${ballot_text(p.ballot)} p=${optional_text(p.prepared)} p'=${optional_text(p.prepared_prime)} nC=${counter_text(p.n_c)} nH=${counter_text(p.n_h)}",
+    .Confirm(c) => "CONFIRM b=${ballot_text(c.ballot)} nP=${counter_text(c.n_prepared)} nC=${counter_text(c.n_commit)} nH=${counter_text(c.n_h)}",
+    .Externalize(x) => "EXTERNALIZE c=${ballot_text(x.commit)} nH=${counter_text(x.n_h)}",
+    .Nominate(_) => "NOMINATE",
+  }
+}

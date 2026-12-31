@@ -1,0 +1,62 @@
+namespace stellar.apply
+
+/// Pays for entries until `extend_to` ledgers from now. Those that nobody paid
+/// for are left alone. Gives what it costs.
+fn Ledger.extend(
+  mut l: Ledger,
+  terms: Terms,
+  tx: Tx,
+  data: stellar.xdr.SorobanTransactionData,
+  names: Names,
+  extend_to: u32,
+  mut raised: Map<Name, u32>,
+  mut effects: Effects,
+) -> i64 fails { Denied } {
+  let version = l.version()
+  let until = l.header.ledger_seq + extend_to
+  let rent = Rent {}
+  let read: u64 = 0
+  for name in names.reads {
+    let now = l.lasts_until(name)
+    if !l.lasts(name) || now >= until { continue }
+    let .Some(at) = l.pieces.row_of(name) else { fail .Broken("a lifetime of nothing") }
+    let piece = l.pieces.rows[at].value
+    if terms.is_too_large(piece) { fail .OverLimit }
+    read += piece.bytes()
+    if version < 23 && read > data.resources.disk_read_bytes.to_u64() { fail .OverLimit }
+    rent.add(terms, piece, until - now, version) catch { why => fail Denied.of(why) }
+    if version < 23 { l.raise(name, until) } else { raised.insert(name, until) }
+  }
+  tx.pay(terms, version, rent.total(terms), 0, mut effects)?
+}
+
+/// Pays for entries again that nobody paid for. Those that somebody did pay for
+/// are left alone. Gives what it costs.
+fn Ledger.restore(
+  mut l: Ledger,
+  terms: Terms,
+  tx: Tx,
+  data: stellar.xdr.SorobanTransactionData,
+  names: Names,
+  mut effects: Effects,
+) -> i64 fails { Denied } {
+  let version = l.version()
+  let ledgers = terms.settings.archival.min_persistent_ttl
+  let rent = Rent {}
+  let moved: u64 = 0
+  let most = std.num.min(data.resources.disk_read_bytes, data.resources.write_bytes).to_u64()
+  for name in names.writes {
+    let place = l.place_of(name, true)
+    let piece = match place {
+      .Nowhere | .Paid(_) => continue,
+      .Unpaid(at) => l.pieces.rows[at].value.clone(),
+      .Archived(at) => l.archived.rows[at].value.clone(),
+    }
+    moved += piece.bytes()
+    if moved > most || terms.is_too_large(piece) { fail .OverLimit }
+    rent.add(terms, piece, ledgers, version) catch { why => fail Denied.of(why) }
+    l.bring_back(name, place, l.header.ledger_seq + ledgers - 1)
+    l.note_return(name, mut effects) catch { why => fail Denied.of(why) }
+  }
+  tx.pay(terms, version, rent.total(terms), 0, mut effects)?
+}

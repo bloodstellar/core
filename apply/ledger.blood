@@ -1,0 +1,376 @@
+namespace stellar.apply
+
+/// A hash that names a claimable balance, a pool or a piece of a contract.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Name { pub hash: [u8; 32] }
+
+@derive(Eq, Hash)
+pub struct LineKey {
+  pub owner: stellar.xdr.PublicKey
+  pub asset: stellar.xdr.TrustLineAsset
+}
+
+@derive(Eq, Hash)
+pub struct DataKey {
+  pub owner: stellar.xdr.PublicKey
+  pub name: Vec<u8>
+}
+
+@derive(Eq, Hash)
+struct Pair {
+  selling: stellar.xdr.Asset
+  buying: stellar.xdr.Asset
+}
+
+/// One offer in its order book.
+@derive(Copy)
+struct Spot {
+  price: f64
+  id: i64
+  at: u64
+}
+
+/// The promise of `sponsor` to pay the reserves of `sponsored` until the end
+/// of the transaction.
+pub struct Promise {
+  pub sponsored: stellar.xdr.PublicKey
+  pub sponsor: stellar.xdr.PublicKey
+}
+
+/// The state of the ledger, and everything operations do to it.
+pub struct Ledger {
+  /// What the network calls itself, hashed.
+  pub network: [u8; 32]
+  pub header: stellar.xdr.LedgerHeader
+  pub accounts: Table<stellar.xdr.PublicKey, Account>
+  pub lines: Table<LineKey, Line>
+  pub offers: Table<i64, stellar.xdr.OfferEntry>
+  pub data: Table<DataKey, stellar.xdr.DataEntry>
+  pub claims: Table<Name, stellar.xdr.ClaimableBalanceEntry>
+  pub pools: Table<Name, Pool>
+  pub pieces: Table<Name, Piece>
+  /// How long each piece of a contract is paid for.
+  pub lives: Table<Name, stellar.xdr.TtlEntry>
+  /// Pieces that were put away because nobody paid for them.
+  pub archived: Table<Name, Piece>
+  /// What the network lets contracts do and asks for it, by the number of the
+  /// setting.
+  pub settings: Table<i32, stellar.xdr.ConfigSettingEntry>
+  /// How many bytes the buckets took up after the last ledger, and how many
+  /// the contracts alone.
+  pub stored: u64
+  pub size: u64
+  /// What went wrong in transactions that ended with an internal error, and in
+  /// upgrades that could not be carried through, for people.
+  pub troubles: Vec<str>
+  /// Why contracts failed in the last ledger. The network does not agree on this.
+  pub reasons: Vec<str>
+  /// If someone wants to know what the last ledger did: each of its transactions, each
+  /// upgrade that it took, and what was put away because nobody paid for it.
+  pub watched: bool
+  /// The version with which it began, which its transactions ran by.
+  began: u32
+  pub effects: Vec<Effects>
+  pub upgraded: Vec<stellar.xdr.UpgradeEntryMeta>
+  pub evicted: Vec<stellar.xdr.LedgerKey>
+  /// What mainnet has to put right in its archive when it goes to version 24.
+  pub repairs: Vec<stellar.xdr.LedgerEntry>
+  /// Where the host has its contracts, or 0 before it has any.
+  room: u64
+  pub promises: Vec<Promise>
+  /// The highest sequence number that each account uses in this ledger, known
+  /// only when the ledger also merges accounts.
+  pub highest_sequence: Map<stellar.xdr.PublicKey, i64>
+  pub frozen_accounts: Set<stellar.xdr.PublicKey>
+  pub frozen_lines: Set<LineKey>
+  pub frozen_pieces: Set<Name>
+  /// Transactions that may touch frozen entries.
+  pub unfrozen: Set<Name>
+  /// Versions before 8 worked on a copy of the account that pays for the
+  /// transaction, and wrote it back over whatever had happened to it since.
+  pub stale: Option<Account>
+  /// Which entry of `spots` holds the offers for a pair of assets.
+  books: Map<Pair, u64>
+  /// The offers of each pair, best one last.
+  spots: Vec<Vec<Spot>>
+  /// The books and the pools that an asset takes part in.
+  asset_books: Map<stellar.xdr.Asset, Vec<u64>>
+  asset_pools: Map<stellar.xdr.Asset, Vec<Name>>
+}
+
+/// Where the ledger stood when a level was entered.
+pub struct Level {
+  accounts: Mark
+  lines: Mark
+  offers: Mark
+  data: Mark
+  claims: Mark
+  pools: Mark
+  pieces: Mark
+  lives: Mark
+  archived: Mark
+  settings: Mark
+  id_pool: u64
+  fee_pool: i64
+  total_coins: i64
+  inflation: u32
+  promises: Vec<Promise>
+}
+
+pub fn Ledger.new(network: [u8; 32], move header: stellar.xdr.LedgerHeader) -> Ledger {
+  Ledger {
+    network,
+    header,
+    accounts: Table.new(),
+    lines: Table.new(),
+    offers: Table.new(),
+    data: Table.new(),
+    claims: Table.new(),
+    pools: Table.new(),
+    pieces: Table.new(),
+    lives: Table.new(),
+    archived: Table.new(),
+    settings: Table.new(),
+    stored: 0,
+    size: 0,
+    troubles: [],
+    reasons: [],
+    watched: false,
+    began: 0,
+    effects: [],
+    upgraded: [],
+    evicted: [],
+    repairs: [],
+    room: 0,
+    promises: [],
+    highest_sequence: Map.new(),
+    stale: .None,
+    frozen_accounts: Set.new(),
+    frozen_lines: Set.new(),
+    frozen_pieces: Set.new(),
+    unfrozen: Set.new(),
+    books: Map.new(),
+    spots: [],
+    asset_books: Map.new(),
+    asset_pools: Map.new(),
+  }
+}
+
+pub fn Ledger.version(l: Ledger) -> u32 { l.header.ledger_version }
+
+pub fn Ledger.flags(l: Ledger) -> u32 { if l.header.ext is .V1(ext) { ext.flags } else { 0 } }
+
+/// Starts a stretch of changes that `undo` can take back.
+pub fn Ledger.enter(mut l: Ledger) -> Level {
+  Level {
+    accounts: l.accounts.enter(),
+    lines: l.lines.enter(),
+    offers: l.offers.enter(),
+    data: l.data.enter(),
+    claims: l.claims.enter(),
+    pools: l.pools.enter(),
+    pieces: l.pieces.enter(),
+    lives: l.lives.enter(),
+    archived: l.archived.enter(),
+    settings: l.settings.enter(),
+    id_pool: l.header.id_pool,
+    fee_pool: l.header.fee_pool,
+    total_coins: l.header.total_coins,
+    inflation: l.header.inflation_seq,
+    promises: l.promises.clone(),
+  }
+}
+
+/// Ends the level and keeps its changes.
+pub fn Ledger.leave(mut l: Ledger, level: Level) {
+  l.accounts.leave(level.accounts)
+  l.lines.leave(level.lines)
+  l.offers.leave(level.offers)
+  l.data.leave(level.data)
+  l.claims.leave(level.claims)
+  l.pools.leave(level.pools)
+  l.pieces.leave(level.pieces)
+  l.lives.leave(level.lives)
+  l.archived.leave(level.archived)
+  l.settings.leave(level.settings)
+}
+
+/// Ends the level and takes its changes back.
+pub fn Ledger.undo(mut l: Ledger, move level: Level) {
+  l.accounts.undo(level.accounts)
+  l.lines.undo(level.lines)
+  while l.offers.last_change(level.offers) is .Some(at) {
+    l.unlist(at)
+    l.offers.step_back()
+    l.list(at)
+  }
+  l.offers.leave(level.offers)
+  l.data.undo(level.data)
+  l.claims.undo(level.claims)
+  l.pools.undo(level.pools)
+  l.pieces.undo(level.pieces)
+  l.lives.undo(level.lives)
+  l.archived.undo(level.archived)
+  l.settings.undo(level.settings)
+  l.header.id_pool = level.id_pool
+  l.header.fee_pool = level.fee_pool
+  l.header.total_coins = level.total_coins
+  l.header.inflation_seq = level.inflation
+  l.promises = level.promises
+}
+
+/// Makes everything so far final.
+pub fn Ledger.settle(mut l: Ledger) {
+  l.accounts.settle()
+  l.lines.settle()
+  l.offers.settle()
+  l.data.settle()
+  l.claims.settle()
+  l.pools.settle()
+  l.pieces.settle()
+  l.lives.settle()
+  l.archived.settle()
+  l.settings.settle()
+}
+
+/// How often something was looked up that the ledger has no record of.
+pub fn Ledger.unknown(l: Ledger) -> u64 {
+  l.accounts.unknown + l.lines.unknown + l.offers.unknown + l.data.unknown + l.claims.unknown + l.pools.unknown
+}
+
+/// The account, to change it.
+pub fn Ledger.open_account(mut l: Ledger, id: stellar.xdr.PublicKey) -> Option<u64> {
+  l.accounts.open(id, l.header.ledger_seq)
+}
+
+/// The account an operation runs for, as the operation sees it.
+pub fn Ledger.open_source(mut l: Ledger, call: Call) -> Option<u64> {
+  if l.version() >= 8 || call.source != call.tx_source { return l.open_account(call.source) }
+  let .Some(copy) = l.stale.clone() else { return l.open_account(call.source) }
+  if l.open_account(call.source) is .Some(at) {
+    l.accounts.rows[at].value = copy
+    return .Some(at)
+  }
+  .Some(l.accounts.add(call.source, Row { value: copy, modified: l.header.ledger_seq }))
+}
+
+/// Remembers what an operation left of the account that `open_source` gave it.
+pub fn Ledger.keep_source(mut l: Ledger, call: Call, at: u64) {
+  if l.version() < 8 && call.source == call.tx_source { l.stale = .Some(l.accounts.rows[at].value.clone()) }
+}
+
+pub fn Ledger.open_line(mut l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.TrustLineAsset) -> Option<u64> {
+  l.lines.open(LineKey { owner, asset }, l.header.ledger_seq)
+}
+
+pub fn Ledger.open_offer(mut l: Ledger, seller: stellar.xdr.PublicKey, id: i64) -> Option<u64> {
+  let .Some(at) = l.offers.find(id) else { return .None }
+  if l.offers.rows[at].value.seller_id != seller { return .None }
+  l.offers.open(id, l.header.ledger_seq)
+}
+
+pub fn Ledger.open_pool(mut l: Ledger, id: [u8; 32]) -> Option<u64> {
+  l.pools.open(Name { hash: id }, l.header.ledger_seq)
+}
+
+pub fn Ledger.open_claim(mut l: Ledger, id: stellar.xdr.ClaimableBalanceId) -> Option<u64> {
+  let .ClaimableBalanceIdTypeV0(hash) = id
+  l.claims.open(Name { hash }, l.header.ledger_seq)
+}
+
+pub fn Ledger.add_offer(mut l: Ledger, move row: Row<stellar.xdr.OfferEntry>) -> u64 {
+  let id = row.value.offer_id
+  let at = l.offers.add(id, row)
+  l.list(at)
+  at
+}
+
+pub fn Ledger.remove_offer(mut l: Ledger, at: u64) {
+  l.unlist(at)
+  l.offers.remove(at)
+}
+
+/// The best offer that sells `selling` for `buying`.
+pub fn Ledger.best_offer(l: Ledger, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) -> Option<u64> {
+  let .Some(slot) = l.books.index_of_opt(Pair { selling, buying }) else { return .None }
+  let book = l.books.values_view()[slot]
+  let count = l.spots[book].len()
+  if count == 0 { .None } else { .Some(l.spots[book][count - 1].at) }
+}
+
+/// The offers of an account that sell or buy an asset.
+pub fn Ledger.offers_of(l: Ledger, seller: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Vec<u64> {
+  let found: Vec<u64> = []
+  let .Some(books) = l.asset_books.get_view(asset) else { return found }
+  for book in books {
+    for spot in l.spots[book] {
+      if l.offers.rows[spot.at].value.seller_id == seller { found.push(spot.at) }
+    }
+  }
+  found
+}
+
+/// The pools with this asset that an account has shares of, in the order of
+/// their names.
+pub fn Ledger.pools_of(l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Vec<Name> {
+  let found: Vec<Name> = []
+  let .Some(pools) = l.asset_pools.get_view(asset) else { return found }
+  for id in pools {
+    if l.lines.has(LineKey { owner, asset: .PoolShare(id.hash) }) { found.push(id) }
+  }
+  found.sort()
+  found
+}
+
+pub fn Ledger.add_pool(mut l: Ledger, pool: Pool, modified: u32) -> u64 {
+  let id = Name { hash: pool.id }
+  for asset in [pool.a, pool.b] {
+    let slot = l.asset_pools.ensure(asset, [])
+    if !l.asset_pools.values_view()[slot].contains(id) { l.asset_pools.push_at(slot, id) }
+  }
+  l.pools.add(id, Row { value: pool.clone(), modified })
+}
+
+fn Ledger.spot(l: Ledger, at: u64) -> Spot {
+  let offer = l.offers.rows[at].value
+  Spot { price: offer.price.n.to_f64() / offer.price.d.to_f64(), id: offer.offer_id, at }
+}
+
+/// How many offers of a book are worse than this one, which is also its place.
+fn place(spots: Vec<Spot>, spot: Spot) -> u64 {
+  let low: u64 = 0
+  let high = spots.len()
+  while low < high {
+    let middle = low + (high - low) / 2
+    let other = spots[middle]
+    let worse = other.price > spot.price || (other.price == spot.price && other.id > spot.id)
+    if worse { low = middle + 1 } else { high = middle }
+  }
+  low
+}
+
+fn Ledger.list(mut l: Ledger, at: u64) {
+  if !l.offers.rows[at].live { return }
+  let spot = l.spot(at)
+  let pair = Pair { selling: l.offers.rows[at].value.selling, buying: l.offers.rows[at].value.buying }
+  let slot = l.books.ensure(pair, l.spots.len())
+  let book = l.books.values_view()[slot]
+  if book == l.spots.len() {
+    l.spots.push([])
+    for asset in [l.offers.rows[at].value.selling, l.offers.rows[at].value.buying] {
+      l.asset_books.push_entry(asset, book)
+    }
+  }
+  let to = place(l.spots[book], spot)
+  l.spots[book].insert(to, spot) catch { std.NotFound => l.spots[book].push(spot) }
+}
+
+fn Ledger.unlist(mut l: Ledger, at: u64) {
+  if !l.offers.rows[at].live { return }
+  let spot = l.spot(at)
+  let pair = Pair { selling: l.offers.rows[at].value.selling, buying: l.offers.rows[at].value.buying }
+  let .Some(slot) = l.books.index_of_opt(pair) else { return }
+  let book = l.books.values_view()[slot]
+  let from = place(l.spots[book], spot)
+  let _ = l.spots[book].remove(from) catch { std.NotFound => return }
+}

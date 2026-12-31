@@ -1,0 +1,106 @@
+namespace stellar.state
+
+/// The live ledger state, built by merging bucket files. A key maps to the
+/// entry if it is live, or to `.None` if a tombstone decided it is gone. The
+/// first time a key is seen wins, so buckets must be absorbed newest first.
+pub struct State {
+  seen: Map<Vec<u8>, Option<stellar.xdr.LedgerEntry>>
+}
+
+pub fn State.new() -> State { State { seen: Map.new() } }
+
+/// How many live entries the state holds.
+pub fn State.live_count(s: State) -> u64 {
+  let n: u64 = 0
+  for value in s.seen.values_view() {
+    if value is .Some(_) { n += 1 }
+  }
+  n
+}
+
+/// How many distinct keys have been decided (live or gone).
+pub fn State.decided(s: State) -> u64 { s.seen.len() }
+
+/// The live entry for a ledger key, or `.None` if gone or unseen.
+pub fn State.get(s: State, key: Vec<u8>) -> Option<view stellar.xdr.LedgerEntry> {
+  match s.seen.get_view(key) {
+    .Some(slot) => match slot {
+      .Some(entry) => .Some(entry),
+      .None => .None,
+    },
+    .None => .None,
+  }
+}
+
+/// Folds one bucket's entries into the state. Call on the buckets of a bucket
+/// list from newest to oldest; a key already decided by a newer bucket is kept.
+pub fn State.absorb(mut s: State, raw: [u8]) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    let _marker = stellar.xdr.read_u32(raw, mut at)?
+    match stellar.xdr.BucketEntry.read(raw, mut at)? {
+      .Metaentry(_) => (),
+      .Initentry(entry) => s.remember(entry_key_bytes(entry)?, .Some(entry)),
+      .Liveentry(entry) => s.remember(entry_key_bytes(entry)?, .Some(entry)),
+      .Deadentry(key) => s.remember(key_bytes(key)?, .None),
+    }
+  }
+}
+
+fn State.remember(mut s: State, move key: Vec<u8>, move slot: Option<stellar.xdr.LedgerEntry>) {
+  if !s.seen.contains(key) { s.seen.insert(key, slot) }
+}
+
+/// The wire bytes of a ledger key, used as the map key.
+pub fn key_bytes(key: stellar.xdr.LedgerKey) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out = Vec.new<u8>()
+  stellar.xdr.LedgerKey.write(key, mut out)?
+  out
+}
+
+pub fn entry_key_bytes(entry: stellar.xdr.LedgerEntry) -> Vec<u8> fails { stellar.xdr.Error } {
+  key_bytes(key_of(entry))?
+}
+
+/// The ledger key that identifies an entry, the way stellar-core keys state.
+pub fn key_of(entry: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerKey {
+  match entry.data {
+    .Account(a) => .Account(stellar.xdr.LedgerKeyAccount { account_id: a.account_id }),
+    .Trustline(t) => .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: t.account_id, asset: t.asset }),
+    .Offer(o) => .Offer(stellar.xdr.LedgerKeyOffer { seller_id: o.seller_id, offer_id: o.offer_id }),
+    .Data(d) => .Data(stellar.xdr.LedgerKeyData { account_id: d.account_id, data_name: d.data_name.clone() }),
+    .ClaimableBalance(c) => .ClaimableBalance(stellar.xdr.LedgerKeyClaimableBalance { balance_id: c.balance_id }),
+    .LiquidityPool(l) => .LiquidityPool(stellar.xdr.LedgerKeyLiquidityPool { liquidity_pool_id: l.liquidity_pool_id }),
+    .ContractData(cd) => .ContractData(stellar.xdr.LedgerKeyContractData { contract: cd.contract, key: cd.key.clone(), durability: cd.durability }),
+    .ContractCode(cc) => .ContractCode(stellar.xdr.LedgerKeyContractCode { hash: cc.hash }),
+    .ConfigSetting(cs) => .ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: config_id(cs) }),
+    .Ttl(t) => .Ttl(stellar.xdr.LedgerKeyTtl { key_hash: t.key_hash }),
+  }
+}
+
+/// The number that a setting goes by.
+pub fn config_id(cs: stellar.xdr.ConfigSettingEntry) -> stellar.xdr.ConfigSettingId {
+  match cs {
+    .ContractMaxSizeBytes(_) => .ContractMaxSizeBytes,
+    .ContractComputeV0(_) => .ContractComputeV0,
+    .ContractLedgerCostV0(_) => .ContractLedgerCostV0,
+    .ContractHistoricalDataV0(_) => .ContractHistoricalDataV0,
+    .ContractEventsV0(_) => .ContractEventsV0,
+    .ContractBandwidthV0(_) => .ContractBandwidthV0,
+    .ContractCostParamsCpuInstructions(_) => .ContractCostParamsCpuInstructions,
+    .ContractCostParamsMemoryBytes(_) => .ContractCostParamsMemoryBytes,
+    .ContractDataKeySizeBytes(_) => .ContractDataKeySizeBytes,
+    .ContractDataEntrySizeBytes(_) => .ContractDataEntrySizeBytes,
+    .StateArchival(_) => .StateArchival,
+    .ContractExecutionLanes(_) => .ContractExecutionLanes,
+    .LiveSorobanStateSizeWindow(_) => .LiveSorobanStateSizeWindow,
+    .EvictionIterator(_) => .EvictionIterator,
+    .ContractParallelComputeV0(_) => .ContractParallelComputeV0,
+    .ContractLedgerCostExtV0(_) => .ContractLedgerCostExtV0,
+    .ScpTiming(_) => .ScpTiming,
+    .FrozenLedgerKeys(_) => .FrozenLedgerKeys,
+    .FrozenLedgerKeysDelta(_) => .FrozenLedgerKeysDelta,
+    .FreezeBypassTxs(_) => .FreezeBypassTxs,
+    .FreezeBypassTxsDelta(_) => .FreezeBypassTxsDelta,
+  }
+}

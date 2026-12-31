@@ -1,0 +1,209 @@
+namespace stellar.host
+
+/// The hosts that Stellar runs its contracts with, from the two libraries in
+/// `native`.
+pub extern service Native {
+  fn open() -> u64 = "stellar_host_open"
+  fn close(host: u64) = "stellar_host_close"
+  fn room(host: u64) -> u64 = "stellar_host_room"
+  fn start(host: u64, room: u64, version: u32) -> i32 = "stellar_host_start"
+  fn learn(host: u64, room: u64, wasm: [u8]) -> i32 = "stellar_host_learn"
+  fn forget(host: u64, room: u64, name: [u8]) -> i32 = "stellar_host_forget"
+  fn run(host: u64, room: u64, call: [u8], mut size: u64) -> u64 = "stellar_host_run"
+  fn take(answer: u64, mut out: [u8]) = "stellar_host_take"
+  fn rehearse(call: [u8], mut size: u64) -> u64 = "stellar_trial_run"
+  fn take_rehearsed(answer: u64, mut out: [u8]) = "stellar_trial_take"
+}
+
+/// Runs contracts exactly as the network does.
+pub layer Hosts: stellar.apply.Contracts needs { Native } {
+  let host: u64 = opened()
+  defer closed(host)
+
+  fn room() -> u64 { Native.room(host) }
+
+  fn start(room: u64, version: u32) { let _ = Native.start(host, room, version) }
+
+  // code that no host accepts cannot be in the ledger
+  fn learn(room: u64, code: [u8]) { let _ = Native.learn(host, room, code) }
+
+  fn forget(room: u64, name: stellar.apply.Name) { let _ = Native.forget(host, room, name.hash) }
+
+  fn call(
+    room: u64,
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+  ) -> stellar.apply.Ran {
+    let request = asked(terms, header, tx, scene) catch { e => return broken("the call has no wire form: $e") }
+    let size: u64 = 0
+    let answer = Native.run(host, room, request, mut size)
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Native.take(answer, mut bytes.view_of_mut())
+    told(bytes) catch { e => broken("the answer cannot be read: $e") }
+  }
+}
+
+/// Tries calls with the newest host.
+pub layer Trials: stellar.apply.Rehearsals needs { Native } {
+  fn rehearse(
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+    keys: Vec<stellar.xdr.LedgerKey>,
+    consent: stellar.apply.Consent,
+  ) -> stellar.apply.Attempt {
+    let request = tried(terms, header, tx, scene, keys, consent) catch { e => return .Broken("the call has no wire form: $e") }
+    let size: u64 = 0
+    let answer = Native.rehearse(request, mut size)
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    Native.take_rehearsed(answer, mut bytes.view_of_mut())
+    found(bytes) catch { e => .Broken("the answer cannot be read: $e") }
+  }
+}
+
+fn opened() -> u64 needs { Native } { Native.open() }
+
+fn closed(host: u64) needs { Native } { Native.close(host) }
+
+fn broken(move why: str) -> stellar.apply.Ran { stellar.apply.Ran { end: .Broken(why), instructions: 0, memory: 0 } }
+
+const MOST: u64 = 0xffff_ffff
+
+/// A call as the library wants it.
+fn asked(
+  terms: stellar.apply.Terms,
+  header: stellar.xdr.LedgerHeader,
+  tx: stellar.apply.Tx,
+  scene: stellar.apply.Scene,
+) -> Vec<u8> fails { stellar.xdr.Error } {
+  let .V1(data) = tx.body.ext else { fail .Value }
+  let .InvokeHostFunction(op) = tx.body.operations[0].body else { fail .Value }
+  let s = terms.settings
+  let out: Vec<u8> = []
+  stellar.xdr.put_u32(mut out, header.ledger_version)
+  stellar.xdr.put_u32(mut out, header.ledger_seq)
+  stellar.xdr.put_u64(mut out, header.scp_value.close_time)
+  stellar.xdr.put_array(mut out, scene.network)
+  stellar.xdr.put_u32(mut out, header.base_reserve)
+  stellar.xdr.put_u32(mut out, s.archival.min_temporary_ttl)
+  stellar.xdr.put_u32(mut out, s.archival.min_persistent_ttl)
+  stellar.xdr.put_u32(mut out, s.archival.max_entry_ttl)
+  stellar.xdr.put_u32(mut out, data.resources.instructions)
+  stellar.xdr.put_u32(mut out, s.compute.tx_memory_limit)
+  stellar.xdr.put_bytes(mut out, terms.work, MOST)?
+  stellar.xdr.put_bytes(mut out, terms.memory, MOST)?
+  stellar.xdr.put_i64(mut out, terms.keep)
+  stellar.xdr.put_i64(mut out, terms.write)
+  stellar.xdr.put_i64(mut out, s.storage.fee_write_ledger_entry)
+  stellar.xdr.put_i64(mut out, s.archival.persistent_rent_rate_denominator)
+  stellar.xdr.put_i64(mut out, s.archival.temp_rent_rate_denominator)
+  stellar.xdr.put_array(mut out, scene.seed)
+  let part: Vec<u8> = []
+  stellar.xdr.PublicKey.write(scene.source, mut part)
+  put_part(mut out, mut part)?
+  stellar.xdr.HostFunction.write(op.host_function, mut part)?
+  put_part(mut out, mut part)?
+  stellar.xdr.SorobanResources.write(data.resources, mut part)?
+  put_part(mut out, mut part)?
+  stellar.xdr.put_u32(mut out, op.auth.len().to_u32())
+  for entry in op.auth {
+    stellar.xdr.SorobanAuthorizationEntry.write(entry, mut part)?
+    put_part(mut out, mut part)?
+  }
+  stellar.xdr.put_u32(mut out, scene.restored.len().to_u32())
+  for index in scene.restored { stellar.xdr.put_u32(mut out, index) }
+  stellar.xdr.put_u32(mut out, scene.held.len().to_u32())
+  for held in scene.held {
+    stellar.xdr.put_bytes(mut out, held.entry, MOST)?
+    stellar.xdr.put_array(mut out, held.name.hash)
+    stellar.xdr.put_u32(mut out, held.live_until)
+    stellar.xdr.put_u32(mut out, held.size)
+  }
+  out
+}
+
+/// Puts a part behind its length, and leaves room for the next one.
+fn put_part(mut out: Vec<u8>, mut part: Vec<u8>) fails { stellar.xdr.Error } {
+  stellar.xdr.put_bytes(mut out, part, MOST)?
+  part.clear()
+}
+
+/// What the library answered.
+fn told(bytes: [u8]) -> stellar.apply.Ran fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  let kind = stellar.xdr.read_u32(bytes, mut at)?
+  let instructions = stellar.xdr.read_u64(bytes, mut at)?
+  let memory = stellar.xdr.read_u64(bytes, mut at)?
+  let note = stellar.xdr.read_bytes(bytes, mut at, MOST)?
+  let end: stellar.apply.End = match kind {
+    0 => .Good(stellar.apply.Yield {
+      value: stellar.xdr.read_bytes(bytes, mut at, MOST)?,
+      entries: read_list(bytes, mut at)?,
+      events: read_list(bytes, mut at)?,
+      rent: stellar.xdr.read_i64(bytes, mut at)?,
+    }),
+    1 => .Failed(std.text.from_utf8_lossy(note)),
+    _ => .Broken(std.text.from_utf8_lossy(note)),
+  }
+  stellar.apply.Ran { end, instructions, memory }
+}
+
+fn read_list(bytes: [u8], mut at: u64) -> Vec<Vec<u8>> fails { stellar.xdr.Error } {
+  let n = stellar.xdr.read_u32(bytes, mut at)?
+  let list: Vec<Vec<u8>> = []
+  for _ in 0..n { list.push(stellar.xdr.read_bytes(bytes, mut at, MOST)?) }
+  list
+}
+
+/// A call that is only tried: the same as `asked`, and behind it the keys of the entries
+/// and how to deal with permissions.
+fn tried(
+  terms: stellar.apply.Terms,
+  header: stellar.xdr.LedgerHeader,
+  tx: stellar.apply.Tx,
+  scene: stellar.apply.Scene,
+  keys: Vec<stellar.xdr.LedgerKey>,
+  consent: stellar.apply.Consent,
+) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out = asked(terms, header, tx, scene)?
+  let part: Vec<u8> = []
+  stellar.xdr.put_u32(mut out, keys.len().to_u32())
+  for key in keys {
+    stellar.xdr.LedgerKey.write(key, mut part)?
+    put_part(mut out, mut part)?
+  }
+  stellar.xdr.put_u32(mut out, match consent { .FirstCall => 0, .AnyCall => 1, .Given => 2 })
+  out
+}
+
+fn found(bytes: [u8]) -> stellar.apply.Attempt fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  match stellar.xdr.read_u32(bytes, mut at)? {
+    0 => {
+      let value = stellar.xdr.read_bytes(bytes, mut at, MOST)?
+      let resources = stellar.xdr.SorobanResources.decode(stellar.xdr.read_bytes(bytes, mut at, MOST)?)?
+      let restored: Vec<u32> = []
+      for _ in 0..stellar.xdr.read_u32(bytes, mut at)? { restored.push(stellar.xdr.read_u32(bytes, mut at)?) }
+      let auth = [stellar.xdr.SorobanAuthorizationEntry.decode(entry)? for entry in read_list(bytes, mut at)?]
+      let events = read_list(bytes, mut at)?
+      let rent = stellar.xdr.read_i64(bytes, mut at)?
+      let seen = read_list(bytes, mut at)?
+      let changes: Vec<stellar.apply.Change> = []
+      for _ in 0..stellar.xdr.read_u32(bytes, mut at)? {
+        let key = stellar.xdr.LedgerKey.decode(stellar.xdr.read_bytes(bytes, mut at, MOST)?)?
+        let after = stellar.xdr.read_bytes(bytes, mut at, MOST)?
+        changes.push(stellar.apply.Change { key, after: if after.is_empty() { .None } else { .Some(stellar.xdr.LedgerEntry.decode(after)?) } })
+      }
+      .Good(stellar.apply.Rehearsed { value, events, seen, resources, restored, auth, rent, changes })
+    },
+    1 => {
+      let error = stellar.xdr.ScError.decode(stellar.xdr.read_bytes(bytes, mut at, MOST)?)?
+      .Failed { error, seen: read_list(bytes, mut at)? }
+    },
+    3 => .Missing(stellar.xdr.LedgerKey.decode(stellar.xdr.read_bytes(bytes, mut at, MOST)?)?),
+    _ => .Broken(std.text.from_utf8_lossy(stellar.xdr.read_bytes(bytes, mut at, MOST)?)),
+  }
+}

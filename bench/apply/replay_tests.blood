@@ -1,0 +1,35 @@
+namespace apply_bench
+
+// The first two checkpoints of futurenet, from history.stellar.org. The network
+// goes to version 30 in ledger 77, and runs its first contracts soon after.
+test "futurenet from its first ledger to its first contracts" {
+  provide { std.sys.SystemFs, stellar.host.Native, stellar.host.Hosts } {
+    let r = Replay.new(std.crypto.sha256(std.bytes.of_str(FUTURENET)))?
+    r.run("bench/apply/testdata/futurenet", 127)?
+    assert r.ledger.header.ledger_seq == 127
+    assert r.ledger.header.ledger_version == 30
+    assert r.counts.contains("invoke ok")
+  }
+}
+
+const TOWN: str = "A town of its own ; January 2027"
+
+// A small network that lived through every version of the protocol, eight ledgers in each. What
+// its people do was made up by bench/town. What came of it is told by the official stellar-core
+// 30.0.0: `record` when it went through their ledgers, `asked` when it was then sent some more
+// transactions, and `own` for the ledgers that it closed with those.
+test "a town lives through every version as the official node tells it" {
+  provide { std.sys.SystemFs, stellar.host.Native, stellar.host.Hosts } {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let r = Replay.new(std.crypto.sha256(TOWN))?
+    r.ledger.watched = true
+    assert r.follow(load("bench/apply/testdata/town/record.xdr.zst", mut scratch)?)? == 254
+    assert r.ledger.header.ledger_version == 30
+
+    r.answer_all(load("bench/apply/testdata/town/asked.txt.zst", mut scratch)?, [])?
+
+    r.record.counted = false
+    assert r.follow(load("bench/apply/testdata/town/own.xdr.zst", mut scratch)?)? == 4
+    assert r.record.differences == 0
+  }
+}

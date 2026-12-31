@@ -1,0 +1,16 @@
+namespace apply_bench
+
+test "trades give the same as in stellar-core" {
+  // what bench/apply/official/trades.cpp prints for these blocks
+  let expected: Vec<u64> = [
+    18275592188184299719,
+    16905312237078104451,
+    13236244648251747805,
+    13209884054629445898,
+    10309144455984180219,
+    14704729086205459999,
+    489239589825823183,
+    5902813940886155186,
+  ]
+  for block in 0..expected.len() { assert trades(block, 20_000) == expected[block] }
+}

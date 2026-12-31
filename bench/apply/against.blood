@@ -1,0 +1,353 @@
+namespace apply_bench
+
+/// What the official stellar-core wrote down while it went through an archive.
+struct Record {
+  raw: Vec<u8> = []
+  at: u64 = 0
+  /// If it says how much work the calls were.
+  counted: bool = true
+  counts: Map<str, u64> = Map.new()
+  differences: u64 = 0
+  report: Vec<str> = []
+}
+
+// so many are shown at most
+const SHOWN: u64 = 40
+
+/// Goes through an archive once more, next to all that the official core wrote down about it.
+/// If core did not get to the end, this also shows what core has for the ledger where it stopped.
+/// If it did and then made some more ledgers on its own, this goes on with those.
+fn against(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  if args.len() != 3 { fail usage() }
+  let (dir, core) = (args[1].clone(), args[2].clone())
+  let state = try { std.json.Value.parse_bytes(whole("$dir/stellar-history.json")?)? } catch {
+    Problem { text } => fail Problem { text },
+    _ => fail Problem { text: "the state of $dir is no JSON" },
+  }
+  let name = (state.get("networkPassphrase") ?? .Null).as_str() ?? fail Problem { text: "$dir does not say which network it is from" }
+  let end = (state.get("currentLedger") ?? .Null).as_u64() ?? fail Problem { text: "$dir does not say how far it goes" }
+  let raw = whole("$core/meta.xdr")?
+  let last = last_ledger(raw) catch { why => fail Problem { text: "what core wrote down cannot be read: $why" } }
+  let network = std.crypto.sha256(name)
+  let r = if (try std.sys.Fs.read("$dir/start.txt")).ok() is .Some(start) {
+    Replay.from_state(network, dir, number(std.text.trim(std.text.from_utf8(start) ?? fail Problem { text: "start.txt is no text" }))?)?
+  } else {
+    Replay.new(network)?
+  }
+  if name == MAINNET { r.learn_repairs()? }
+  r.ledger.watched = true
+  r.record.raw = raw
+  let own: u64 = 0
+  let problem: Option<str> = try {
+    r.run(dir, last)?
+    if last.to_u64() == end && (try std.sys.Fs.read("$core/live.xdr")).ok() is .Some(more) {
+      r.answer_all(whole("$dir/asked.txt")?, whole("$core/answers.txt")?)?
+      // how much work the calls were only a node writes down that no other can hear
+      r.record.counted = false
+      own = r.follow(more)?
+    }
+    Option<str>.None
+  } catch { Problem { text } => .Some(text) }
+  let lines: Vec<str> = ["${r.ledgers} ledgers with ${r.transactions} transactions, core has gone through $last of $end and made $own"]
+  for line in r.record.report { lines.push(line.clone()) }
+  if last.to_u64() < end {
+    lines.push(stopped(dir, core, last + 1)?)
+    r.record.differences += 1
+  }
+  say_counts(r.record.counts, lines)?
+  if problem is .Some(text) { fail Problem { text } }
+  if r.record.differences > 0 { fail Problem { text: "${r.record.differences} differences" } }
+}
+
+/// Closes the ledgers that core wrote down in `raw`, as far as they come after the current one,
+/// and compares what they did. Gives how many there are.
+fn Replay.follow(mut r: Replay, raw: Vec<u8>) -> u64 needs { stellar.apply.Contracts } fails { Problem } {
+  let before = r.ledgers
+  r.record.raw = raw.clone()
+  r.record.at = 0
+  try {
+    while r.record.at < r.record.raw.len() {
+      let core = r.record.next()?
+      let seq = core.header.ledger_seq
+      if seq <= r.ledger.header.ledger_seq { continue }
+      let order = core.set.plan(r.network, r.ledger.header)?
+      let results = r.ledger.close(mut r.buckets, core.header.scp_value.clone(), order) catch {
+        stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" },
+      }
+      r.compare(core, .Some(core.set.clone()), order, results)?
+      r.ledgers += 1
+      r.transactions += order.len()
+    }
+  } catch {
+    Problem { text } => fail Problem { text },
+    why => fail Problem { text: "a ledger that core wrote down cannot be read: $why" },
+  }
+  r.ledgers - before
+}
+
+/// Compares what the engine answers to each transaction in `asked` with what core answered as a
+/// node that was sent it. `asked` says what core should answer, and `answers` where it did not.
+fn Replay.answer_all(mut r: Replay, asked: Vec<u8>, answers: Vec<u8>) fails { Problem } {
+  let others: Map<str, str> = Map.new()
+  for line in lines(answers)? {
+    let words = std.text.split(line, " ")
+    if words[0] == "DIFFERS" { others.insert(words[3].clone(), words[1].clone()) }
+  }
+  for line in lines(asked)? {
+    let words = std.text.split(line, " ")
+    let ours = r.answer(words[0]) catch { _ => fail Problem { text: "the engine has no answer to ${words[0]}" } }
+    r.record.weigh("at the door", "answer to a transaction", [ours], [others.get(words[0]) ?? words[1].clone()])
+  }
+}
+
+/// The result with which the engine refuses a transaction, or `-` if it would take it.
+fn Replay.answer(mut r: Replay, envelope: str) -> str fails { stellar.xdr.Error, stellar.apply.Error } {
+  let bytes = std.enc.base64_decode_vec(std.bytes.of_str(envelope), .Standard) ?? []
+  let sent = stellar.xdr.TransactionEnvelope.decode(bytes)?
+  let tx = stellar.apply.Tx.of(r.network, if r.ledger.version() >= 13 { stellar.tx.modern(sent) } else { sent })?
+  let .Some(result) = r.ledger.refusal(tx, 0)? else { return "-" }
+  base64(result_bytes(result)?)
+}
+
+fn lines(raw: Vec<u8>) -> Vec<str> fails { Problem } {
+  let text = std.text.from_utf8(raw) catch { _ => fail Problem { text: "a list of transactions is no text" } }
+  [line.clone() for line in std.text.lines(text) if line != ""]
+}
+
+/// The next ledger that core wrote down.
+fn Record.next(mut c: Record) -> Closed fails { stellar.xdr.Error } {
+  let at = c.at
+  let _ = stellar.xdr.read_u32(c.raw, mut at)?
+  let ledger = closed(stellar.xdr.LedgerCloseMeta.read(c.raw, mut at)?)
+  c.at = at
+  ledger
+}
+
+fn whole(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+  std.sys.Fs.read(path) catch { why => fail Problem { text: "cannot read $path: $why" } }
+}
+
+/// The last ledger that is written down. Each is preceded by its length.
+fn last_ledger(raw: [u8]) -> u32 fails { stellar.xdr.Error } {
+  let (at, start) = (0u64, 0u64)
+  while at < raw.len {
+    let length = (stellar.xdr.read_u32(raw, mut at)? & 0x7fff_ffff).to_u64()
+    start = at
+    stellar.xdr.advance(raw, mut at, length)?
+  }
+  closed(stellar.xdr.LedgerCloseMeta.read(raw, mut start)?).header.ledger_seq
+}
+
+/// Compares everything that a ledger did with what core says that it did.
+fn Replay.compare(
+  mut r: Replay,
+  core: Closed,
+  set: Option<stellar.apply.TxSet>,
+  order: Vec<stellar.apply.Tx>,
+  results: Vec<stellar.xdr.TransactionResultPair>,
+) fails { Problem, stellar.xdr.Error } {
+  let seq = r.ledger.header.ledger_seq
+  if core.header.ledger_seq != seq { fail Problem { text: "core wrote down ledger ${core.header.ledger_seq} and not $seq" } }
+  let record = r.ledger.record(set ?? core.set.clone(), order, results) catch {
+    stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq has no record: $why" },
+  }
+  let ours = closed(record)
+  r.record.weigh("$seq", "form", [ours.form.clone()], [core.form.clone()])
+  r.record.weigh("$seq", "header", [header_text(ours.header)?], [header_text(core.header)?])
+  r.record.weigh("$seq", "set of transactions", [set_text(ours.set)?], [set_text(core.set)?])
+  r.record.weigh("$seq", "size of the contracts", ["${ours.size}"], ["${core.size}"])
+  r.record.weigh("$seq", "price of a kilobyte", [price_text(ours.price)], [price_text(core.price)])
+  r.record.weigh("$seq", "what was put away", key_texts(ours.evicted)?, key_texts(core.evicted)?)
+  r.record.weigh("$seq", "upgrades", upgrade_texts(ours.upgrades)?, upgrade_texts(core.upgrades)?)
+  if ours.applied.len() != core.applied.len() {
+    fail Problem { text: "core ran ${core.applied.len()} transactions in ledger $seq and not ${ours.applied.len()}" }
+  }
+  for i in 0..order.len() {
+    let one = ours.applied[i]
+    let other = core.applied[i]
+    let place = "$seq ${std.enc.hex_32(one.hash)}"
+    if one.hash != other.hash { fail Problem { text: "core did not run $place next" } }
+    let (a, b) = (effects(one.meta), effects(other.meta))
+    r.record.weigh(place, "form of a transaction", [form(one.meta)], [form(other.meta)])
+    r.record.weigh(place, "result", [base64(result_bytes(one.result)?)], [base64(result_bytes(other.result)?)])
+    r.record.weigh(place, "fee", texts(one.fees)?, texts(other.fees)?)
+    r.record.weigh(place, "before the operations", texts(a.before)?, texts(b.before)?)
+    r.record.weigh(place, "number of operations", ["${a.operations.len()}"], ["${b.operations.len()}"])
+    for n in 0..std.num.min(a.operations.len(), b.operations.len()) {
+      r.record.weigh(place, "operation", texts(a.operations[n])?, texts(b.operations[n])?)
+    }
+    r.record.weigh(place, "after the operations", texts(a.after)?, texts(b.after)?)
+    r.record.weigh(place, "refund", texts(one.refunds)?, texts(other.refunds)?)
+    r.record.weigh(place, "fee as events", fee_events(one.meta), fee_events(other.meta))
+    let is_call = order[i].runs_contract()
+    r.record.weigh(place, if is_call { "events of a call" } else { "events of payments" }, events(one.meta), events(other.meta))
+    if !is_call { continue }
+    r.record.weigh(place, "answer of a call", answer(one.meta)?, answer(other.meta)?)
+    if !r.record.counted { continue }
+    let done = r.ledger.effects[i]
+    r.record.weigh(place, "work of a call", ["${done.instructions} ${done.memory}"], [work(other.meta)])
+  }
+}
+
+/// Counts whether two lists are the same, and shows what only one of them has.
+fn Record.weigh(mut c: Record, place: str, what: str, ours: Vec<str>, core: Vec<str>) {
+  if ours.is_empty() && core.is_empty() { return }
+  let same = ours == core
+  bump(mut c.counts, "$what: ${if same { "same" } else { "DIFFERS" }}")
+  if same { return }
+  c.differences += 1
+  if c.differences > SHOWN { return }
+  c.report.push("$place $what")
+  for one in core { if !ours.contains(one) { c.report.push("  core $one") } }
+  for one in ours { if !core.contains(one) { c.report.push("  ours $one") } }
+}
+
+fn texts(changes: Vec<stellar.xdr.LedgerEntryChange>) -> Vec<str> fails { stellar.xdr.Error } {
+  [base64(story.what) for story in sorted(changes)?]
+}
+
+fn header_text(header: stellar.xdr.LedgerHeader) -> str fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  stellar.xdr.LedgerHeader.write(header, mut out)?
+  base64(out)
+}
+
+fn set_text(set: stellar.apply.TxSet) -> str fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  match set {
+    .Old(old) => stellar.xdr.TransactionSet.write(old, mut out)?,
+    .General(new) => stellar.xdr.GeneralizedTransactionSet.write(new, mut out)?,
+  }
+  base64(out)
+}
+
+fn form(meta: stellar.xdr.TransactionMeta) -> str {
+  match meta {
+    .V0(_) => "V0",
+    .V1(_) => "V1",
+    .V2(_) => "V2",
+    .V3(m) => if m.soroban_meta is .Some(_) { "V3 of a call" } else { "V3" },
+    .V4(m) => if m.soroban_meta is .Some(_) { "V4 of a call" } else { "V4" },
+  }
+}
+
+fn price_text(price: stellar.xdr.LedgerCloseMetaExt) -> str {
+  if price is .V1(ext) { "${ext.soroban_fee_write1_kb}" } else { "none" }
+}
+
+/// The network names them in no particular order.
+fn key_texts(keys: Vec<stellar.xdr.LedgerKey>) -> Vec<str> fails { stellar.xdr.Error } {
+  let out = [base64(stellar.state.key_bytes(key)?) for key in keys]
+  out.sort()
+  out
+}
+
+fn upgrade_texts(upgrades: Vec<stellar.xdr.UpgradeEntryMeta>) -> Vec<str> fails { stellar.xdr.Error } {
+  let out: Vec<str> = []
+  for one in upgrades {
+    let upgrade: Vec<u8> = []
+    stellar.xdr.LedgerUpgrade.write(one.upgrade, mut upgrade)
+    out.push(base64(upgrade))
+    for change in texts(one.changes)? { out.push(change.clone()) }
+  }
+  out
+}
+
+fn event_text(event: stellar.xdr.ContractEvent) -> str {
+  let out: Vec<u8> = []
+  let done = try stellar.xdr.ContractEvent.write(event, mut out)
+  if done is .Ok(_) { base64(out) } else { "an event without a wire form" }
+}
+
+/// What was paid and what came back, as events, since version 23.
+fn fee_events(meta: stellar.xdr.TransactionMeta) -> Vec<str> {
+  let .V4(m) = meta else { return [] }
+  [
+    "${match one.stage {
+      .BeforeAllTxs => "before all",
+      .AfterTx => "after it",
+      .AfterAllTxs => "after all",
+    }} ${event_text(one.event)}" for one in m.events
+  ]
+}
+
+/// What the operations said, each with its place.
+fn events(meta: stellar.xdr.TransactionMeta) -> Vec<str> {
+  match meta {
+    .V3(m) => if m.soroban_meta is .Some(about) { [event_text(event) for event in about.events] } else { [] },
+    .V4(m) => {
+      let out: Vec<str> = []
+      for i in 0..m.operations.len() { for event in m.operations[i].events { out.push("$i ${event_text(event)}") } }
+      out
+    },
+    _ => [],
+  }
+}
+
+/// What a call gave back, and what it was charged for.
+fn answer(meta: stellar.xdr.TransactionMeta) -> Vec<str> fails { stellar.xdr.Error } {
+  let (value, ext) = match meta {
+    .V3(m) => if m.soroban_meta is .Some(about) { (Option.Some(about.return_value.clone()), about.ext) } else { return [] },
+    .V4(m) => if m.soroban_meta is .Some(about) { (about.return_value.clone(), about.ext) } else { return [] },
+    _ => return [],
+  }
+  let raw: Vec<u8> = []
+  if value is .Some(given) { stellar.xdr.ScVal.write(given, mut raw)? }
+  let prices: Vec<u8> = []
+  stellar.xdr.SorobanTransactionMetaExt.write(ext, mut prices)
+  ["value ${if value is .None { "none" } else { base64(raw) }}", "prices ${base64(prices)}"]
+}
+
+/// How many instructions and how much memory the host of core counted.
+fn work(meta: stellar.xdr.TransactionMeta) -> str {
+  let reports: Vec<stellar.xdr.DiagnosticEvent> = match meta {
+    .V3(m) => if m.soroban_meta is .Some(about) { about.diagnostic_events.clone() } else { [] },
+    .V4(m) => m.diagnostic_events.clone(),
+    _ => [],
+  }
+  let (instructions, memory) = (0u64, 0u64)
+  for report in reports {
+    let .V0(body) = report.event.body
+    let .U64(count) = body.data else { continue }
+    if body.topics.len() != 2 { continue }
+    let .Symbol(name) = body.topics[1] else { continue }
+    if name == std.bytes.of_str("cpu_insn") { instructions = count }
+    if name == std.bytes.of_str("mem_byte") { memory = count }
+  }
+  "$instructions $memory"
+}
+
+/// What core has for the ledger that it could not close as the archive says. It writes its own
+/// results and its own header down before it compares them.
+fn stopped(dir: str, core: str, seq: u32) -> str needs { std.sys.Fs } fails { Problem } {
+  let name = "${hex(seq - seq % CHECKPOINT + CHECKPOINT - 1)}.xdr"
+  let out = "core stopped at ledger $seq"
+  try {
+    let ours = header_of(archived("$dir/ledger-$name.gz")?, seq)?
+    let theirs = header_of(whole("$core/ledger-$name.dirty")?, seq)?
+    let (.Some(a), .Some(b)) = (ours, theirs) else { return "$out and wrote nothing down about it" }
+    out.push("\n${difference(a, b)}")
+    let ours = results_of(archived("$dir/results-$name.gz")?, seq)?
+    let theirs = results_of(whole("$core/results-$name.dirty")?, seq)?
+    for i in 0..std.num.min(ours.len(), theirs.len()) {
+      let (a, b) = (result_bytes(ours[i].result)?, result_bytes(theirs[i].result)?)
+      if a != b { out.push("$i ${std.enc.hex_32(ours[i].transaction_hash)}\n  core ${base64(b)}\n  ours ${base64(a)}\n") }
+    }
+  } catch {
+    Problem { text } => fail Problem { text },
+    why => fail Problem { text: "a file about ledger $seq: $why" },
+  }
+  out
+}
+
+fn archived(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } { unpacked(whole(path)?, path)? }
+
+fn header_of(raw: [u8], seq: u32) -> Option<stellar.xdr.LedgerHeader> fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len {
+    let _ = stellar.xdr.read_u32(raw, mut at)?
+    let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
+    if entry.header.ledger_seq == seq { return .Some(entry.header) }
+  }
+  .None
+}

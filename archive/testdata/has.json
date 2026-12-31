@@ -1,0 +1,164 @@
+{
+    "version": 2,
+    "server": "stellar-core 30.0.0 (0e49751aa9ddf892302cca02cea7f3f5d97df9f1)",
+    "currentLedger": 66266367,
+    "networkPassphrase": "Public Global Stellar Network ; September 2015",
+    "currentBuckets": [
+        {
+            "curr": "0c815e2cac8cc0a20212c36502ad11735095a999d52b399e000e0307993e05b9",
+            "next": {
+                "state": 0
+            },
+            "snap": "8b2a92a91785ac2a5ff9ef60ba5d57c00494f3ebe2000781b92ef4ecd23c6587"
+        },
+        {
+            "curr": "eeb55356de8db0c1375fd498f30bd83a1d4ad692f3474cafd9ec0dde0a13ecd1",
+            "next": {
+                "state": 0
+            },
+            "snap": "20ff1bf0a2bf234bdc31c19d3477c47f330e7e9249210caa1b4f449ac5aa0c0a"
+        },
+        {
+            "curr": "fe6596fd854f8fb5883e3a63203c00b445c250e38dec0cea35545f683041fb59",
+            "next": {
+                "state": 0
+            },
+            "snap": "a7735f4f859290de19171cdbb6d262f3f25a85968c609cd33fe822bb0165ebed"
+        },
+        {
+            "curr": "6382c8a9dab83d2ac576e6567aa35c6300a207fba2726936b663379e504effbe",
+            "next": {
+                "state": 0
+            },
+            "snap": "ad614a5f5aaa421cb6f5f6df5eb8e97be091997803cc7d04ea3fd32186954178"
+        },
+        {
+            "curr": "5910f674b08c63dee5ba75d746d315721359dd9915c0584c35f2a64cc68408b6",
+            "next": {
+                "state": 0
+            },
+            "snap": "ff78f7d2f917cc08e4a5a44cc3418e488a020bb0af4495bd2dfa53bbe469333d"
+        },
+        {
+            "curr": "0ef0d97e7f613f3a8464c1208ebfafedc8dd8030f6dbe8ed5ecca42ef8f9bc91",
+            "next": {
+                "state": 0
+            },
+            "snap": "1a5b303bb6a1422ef485cd54165d5f2554fe78c6a49c04a1737adaf4369dbc73"
+        },
+        {
+            "curr": "7fd96428f1554c6d67606a7a490cb2c9485e709812520301f76d1bb7a04be501",
+            "next": {
+                "state": 0
+            },
+            "snap": "4085a1f5b69833196ec22d13618b0c6b7389d42a3fd2094b590284006537602d"
+        },
+        {
+            "curr": "7574c092ca20f5c98f19722bc36b01aa687c6b064b52391c9edc13cf2acf8cb1",
+            "next": {
+                "state": 0
+            },
+            "snap": "56bffe9c51316d48c980e57a8490cd47366fe76e8f27765b8e4ccdb2ca808de2"
+        },
+        {
+            "curr": "c75fad4f138f71a2b27b48cebf515d00ee5ceae2dd12d310190587fc84f63eca",
+            "next": {
+                "state": 0
+            },
+            "snap": "508e46b03013fef94ca8e402f963721762ba14735a282b60c4629773c8d4eba1"
+        },
+        {
+            "curr": "2d63cd217e6d19b041ac65ffcc5cb0e979e08164cea2a8d26b8c2765bde5d033",
+            "next": {
+                "state": 0
+            },
+            "snap": "080d94b3ac3bb41490b33b5eceef0df91efac2dc9851a643e91e9b93d4eecf1b"
+        },
+        {
+            "curr": "7e894f5a8a1d2febe28b07b3056355ce421a73f59b4e470a34aa73cc2429cce5",
+            "next": {
+                "state": 0
+            },
+            "snap": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    ],
+    "hotArchiveBuckets": [
+        {
+            "curr": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa",
+            "next": {
+                "state": 0
+            },
+            "snap": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa"
+        },
+        {
+            "curr": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa",
+            "next": {
+                "state": 0
+            },
+            "snap": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa"
+        },
+        {
+            "curr": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa",
+            "next": {
+                "state": 0
+            },
+            "snap": "5631730966f61ce9e200c20448ab01e631f707187e70b730ac6f6994f30604aa"
+        },
+        {
+            "curr": "f7fe1fe6f9895fad814fe8af12aae96c15a07d90a078a41049289323963df12e",
+            "next": {
+                "state": 0
+            },
+            "snap": "73f4c2225c11b6dc8c1c43094a63481e08201a90cc8e86e68b4871e27b03ab71"
+        },
+        {
+            "curr": "df29bdeb76f93920b26295fb980b81d0a635e26a51607392ba3bba9741e7aee2",
+            "next": {
+                "state": 0
+            },
+            "snap": "afcd9ea759a8c4aeabf2a3310b509f3203419d409c6d06bafaa390afcf0ad21d"
+        },
+        {
+            "curr": "380cd53eda3e2683120afda55c174b82a29ded265044428bb02e13f7d6ac7381",
+            "next": {
+                "state": 0
+            },
+            "snap": "f165090853c15a6ab3b8f5c56795fdf0e08a65ab5532a7708c973378d7c5203f"
+        },
+        {
+            "curr": "8abeab13fc0fd9a9a7c03e07a4c6fb018c77fec988de84628bd23a0c27840fd7",
+            "next": {
+                "state": 0
+            },
+            "snap": "8c2b5faba44bedcbde57bb41643aed21aec16588da97c0ece29eb5cfa3780808"
+        },
+        {
+            "curr": "21e6eda1b885a39820015d412fa890379ffe6707b127e88bdf6648e0c672e3ec",
+            "next": {
+                "state": 0
+            },
+            "snap": "6e443e8615eaff6b5823fb5691f06b479ce544a5413cbd7c15e867a93416c46d"
+        },
+        {
+            "curr": "954c5db17b7ffa6bd48d0d47ebc767b3468f3e662d8de72a3ac59916b00cd481",
+            "next": {
+                "state": 0
+            },
+            "snap": "eb0f227983f73c4882435991858911a6403365ed81dc6167c21f50bb4f687cf7"
+        },
+        {
+            "curr": "7650d18331a4727a0c1215350e9ec8000ff93b05049de6c46ff9101131ce4dac",
+            "next": {
+                "state": 0
+            },
+            "snap": "73cc0357ad798c00c24c3ba4d9b5182653ae3ed467b5ea522828b8018f37d97e"
+        },
+        {
+            "curr": "f20b39f2e0e89b81b61a8fbad0d5ac941fbeb8a8e27c009af1271af343d3823d",
+            "next": {
+                "state": 0
+            },
+            "snap": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    ]
+}

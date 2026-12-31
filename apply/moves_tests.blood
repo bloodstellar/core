@@ -1,0 +1,79 @@
+namespace stellar.apply
+
+const EUR: stellar.xdr.AssetCode = .CreditAlphanum4([69, 85, 82, 0])
+
+/// The events of an operation that `by` runs in a ledger of its own, in a few words each.
+fn Town.told(mut t: Town, by: u8, body: stellar.xdr.OperationBody) -> Vec<str> fails { Error } {
+  let tx = t.tx(by, 0, [(by, body.clone())])?
+  t.l.watched = true
+  let results = t.close([tx.clone()])?
+  let .TxSuccess(answers) = results[0] else { fail .Broken("it did not go through") }
+  let .OpInner(answer) = answers[0] else { fail .Broken("it did not run") }
+  [in_short(event) for event in tx.moves(TOWN, t.l.version(), 0, answer, t.l.effects[0].operations[0])?]
+}
+
+fn in_short(event: stellar.xdr.ContractEvent) -> str {
+  let .V0(body) = event.body
+  let words: Vec<str> = []
+  for topic in body.topics {
+    words.push(match topic {
+      .Symbol(name) => as_text(name),
+      .String(asset) => as_text([letter for letter in asset.view_of()[..std.num.min(asset.len(), 3)]]),
+      .Address(.Account(key)) => if key == id(1) { "one" } else if key == id(2) { "two" } else { "someone" },
+      .Address(.LiquidityPool(pool)) => std.enc.hex_str(pool[..4]),
+      .Address(.ClaimableBalance(_)) => "claim",
+      _ => "something else",
+    })
+  }
+  words.push(match body.data {
+    .I128(amount) => "${amount.lo}",
+    .Bool(yes) => "$yes",
+    _ => "more",
+  })
+  std.text.join(words, " ")
+}
+
+fn as_text(bytes: Vec<u8>) -> str { std.text.from_utf8(bytes) ?? "no text" }
+
+fn trust_in(move line: stellar.xdr.ChangeTrustAsset) -> stellar.xdr.OperationBody {
+  .ChangeTrust(stellar.xdr.ChangeTrustOp { line, limit: 1000 * COIN })
+}
+
+test "what an issuer pays out is new, and what comes back to them is gone" {
+  let t = Town.with_two(30)?
+  assert t.told(2, trust(1, 1000))? == []
+  assert t.told(1, pay(2, usd(1), 5))? == ["mint two USD 5"]
+  assert t.told(2, pay(1, usd(1), 3))? == ["burn two USD 3"]
+  assert t.told(1, pay(1, usd(1), 7))? == ["transfer one one USD 7"]
+  assert t.told(2, pay(1, .Native, 9))? == ["transfer two one nat 9"]
+}
+
+test "whoever has to leave two pools gets a claim for each side of them, in the order of the pools" {
+  let t = Town.with_two(30)?
+  let euro = issued_by(id(1), EUR)
+  let revocable: stellar.xdr.OperationBody = .SetOptions(stellar.xdr.SetOptionsOp { set_flags: .Some(AUTH_REVOCABLE), ..nothing_to_set() })
+  let ops: Vec<(u8, stellar.xdr.OperationBody)> = [
+    (1, revocable),
+    (2, trust(1, 1000 * COIN)),
+    (2, trust_in(.CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [69, 85, 82, 0], issuer: id(1) }))),
+    (1, pay(2, usd(1), 100)),
+    (1, pay(2, euro, 100)),
+  ]
+  let wanted: Vec<(str, str)> = []
+  for (asset_a, asset_b, amount) in [(stellar.xdr.Asset.Native, usd(1), 10i64), (euro, usd(1), 20i64)] {
+    let pool = pool_id(asset_a, asset_b)
+    let even = stellar.xdr.Price { n: 1, d: 1 }
+    ops.push((2, trust_in(.PoolShare(.LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolConstantProductParameters { asset_a, asset_b, fee: POOL_FEE })))))
+    ops.push((2, .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { liquidity_pool_id: pool, max_amount_a: amount, max_amount_b: amount, min_price: even, max_price: even })))
+    let name = std.enc.hex_str(pool[..4])
+    let first = if asset_a is .Native { "nat" } else { "EUR" }
+    wanted.push((name.clone(), "transfer $name claim $first $amount"))
+    wanted.push((name.clone(), "transfer $name claim USD $amount"))
+  }
+  assert good(t.close([t.tx(2, 0, ops)?])?)
+  let told = t.told(1, allow(2, 0))?
+  assert told.len() == 5 && told[4] == "set_authorized two USD false"
+  // the names are in hex, so their order is that of the pools
+  if wanted[0].0 > wanted[2].0 { wanted = [wanted[2].clone(), wanted[3].clone(), wanted[0].clone(), wanted[1].clone()] }
+  assert told.view_of()[..4].to_vec() == [text.clone() for (_, text) in wanted]
+}

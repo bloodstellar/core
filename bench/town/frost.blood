@@ -1,0 +1,83 @@
+namespace town
+
+/// The name that a balance gets which operation number `index` creates in the next transaction of
+/// `source`.
+fn Town.next_claim(mut t: Town, source: stellar.xdr.PublicKey, index: u32) -> Option<stellar.xdr.ClaimableBalanceId> {
+  let own = stellar.xdr.HashIdPreimageOperationId { source_account: source, seq_num: t.next_number(source), op_num: index }
+  let bytes: Vec<u8> = []
+  (try stellar.xdr.HashIdPreimage.write(.OpId(own), mut bytes)).ok()?
+  .Some(.ClaimableBalanceIdTypeV0(std.crypto.sha256(bytes)))
+}
+
+/// A line that someone may no longer use, or that they still may use if nobody has such a line.
+fn Town.frozen_line(mut t: Town) -> Option<stellar.apply.LineKey> {
+  let cold: Vec<u64> = []
+  for at in t.sight.lines {
+    let line = t.ledger.lines.rows[at].value
+    if t.ledger.frozen_lines.contains(stellar.apply.LineKey { owner: line.owner, asset: line.asset }) { cold.push(at) }
+  }
+  let at = if cold.is_empty() { t.one_of(t.sight.lines.clone())? } else { t.one_of(cold)? }
+  let line = t.ledger.lines.rows[at].value.clone()
+  .Some(stellar.apply.LineKey { owner: line.owner, asset: line.asset })
+}
+
+/// Someone who may no longer use a line meets it where nobody could see that beforehand: in what
+/// others have set aside for them, in a pool, or behind an offer that someone wants.
+fn Town.frost(mut t: Town) -> Option<Scene> {
+  let line = t.frozen_line()?
+  let (who, asset) = (line.owner, plain(line.asset))
+  let issuer = issuer_of(asset)?
+  if who == issuer { return .None }
+  let roll = t.below(3)
+  if roll == 0 {
+    let balance_id = t.next_claim(issuer, 0)?
+    let claimant: stellar.xdr.Claimant = .ClaimantTypeV0(stellar.xdr.ClaimantV0 { destination: who, predicate: t.predicate(0) })
+    let amount = 1 + t.below(1_000).to_i64()
+    return .Some(Scene { by: issuer, deeds: [
+      Deed { by: issuer, body: .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset, amount, claimants: [claimant] }) },
+      Deed { by: who, body: .ClaimClaimableBalance(stellar.xdr.ClaimClaimableBalanceOp { balance_id }) },
+    ] })
+  }
+  if roll == 1 {
+    for at in t.sight.lines {
+      let own = t.ledger.lines.rows[at].value
+      let .PoolShare(liquidity_pool_id) = own.asset else { continue }
+      let place = t.ledger.pools.find(stellar.apply.Name { hash: liquidity_pool_id }) ?? continue
+      let pool = t.ledger.pools.rows[place].value
+      if own.owner != who || (pool.a != asset && pool.b != asset) { continue }
+      let body: stellar.xdr.OperationBody = if own.balance > 0 && t.chance(50) {
+        .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { liquidity_pool_id, amount: own.balance, min_amount_a: 0, min_amount_b: 0 })
+      } else {
+        let (min_price, max_price) = (stellar.xdr.Price { n: 1, d: std.i32.MAX }, stellar.xdr.Price { n: std.i32.MAX, d: 1 })
+        .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { liquidity_pool_id, max_amount_a: 1_000, max_amount_b: 1_000, min_price, max_price })
+      }
+      return .Some(Scene { by: who, deeds: [Deed { by: who, body }] })
+    }
+  }
+  let offers: Vec<u64> = []
+  for at in t.sight.offers {
+    let offer = t.ledger.offers.rows[at].value
+    if offer.seller_id == who && (offer.selling == asset || offer.buying == asset) { offers.push(at) }
+  }
+  let offer = t.ledger.offers.rows[t.one_of(offers)?].value.clone()
+  let (buyer, destination) = (t.spring(offer.buying), t.muxed(t.spring(offer.selling)))
+  let dest_amount = offer.amount.saturating_add(t.below(3).to_i64() * 1_000)
+  let body: stellar.xdr.OperationBody = .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset: offer.buying, send_max: std.i64.MAX, destination, dest_asset: offer.selling, dest_amount, path: [] })
+  .Some(Scene { by: buyer, deeds: [Deed { by: buyer, body }] })
+}
+
+/// Something is set aside for a few people, who come for it at once: one of them can have it.
+fn Town.at_once(mut t: Town) -> Option<Scene> {
+  let by = t.resident()
+  let (asset, have) = t.possession(by)
+  if have < 100 { return .None }
+  let balance_id = t.next_claim(by, 0)?
+  let claimants = [t.claimant() for _ in 0..1 + t.below(3)]
+  let amount = 1 + t.below(100).to_i64()
+  let deeds: Vec<Deed> = [Deed { by, body: .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset, amount, claimants: claimants.clone() }) }]
+  for claimant in claimants {
+    let .ClaimantTypeV0(c) = claimant
+    deeds.push(Deed { by: c.destination, body: .ClaimClaimableBalance(stellar.xdr.ClaimClaimableBalanceOp { balance_id }) })
+  }
+  .Some(Scene { by, deeds })
+}

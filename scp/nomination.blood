@@ -1,0 +1,289 @@
+namespace stellar.scp
+
+// how many rounds may be skipped because they bring no new leader
+const MOST_SKIPPED: u64 = 1000
+
+/// The first part of a slot: the nodes look for values to decide on.
+@derive(Eq, Hash)
+struct Nomination {
+  started: bool
+  round: u32
+  timeouts: u32
+  // sorted, like all lists here
+  leaders: Vec<stellar.xdr.PublicKey>
+  votes: Vec<Vec<u8>>
+  accepted: Vec<Vec<u8>>
+  candidates: Vec<Vec<u8>>
+  // all candidates in one value
+  composite: Option<Vec<u8>>
+  latest: Vec<stellar.xdr.ScpEnvelope>
+  sent: Option<stellar.xdr.ScpEnvelope>
+  // what the next round goes on with
+  proposal: Vec<u8>
+  previous: Vec<u8>
+}
+
+fn Nomination.new() -> Nomination {
+  Nomination {
+    started: false,
+    round: 0,
+    timeouts: 0,
+    leaders: [],
+    votes: [],
+    accepted: [],
+    candidates: [],
+    composite: .None,
+    latest: [],
+    sent: .None,
+    proposal: [],
+    previous: [],
+  }
+}
+
+/// Starts to look for a value for this slot. `value` is what this node proposes
+/// if it leads, `previous` is the value of the slot before. Tells whether the
+/// node voted for something new.
+pub fn Slot.nominate<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  value: Vec<u8>,
+  previous: Vec<u8>,
+) -> bool fails { Fault } {
+  if !me.validator { fail .NoValidator }
+  slot.next_round(me, mut d, value.clone(), previous.clone(), false)?
+}
+
+/// Ends the search for values, for example because the ledger closed.
+pub fn Slot.stop_nomination(mut slot: Slot) { slot.nomination.started = false }
+
+/// The nodes whose values this node takes over.
+pub fn Slot.leaders(slot: Slot) -> view Vec<stellar.xdr.PublicKey> { slot.nomination.leaders }
+
+fn Slot.next_round<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move value: Vec<u8>,
+  move previous: Vec<u8>,
+  timed_out: bool,
+) -> bool fails { Fault } {
+  // with a candidate a node must not vote for new values
+  if !slot.nomination.candidates.is_empty() { return false }
+  if timed_out {
+    slot.nomination.timeouts += 1
+    if !slot.nomination.started { return false }
+  }
+  slot.nomination.started = true
+  slot.nomination.previous = previous
+  slot.nomination.round += 1
+  slot.add_leaders(me, d)?
+  let grown = false
+  for i in 0..slot.nomination.leaders.len() {
+    let at = place(slot.nomination.latest, slot.nomination.leaders[i]) ?? continue
+    let vote = slot.new_vote(d, slot.nomination.latest[at].statement.pledges)?
+    if slot.vote(mut d, vote) { grown = true }
+  }
+  if contains(slot.nomination.leaders, me.id) {
+    let proposes = slot.nomination.votes.is_empty()
+    // upgrades that others do not want can hold up a slot
+    let late = slot.nomination.timeouts >= d.upgrade_rounds()
+    if late && slot.nomination.votes.all({ vote => d.without_upgrades(vote) is .Some(_) }) {
+      if d.without_upgrades(value) is .Some(plain) { value = plain }
+      proposes = true
+    }
+    if proposes && slot.vote(mut d, .Some(value.clone())) { grown = true }
+  }
+  slot.nomination.proposal = value
+  d.set_timer(slot.index, .Nomination, .Some(d.timeout(slot.nomination.round, .Nomination)))
+  if grown { slot.announce_nomination(me, mut d)? }
+  grown
+}
+
+/// Votes to nominate a value and tells whether that is new.
+fn Slot.vote<D: Driver>(mut slot: Slot, mut d: D, move choice: Option<Vec<u8>>) -> bool {
+  let .Some(value) = choice else { return false }
+  if !add(mut slot.nomination.votes, value.clone()) { return false }
+  d.notice(slot.index, .Nominating(value))
+  true
+}
+
+/// Adds the leaders of this round. A round without a new one is skipped, as
+/// waiting for it would not help.
+fn Slot.add_leaders<D: Driver>(mut slot: Slot, me: Local, d: D) fails { Fault } {
+  let set = me.set.clone()
+  normalize(mut set, .Some(me.id))
+  let others = members(set)
+  let most = others.count { node => d.weight(node, set, false) > 0 }
+  if d.weight(me.id, set, true) > 0 { most += 1 }
+  let skipped: u64 = 0
+  while slot.nomination.leaders.len() < most {
+    let highest = slot.priority(d, me.id, set, true)?
+    let found: Vec<stellar.xdr.PublicKey> = [me.id]
+    for node in others {
+      let priority = slot.priority(d, node, set, false)?
+      if priority > highest {
+        highest = priority
+        found.clear()
+      }
+      if priority == highest && priority > 0 { found.push(node) }
+    }
+    let grown = false
+    if highest > 0 {
+      for node in found {
+        if add(mut slot.nomination.leaders, node) { grown = true }
+      }
+    }
+    if grown { return }
+    slot.nomination.round += 1
+    skipped += 1
+    if skipped == MOST_SKIPPED { fail .NoLeader }
+  }
+}
+
+/// Decides who leads a round: the highest one does. 0 for a node that cannot.
+fn Slot.priority<D: Driver>(
+  slot: Slot,
+  d: D,
+  node: stellar.xdr.PublicKey,
+  set: stellar.xdr.ScpQuorumSet,
+  own: bool,
+) -> u64 fails { Fault } {
+  let weight = d.weight(node, set, own)
+  if weight == 0 { return 0 }
+  let previous = slot.nomination.previous
+  if previous.is_empty() { fail .NoPreviousValue }
+  let round = slot.nomination.round
+  if d.node_draw(slot.index, previous, false, round, node) > weight { return 0 }
+  d.node_draw(slot.index, previous, true, round, node)
+}
+
+/// The value of a leader to vote for next. Values that it accepted come first,
+/// and among them those with the highest number.
+fn Slot.new_vote<D: Driver>(
+  slot: Slot,
+  d: D,
+  pledges: stellar.xdr.ScpStatementPledges,
+) -> Option<Vec<u8>> fails { Fault } {
+  let .Nominate(said) = pledges else { return .None }
+  let usable = slot.usable(d, said.accepted)
+  if usable.is_empty() { usable = slot.usable(d, said.votes) }
+  let best: Option<Vec<u8>> = .None
+  let highest: u64 = 0
+  for value in move usable {
+    if slot.nomination.votes.contains(value) { continue }
+    if slot.nomination.previous.is_empty() { fail .NoPreviousValue }
+    let draw = d.value_draw(slot.index, slot.nomination.previous, slot.nomination.round, value)
+    if draw >= highest {
+      highest = draw
+      best = .Some(value)
+    }
+  }
+  best
+}
+
+/// These values, or what the node takes instead of them.
+fn Slot.usable<D: Driver>(slot: Slot, d: D, values: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let usable: Vec<Vec<u8>> = []
+  for value in values {
+    if d.validate(slot.index, value, true) >= .Incomplete {
+      usable.push(value.clone())
+    } else if d.repair(slot.index, value) is .Some(other) {
+      usable.push(other)
+    }
+  }
+  usable
+}
+
+fn Slot.process_nomination<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) -> bool fails { Fault } {
+  let pledges = envelope.statement.pledges.clone()
+  let node = envelope.statement.node_id
+  if place(slot.nomination.latest, node) is .Some(at) && !is_newer(slot.nomination.latest[at].statement.pledges, pledges) {
+    return false
+  }
+  if !is_well_formed(pledges, false) { return false }
+  record(mut slot.nomination.latest, envelope)
+  if !slot.nomination.started { return true }
+  let .Nominate(said) = pledges else { return true }
+
+  let grown = false
+  for value in said.votes {
+    if slot.nomination.accepted.contains(value) { continue }
+    if !accepts(me, d, slot.nomination.latest, { p => votes_for(p, value) }, { p => has_accepted(p, value) }) { continue }
+    if d.validate(slot.index, value, true) >= .Incomplete {
+      add(mut slot.nomination.accepted, value.clone())
+      add(mut slot.nomination.votes, value.clone())
+      grown = true
+    } else if d.repair(slot.index, value) is .Some(other) {
+      if add(mut slot.nomination.votes, other) { grown = true }
+    }
+  }
+
+  let decided = false
+  for value in slot.nomination.accepted {
+    if slot.nomination.candidates.contains(value) { continue }
+    if !ratifies(me, d, slot.nomination.latest, { p => has_accepted(p, value) }) { continue }
+    add(mut slot.nomination.candidates, value.clone())
+    decided = true
+    d.set_timer(slot.index, .Nomination, .None)
+  }
+
+  if slot.nomination.candidates.is_empty() && contains(slot.nomination.leaders, node) {
+    let vote = slot.new_vote(d, pledges)?
+    if slot.vote(mut d, vote) { grown = true }
+  }
+  if grown { slot.announce_nomination(me, mut d)? }
+  if decided {
+    let composite = d.combine(slot.index, slot.nomination.candidates)
+    slot.nomination.composite = .Some(composite.clone())
+    d.notice(slot.index, .Candidate(composite.clone()))
+    slot.bump(me, mut d, composite, false)?
+  }
+  true
+}
+
+fn votes_for(pledges: stellar.xdr.ScpStatementPledges, value: Vec<u8>) -> bool {
+  pledges is .Nominate(said) && said.votes.contains(value)
+}
+
+fn has_accepted(pledges: stellar.xdr.ScpStatementPledges, value: Vec<u8>) -> bool {
+  pledges is .Nominate(said) && said.accepted.contains(value)
+}
+
+fn Slot.announce_nomination<D: Driver>(mut slot: Slot, me: Local, mut d: D) fails { Fault } {
+  let envelope = slot.envelope(me, d, .Nominate(stellar.xdr.ScpNomination {
+    quorum_set_hash: me.set_hash,
+    votes: slot.nomination.votes.clone(),
+    accepted: slot.nomination.accepted.clone(),
+  }))
+  if !slot.process(me, mut d, envelope.clone(), true)? { fail .OwnStatement }
+  // taking it in may have led to a later message, which went out already
+  if slot.nomination.sent is .Some(sent) && !is_newer(sent.statement.pledges, envelope.statement.pledges) { return }
+  slot.nomination.sent = .Some(envelope.clone())
+  if slot.validated { d.emit(envelope) }
+}
+
+fn Slot.restore_nomination(mut slot: Slot, move envelope: stellar.xdr.ScpEnvelope) fails { Fault } {
+  if slot.nomination.started { fail .Restore }
+  if envelope.statement.pledges is .Nominate(said) {
+    for value in said.accepted { add(mut slot.nomination.accepted, value.clone()) }
+    for value in said.votes { add(mut slot.nomination.votes, value.clone()) }
+  }
+  slot.nomination.sent = .Some(envelope.clone())
+  record(mut slot.nomination.latest, envelope)
+}
+
+fn Slot.nomination_standing(slot: Slot, node: stellar.xdr.PublicKey, moved_on: bool) -> Standing {
+  let late = moved_on || slot.nomination.timeouts >= PATIENCE
+  let .Some(at) = place(slot.nomination.latest, node) else { return if late { .Missing } else { .Unknown } }
+  let .Some(sent) = slot.nomination.sent else { return .Agrees }
+  let .Nominate(theirs) = slot.nomination.latest[at].statement.pledges else { return .Agrees }
+  let .Nominate(ours) = sent.statement.pledges else { return .Agrees }
+  if !late || theirs.accepted == ours.accepted { return .Agrees }
+  if is_part(theirs.accepted, ours.accepted) { .Behind } else { .Disagrees }
+}

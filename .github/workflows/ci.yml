@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: actions/cache@v6
+        with:
+          path: host/native/target
+          key: host-${{ matrix.os }}-${{ hashFiles('host/native/**/Cargo.lock', 'host/native/**/*.rs', 'host/native/build.sh') }}
+      - run: sh host/native/build.sh
+      - run: blood check --all-errors
+      - run: blood lint
+      - run: blood test --timeout=500
+      - name: Build every program
+        run: |
+          blood build rpc.main -o out/rpc --release
+          blood build watch.main -o out/watch --release
+          blood build bench.main -o out/bench-blood --release
+          blood build scp_bench.main -o out/scp-bench --release
+          blood build arc_bench.main -o out/arc-bench --release
+          blood build apply_bench.main -o out/apply-bench --release
+          blood build town.main -o out/town --release

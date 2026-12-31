@@ -1,0 +1,107 @@
+namespace apply_bench
+
+// more than the largest bucket, low enough to stop a file that unpacks forever
+const MOST_BYTES: u64 = 16 << 30
+const TESTNET: str = "Test SDF Network ; September 2015"
+const FUTURENET: str = "Test SDF Future Network ; October 2022"
+
+struct Problem { text: str }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { provide { stellar.host.Native, stellar.host.Hosts } { run(args)? } } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  if args.len() < 2 { fail usage() }
+  match args[0] {
+    "check" => check(args)?,
+    "replay" | "resume" => replay(args)?,
+    "calls" | "wanted" | "codes" => calls(args)?,
+    "against" => against(args)?,
+    "trades" => work_out(args)?,
+    _ => fail usage(),
+  }
+}
+
+fn usage() -> Problem {
+  let text = "usage:"
+  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
+    text.push("\n  apply-bench $form")
+  }
+  Problem { text }
+}
+
+/// Closes ledgers again, from the first one or from a state of the archive.
+/// Those of testnet and futurenet are in directories with these names.
+fn replay(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  let name = if args[1].contains("testnet") { TESTNET } else if args[1].contains("futurenet") { FUTURENET } else { MAINNET }
+  let network = std.crypto.sha256(std.bytes.of_str(name))
+  let resumes = args[0] == "resume"
+  if resumes && args.len() < 3 { fail usage() }
+  let r = if resumes { Replay.from_state(network, args[1], number(args[2])?)? } else { Replay.new(network)? }
+  if name == MAINNET { r.learn_repairs()? }
+  let end: u64 = if resumes { 3 } else { 2 }
+  let last = if args.len() > end { number(args[end])? } else { std.u32.MAX }
+  let problem: Option<str> = try {
+    r.run(args[1], last)?
+    Option<str>.None
+  } catch { e => .Some(e.text) }
+  say_counts(r.counts, ["${r.ledgers} ledgers with ${r.transactions} transactions have the same header"])?
+  if problem is .Some(text) { fail Problem { text } }
+}
+
+fn number(text: str) -> u32 fails { Problem } { try { std.num.parse_u32(text)? } catch { _ => fail usage() } }
+
+fn check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+  let desk = Desk.new(40)
+  let scratch = std.compress.zstd.DecompressScratch.new()
+  for path in args.view_of()[1..] {
+    let raw = load(path, mut scratch)?
+    try { close_all(mut desk, raw.view_of())? } catch {
+      stellar.apply.Error.Broken(why) => fail Problem { text: "$path: $why" },
+      e => fail Problem { text: "$path: $e" },
+    }
+  }
+  say_counts(desk.counts, desk.report)?
+}
+
+fn say_counts(counts: Map<str, u64>, lines: Vec<str>) needs { std.sys.Stdio } fails { Problem } {
+  let names = [name.clone() for name in counts.keys_view()]
+  names.sort()
+  let out = ""
+  for line in lines { out.push("$line\n") }
+  for name in names { out.push("${counts.get(name) ?? 0}\t$name\n") }
+  try { std.sys.Stdio.write_out(out)? } catch { _ => fail Problem { text: "cannot write" } }
+}
+
+fn close_all(mut desk: Desk, raw: [u8]) needs { stellar.apply.Contracts } fails { stellar.xdr.Error, stellar.apply.Error } {
+  let at: u64 = 0
+  let batch = stellar.xdr.LedgerCloseMetaBatch.read(raw, mut at)?
+  for meta in batch.ledger_close_metas { desk.close(closed(meta))? }
+}
+
+fn load(path: str, mut scratch: std.compress.zstd.DecompressScratch) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+  let packed = try { std.sys.Fs.read(path)? } catch { _ => fail Problem { text: "cannot read $path" } }
+  let raw = Vec.new<u8>()
+  try { std.compress.zstd.decompress_with_scratch_into(packed, MOST_BYTES, mut scratch, mut raw)? } catch { e => fail Problem { text: "$path: $e" } }
+  raw
+}
+
+fn bump(mut counts: Map<str, u64>, move name: str) {
+  let n = counts.get(name) ?? 0
+  counts.insert(name, n + 1)
+}
+
+fn work_out(args: Vec<str>) needs { std.sys.Stdio } fails { Problem } {
+  if args.len() != 4 { fail usage() }
+  let (first, count, size) = (number(args[1])?.to_u64(), number(args[2])?.to_u64(), number(args[3])?.to_u64())
+  for block in first..first + count {
+    std.sys.Stdio.write_out("$block ${trades(block, size)}\n") catch { _ => fail Problem { text: "cannot write" } }
+  }
+}

@@ -1,0 +1,243 @@
+namespace rpc
+
+// Five ledgers made of real transactions of all kinds, and what the official
+// server, version 30.0.1, answers about them. Each line of the answers is a
+// request, a tab and the answer.
+const TESTDATA: str = "rpc/testdata"
+const FIRST: u32 = 66_240_000
+
+test "answers have the same bytes as those of the official server" {
+  provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    let board = std.sync.Mutex.new(Board.load(TESTDATA)?)
+    defer drop_board(move board)
+    let desk = Desk.new(TESTDATA)
+    let lines = std.text.lines(std.sys.Fs.read_text("$TESTDATA/answers.tsv")?)
+    for line in lines {
+      let pair = std.text.split_once(line, "\t")?
+      std.test.assert_eq_str(pair.before, answer_to(mut desk, board, pair.before)?, pair.after)
+    }
+    assert lines.len() == 94
+  }
+}
+
+test "small pages hold what one large page holds" {
+  provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    let board = std.sync.Mutex.new(Board.load(TESTDATA)?)
+    defer drop_board(move board)
+    let desk = Desk.new(TESTDATA)
+    for (method, list, name) in [("getTransactions", "transactions", "txHash"), ("getEvents", "events", "id")] {
+      let all = walk(mut desk, board, method, list, name, 200)?
+      assert all.len() > 10
+      for limit in 1u64..8 { assert walk(mut desk, board, method, list, name, limit)? == all }
+    }
+  }
+}
+
+test "health depends on the age of the latest ledger" {
+  let window = Window {
+    oldest: Moment { sequence: 10, close_time: 950 },
+    latest: Moment { sequence: 20, close_time: 1_000 },
+    protocol: 30,
+  }
+  let out = std.bytes.Bytes.new()
+  get_health(window, std.time.Timestamp { ns: 1_030_000_000_000 }, mut out)?
+  assert out.to_str()? == "\"status\":\"healthy\",\"latestLedger\":20,\"latestLedgerCloseTime\":\"1000\",\"oldestLedger\":10,\"oldestLedgerCloseTime\":\"950\",\"ledgerRetentionWindow\":11,"
+  for (age, text) in [(31i64, "31s"), (3_599, "59m59s"), (90_061, "25h1m1s")] {
+    let now = std.time.Timestamp { ns: (1_000 + age) * 1_000_000_000 }
+    let message = try {
+      get_health(window, now, mut out)?
+      ""
+    } catch { refusal => refusal.message }
+    assert message == "[-32603] latency ($text) since last known ledger closed is too high (>30s)"
+  }
+}
+
+test "loading starts after the last gap, and later ledgers join" {
+  let files = Vec.new<Vec<u8>>()
+  provide { std.sys.SystemFs } {
+    for i in 0u32..5 { files.push(std.sys.Fs.read(path_of(TESTDATA, FIRST + i))?) }
+  }
+  provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    std.sys.Fs.make_dir_all("/ledgers")?
+    for i in [0u32, 2, 3] { std.sys.Fs.write(path_of("/ledgers", FIRST + i), files[i.to_u64()])? }
+    std.sys.Fs.write("/ledgers/notes.txt", b"not a ledger")?
+    let board = Board.load("/ledgers")?
+    assert board.window.oldest.sequence == FIRST + 2
+    assert board.window.latest.sequence == FIRST + 3
+    assert board.window.protocol == 30
+
+    std.sys.Fs.write(path_of("/ledgers", FIRST + 4), files[4])?
+    let names = read_names("/ledgers", FIRST + 4)?
+    let name = names.transactions[0]
+    board.add(names)
+    assert board.window.oldest.sequence == FIRST + 2
+    assert board.window.latest.sequence == FIRST + 4
+    assert board.transactions.find(name, FIRST, FIRST + 9) == [FIRST + 4]
+  }
+}
+
+test "a file that cannot be used is named" {
+  let packed = provide { std.sys.SystemFs } { std.sys.Fs.read(path_of(TESTDATA, FIRST))? }
+  provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    for name in ["empty", "cut", "moved"] { std.sys.Fs.make_dir_all("/$name")? }
+    assert problem_with("/none") == "cannot read /none"
+    std.sys.Fs.write("/empty/notes.txt", b"")?
+    assert problem_with("/empty") == "no ledgers in /empty"
+    std.sys.Fs.write("/cut/$FIRST.xdr.zst", packed[..packed.len() - 9].to_vec())?
+    assert problem_with("/cut") == "/cut/$FIRST.xdr.zst is damaged"
+    std.sys.Fs.write("/moved/7.xdr.zst", packed)?
+    assert problem_with("/moved") == "/moved/7.xdr.zst holds ledger $FIRST"
+  }
+}
+
+test "no damage to a ledger ends the server" (seed: u64) {
+  let packed = provide { std.sys.SystemFs } { std.sys.Fs.read(path_of(TESTDATA, FIRST + 2))? }
+  let good = std.compress.zstd.decompress(packed, MOST_BYTES)?
+  let dice = std.rand.seeded(seed)
+  let refused: u64 = 0
+  for word in 0..good.len() / 4 {
+    let raw = good.clone()
+    let value = match dice.below(4) {
+      0 => 0,
+      1 => std.u32.MAX,
+      2 => dice.below(8).to_u32(),
+      _ => dice.next().to_u32(),
+    }
+    for i in 0u32..4 { raw[word * 4 + i.to_u64()] = (value >> 8 * i).to_u8() }
+    if dice.below(16) == 0 { raw.truncate(dice.below(raw.len())) }
+    try {
+      let ledger = Ledger.read(move raw)?
+      let names = Names.of(ledger)?
+      assert names.transactions.len() >= ledger.transactions.len()
+      for i in 0..ledger.transactions.len() {
+        let out = std.bytes.Bytes.new()
+        let envelope = ledger.envelope_of(ledger.transactions[i], mut []) ?? continue
+        ledger.put_transaction(i.to_u32() + 1, envelope, "", mut out)
+      }
+      assert ledger.placed_events().len() <= ledger.events.len()
+    } catch {
+      problem => {
+        assert problem != .Trailing
+        refused += 1
+      }
+    }
+  }
+  assert refused > 100
+}
+
+test "a contract and a topic that never meet in one event open no ledger" {
+  provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    let board = Board.load(TESTDATA)?
+    let orders = stellar.strkey.contract_id("CCFAGINF6GMNNPIHXDIUM6KOSDMTKIU5J67O5Y75MGOJAYVOVHYUP5ZB") ?? fail std.NotFound {}
+    for (name, count) in [("transfer", 0u64), ("cancel_order", 1)] {
+      let topic = Vec.new<u8>()
+      stellar.xdr.ScVal.Symbol(std.bytes.of_str(name)).write(mut topic)?
+      let filter = Filter { kinds: 0, contracts: [orders.clone()], topics: [TopicFilter { segments: [.Some(topic)], is_open: true }] }
+      let found = board.events.search([filter], FIRST, FIRST + 5)
+      let opened: u64 = 0
+      for i in 0u32..5 { if found.has(FIRST + i) { opened += 1 } }
+      assert opened == count
+    }
+  }
+}
+
+test "the index finds every ledger that holds a name" (seed: u64) {
+  let dice = std.rand.seeded(seed)
+  let index = Index.new()
+  let held = Vec.new<(u32, u32)>()
+  for sequence in 100u32..400 {
+    for _ in 0..dice.below(6) {
+      // few names, and some that share a bucket
+      let name = dice.below(4).to_u32() << 16 | dice.below(5).to_u32()
+      index.add(name, sequence)
+      held.push((name, sequence))
+    }
+  }
+  held.sort()
+  held.dedup()
+  assert index.entries == held.len()
+  for _ in 0..200 {
+    let name = dice.below(4).to_u32() << 16 | dice.below(6).to_u32()
+    let from = dice.range_u64(90, 410).to_u32()
+    let to = from + dice.below(80).to_u32()
+    let wanted = Vec.new<u32>()
+    for (other, sequence) in held {
+      if other == name && sequence >= from && sequence < to { wanted.push(sequence) }
+    }
+    assert index.find(name, from, to) == wanted
+  }
+}
+
+test "a cursor for events comes back from its text" {
+  for place in [
+    Place { position: 0, number: 0 },
+    Place { position: position(FIRST, 7, 3), number: 12 },
+    Place.end_of(std.i32.MAX.to_u32()),
+  ] {
+    let out = std.bytes.Bytes.new()
+    place.put(mut out)
+    let text = out.to_str()?
+    assert text.len() == 33
+    let again = Place.parse(text.strip_prefix("\"")?.strip_suffix("\",")?)
+    assert again is .Some(again) && again.position == place.position && again.number == place.number
+  }
+  for text in ["", "1", "-", "1-", "a-1", "1-b", "9223372036854775808-0", "1-4294967296"] {
+    assert Place.parse(text) is .None
+  }
+}
+
+test "a page ends before the item that makes it too large" {
+  let budget = Budget {}
+  assert budget.fits(MOST_PAGE_BYTES + 1)
+  assert !budget.fits(1)
+  let budget = Budget {}
+  assert budget.fits(MOST_PAGE_BYTES - 1)
+  assert budget.fits(1)
+  assert !budget.fits(1)
+}
+
+test "a request has to say that it holds JSON" {
+  for type in ["application/json", "Application/JSON; charset=UTF-8", "application/json;charset=\"utf-8\"", "application/json; a=b"] {
+    assert problem_with_type(type)? == ""
+  }
+  for type in ["", "text/plain", "application/jsonx", "application/json, text/plain"] {
+    assert problem_with_type(type)? == "content-type must be application/json"
+  }
+  assert problem_with_type("application/json; charset=latin1")? == "invalid content-type charset"
+}
+
+priv fn answer_to(mut desk: Desk, board: view std.sync.Mutex<Board>, text: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.json.Bad, std.Malformed } {
+  let out = std.bytes.Bytes.new()
+  let request = std.json.Doc.parse(text)?
+  desk.answer_all(board, request.root(), mut out)
+  out.to_str()?
+}
+
+/// Goes through all pages of a list and gives one field of all items.
+priv fn walk(mut desk: Desk, board: view std.sync.Mutex<Board>, method: str, list: str, name: str, limit: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.json.Bad, std.Malformed, NotFound, Refusal } {
+  let found = Vec.new<str>()
+  let params = "\"startLedger\":$FIRST,\"pagination\":{\"limit\":$limit}"
+  loop {
+    let answer = answer_to(mut desk, board, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params}}")?
+    let answer = std.json.Doc.parse(answer)?
+    let result = answer.root().get("result") ?? fail NotFound {}
+    let items = result.get(list) ?? fail NotFound {}
+    let elems = items.elems()
+    while elems.next(items) is .Some(item) { found.push(text_of(item, name)? ?? fail NotFound {}) }
+    if items.len() < limit { return found }
+    let cursor = text_of(result, "cursor")? ?? fail NotFound {}
+    params = "\"pagination\":{\"limit\":$limit,\"cursor\":\"$cursor\"}"
+  }
+}
+
+priv fn problem_with(directory: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+  try {
+    let _ = Board.load(directory)?
+    ""
+  } catch { problem => problem.text }
+}
+
+priv fn problem_with_type(type: str) -> str fails { http.Rejected } {
+  let rx = std.bytes.of_str("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: $type\r\n\r\n")
+  type_problem(http.parse_head(rx, rx.len())?, rx)
+}

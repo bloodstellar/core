@@ -1,0 +1,175 @@
+namespace town
+
+/// Someone is left with exactly what the next thing costs that they want, or a coin less or more.
+fn Town.just_enough(mut t: Town) -> Option<Scene> {
+  let (rich, who, other) = (t.id(0), t.resident(), t.resident())
+  if who == rich || other == who { return .None }
+  let version = t.ledger.version()
+  let account = t.ledger.accounts.rows[t.ledger.accounts.find(who)?].value.clone()
+  let amount = 1 + t.below(COIN.to_u64()).to_i64()
+  // how many reserves it takes, and what else
+  let (units, more) = (1i64, 0i64)
+  let deeds: Vec<Deed> = []
+  let note: stellar.xdr.OperationBody = .ManageData(stellar.xdr.ManageDataOp { data_name: std.bytes.of_str("note ${t.below(100_000)}"), data_value: .Some([1]) })
+  match t.below(if version >= 18 { 11 } else if version >= 14 { 10 } else { 5 }) {
+    0 => deeds.push(Deed { by: who, body: note }),
+    1 => deeds.push(Deed { by: who, body: trusts(t.assets[1 + t.below(ISSUERS)], std.i64.MAX) }),
+    2 => deeds.push(Deed { by: who, body: trusts_key(t.signer_key(who), 1) }),
+    3 => {
+      let line = t.one_of([at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == who])?
+      let buying = plain(t.ledger.lines.rows[line].value.asset)
+      more = amount
+      deeds.push(Deed { by: who, body: .CreatePassiveSellOffer(stellar.xdr.CreatePassiveSellOfferOp { selling: .Native, buying, amount, price: stellar.xdr.Price { n: 1, d: 1 } }) })
+    },
+    4 => {
+      let newcomers = [n for n in 1..PEOPLE if !t.ledger.accounts.has(t.id(n))]
+      let destination = t.id(t.one_of(newcomers)?)
+      units = 0
+      more = 2 * t.ledger.header.base_reserve.to_i64() - t.below(2).to_i64()
+      deeds.push(Deed { by: who, body: .CreateAccount(stellar.xdr.CreateAccountOp { destination, starting_balance: more }) })
+    },
+    5 | 6 => {
+      let claimants = [t.claimant() for _ in 0..1 + t.below(3)]
+      units = claimants.len().to_i64()
+      more = amount
+      deeds.push(Deed { by: who, body: .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset: .Native, amount, claimants }) })
+    },
+    7 => {
+      deeds.push(Deed { by: who, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: other }) })
+      deeds.push(Deed { by: other, body: note })
+      deeds.push(Deed { by: other, body: .EndSponsoringFutureReserves })
+    },
+    8 | 9 => {
+      // whoever paid for a line of theirs no longer wants to
+      let helped = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == who && t.ledger.lines.rows[at].sponsor is .Some(_) && !(t.ledger.lines.rows[at].value.asset is .PoolShare(_))]
+      let line = t.ledger.lines.rows[t.one_of(helped)?].clone()
+      let key: stellar.xdr.LedgerKey = .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: who, asset: line.value.asset })
+      deeds.push(Deed { by: line.sponsor?, body: .RevokeSponsorship(.LedgerEntry(key)) })
+    },
+    _ => {
+      let pool = t.ledger.pools.rows[t.one_of(t.sight.pools.clone())?].value.clone()
+      units = 2
+      deeds.push(Deed { by: who, body: shares_of(pool.a, pool.b, std.i64.MAX) })
+    },
+  }
+  let free = (try t.ledger.spendable(account)).ok()?
+  let left = units * t.ledger.header.base_reserve.to_i64() + more + [0i64, 0, -1, 1][t.below(4)]
+  let first = if free > left {
+    Deed { by: who, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(rich), asset: .Native, amount: free - left }) }
+  } else {
+    Deed { by: rich, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(who), asset: .Native, amount: std.num.max(left - free, 1) }) }
+  }
+  deeds.insert(0, first) catch { std.NotFound => return .None }
+  // whoever sends it pays a fee, which would change what is left
+  .Some(Scene { by: rich, deeds })
+}
+
+fn shares_of(asset_a: stellar.xdr.Asset, asset_b: stellar.xdr.Asset, limit: i64) -> stellar.xdr.OperationBody {
+  let line: stellar.xdr.ChangeTrustAsset = .PoolShare(.LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolConstantProductParameters { asset_a, asset_b, fee: stellar.apply.POOL_FEE }))
+  .ChangeTrust(stellar.xdr.ChangeTrustOp { line, limit })
+}
+
+/// Someone takes all that is theirs out of a pool, and wants no part of it any more.
+fn Town.leave_pool(mut t: Town) -> Option<Scene> {
+  let shares = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.asset is .PoolShare(_)]
+  let line = t.ledger.lines.rows[t.one_of(shares)?].value.clone()
+  let .PoolShare(liquidity_pool_id) = line.asset else { return .None }
+  let place = t.ledger.pools.find(stellar.apply.Name { hash: liquidity_pool_id })?
+  let pool = t.ledger.pools.rows[place].value.clone()
+  let by = line.owner
+  let deeds: Vec<Deed> = []
+  if line.balance > 0 {
+    deeds.push(Deed { by, body: .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { liquidity_pool_id, amount: line.balance, min_amount_a: 0, min_amount_b: 0 }) })
+  }
+  deeds.push(Deed { by, body: shares_of(pool.a, pool.b, 0) })
+  .Some(Scene { by, deeds })
+}
+
+/// A pool holds so little of one asset that a share of it is worth nothing of that. Then someone who
+/// has such a share may no longer have one of the two.
+fn Town.grain(mut t: Town) -> Option<Scene> {
+  let issuers = [n for n in 1..ISSUERS + 1 if t.ledger.accounts.has(t.id(n))]
+  let (a, b) = (t.one_of(issuers)?, t.one_of(issuers)?)
+  if t.assets[a] >= t.assets[b] || t.has_pool(t.assets[a], t.assets[b]) { return .None }
+  let (first, second) = (t.resident(), t.resident())
+  let giving: Vec<stellar.xdr.PublicKey> = [t.id(a), t.id(b), t.id(0)]
+  if first == second || giving.contains(first) || giving.contains(second) { return .None }
+  let turned = t.chance(50)
+  let much = 10_000 + t.below(1_000_000).to_i64()
+  let little = stellar.apply.root(much, 1) + 2
+  let deeds: Vec<Deed> = []
+  let (rare, plenty) = if turned { (b, a) } else { (a, b) }
+  for (who, of_rare, of_plenty) in [(first, 1i64, much), (second, 1, little)] {
+    for (n, amount) in [(rare, of_rare), (plenty, of_plenty)] {
+      deeds.push(Deed { by: who, body: trusts(t.assets[n], std.i64.MAX) })
+      deeds.push(Deed { by: t.id(n), body: allows(t.assets[n], who, 1)? })
+      deeds.push(Deed { by: t.id(n), body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(who), asset: t.assets[n], amount }) })
+    }
+    deeds.push(Deed { by: who, body: shares_of(t.assets[a], t.assets[b], std.i64.MAX) })
+    let (max_amount_a, max_amount_b) = if turned { (of_plenty, of_rare) } else { (of_rare, of_plenty) }
+    deeds.push(Deed { by: who, body: .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp {
+      liquidity_pool_id: stellar.apply.pool_id(t.assets[a], t.assets[b]),
+      max_amount_a,
+      max_amount_b,
+      min_price: stellar.xdr.Price { n: 1, d: std.i32.MAX },
+      max_price: stellar.xdr.Price { n: std.i32.MAX, d: 1 },
+    }) })
+  }
+  let strict = if t.chance(50) { a } else { b }
+  deeds.push(Deed { by: t.id(strict), body: .SetOptions(stellar.xdr.SetOptionsOp { set_flags: .Some(2), ..no_option() }) })
+  deeds.push(Deed { by: t.id(strict), body: allows(t.assets[strict], if t.chance(80) { second } else { first }, 0)? })
+  .Some(Scene { by: first, deeds })
+}
+
+/// Before version 10 someone could offer all that they had several times, and what they no longer had.
+/// Then version 10 looked at every offer again.
+fn Town.overreach(mut t: Town) -> Option<Scene> {
+  let n = 1 + t.below(ISSUERS)
+  let (issuer, asset, who) = (t.id(n), t.assets[n], t.resident())
+  if !t.ledger.accounts.has(issuer) || who == issuer || who == t.id(0) { return .None }
+  let held = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == who && t.ledger.lines.rows[at].value.asset == line_of(asset)]
+  let have = if t.one_of(held) is .Some(at) { t.ledger.lines.rows[at].value.balance } else { 0 }
+  let huge = t.chance(50)
+  let amount = if huge { std.i64.MAX - have } else { 1 }
+  let deeds: Vec<Deed> = [
+    Deed { by: who, body: trusts(asset, std.i64.MAX) },
+    Deed { by: issuer, body: allows(asset, who, 1)? },
+    Deed { by: issuer, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(who), asset, amount }) },
+  ]
+  let price = stellar.xdr.Price { n: 1, d: if huge { 1_000_000 } else { 1 } }
+  for part in 1..3 + t.below(2) {
+    let (selling, buying) = if t.chance(70) { (asset, stellar.xdr.Asset.Native) } else { (stellar.xdr.Asset.Native, asset) }
+    deeds.push(Deed { by: who, body: .CreatePassiveSellOffer(stellar.xdr.CreatePassiveSellOfferOp { selling, buying, amount: if huge { std.i64.MAX / part.to_i64() } else { 1 }, price }) })
+  }
+  if t.chance(50) {
+    // some give everything back, and no longer trust it or may no longer have it
+    if t.chance(50) {
+      deeds.push(Deed { by: who, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(issuer), asset, amount: have.saturating_add(amount) }) })
+      deeds.push(Deed { by: who, body: trusts(asset, 0) })
+    } else {
+      deeds.push(Deed { by: issuer, body: .SetOptions(stellar.xdr.SetOptionsOp { set_flags: .Some(3), ..no_option() }) })
+      deeds.push(Deed { by: issuer, body: allows(asset, who, 0)? })
+    }
+  }
+  .Some(Scene { by: who, deeds })
+}
+
+/// Someone who has almost as much as an account can hold takes on another signer or note, for which
+/// someone else pays.
+fn Town.full_house(mut t: Town, who: stellar.xdr.PublicKey, many: u32) -> Vec<stellar.xdr.Operation> {
+  let payer = t.id(0)
+  let operations: Vec<stellar.xdr.Operation> = [t.step(who, Deed { by: payer, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: who }) })]
+  // up to the last place, or one more
+  let count = std.num.min((1_000 - many).to_u64() + t.below(2), 90)
+  let keys = t.luck.below(15)
+  for i in 0..count {
+    let body: stellar.xdr.OperationBody = if i + 1 == count || i < keys {
+      trusts_key(.HashX(std.crypto.sha256("key $i of $many")), 1)
+    } else {
+      .ManageData(stellar.xdr.ManageDataOp { data_name: std.bytes.of_str("$many and $i"), data_value: .Some([1]) })
+    }
+    operations.push(t.step(who, Deed { by: who, body }))
+  }
+  operations.push(t.step(who, Deed { by: who, body: .EndSponsoringFutureReserves }))
+  operations
+}

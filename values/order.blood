@@ -1,0 +1,49 @@
+namespace stellar.values
+
+/// How the ledger orders two values, which is also the order of the keys of a map.
+pub fn order(a: stellar.xdr.ScVal, b: stellar.xdr.ScVal) -> Ordering {
+  match (a, b) {
+    (.Bool(x), .Bool(y)) => if x == y { .Equal } else if y { .Less } else { .Greater },
+    (.U32(x), .U32(y)) => x.cmp(y),
+    (.I32(x), .I32(y)) => x.cmp(y),
+    (.U64(x), .U64(y)) | (.Timepoint(x), .Timepoint(y)) | (.Duration(x), .Duration(y)) => x.cmp(y),
+    (.I64(x), .I64(y)) => x.cmp(y),
+    (.U128(x), .U128(y)) => words([x.hi, x.lo], [y.hi, y.lo]),
+    (.I128(x), .I128(y)) => signed(x.hi, [x.lo], y.hi, [y.lo]),
+    (.U256(x), .U256(y)) => words([x.hi_hi, x.hi_lo, x.lo_hi, x.lo_lo], [y.hi_hi, y.hi_lo, y.lo_hi, y.lo_lo]),
+    (.I256(x), .I256(y)) => signed(x.hi_hi, [x.hi_lo, x.lo_hi, x.lo_lo], y.hi_hi, [y.hi_lo, y.lo_hi, y.lo_lo]),
+    (.Bytes(x), .Bytes(y)) | (.String(x), .String(y)) | (.Symbol(x), .Symbol(y)) => x.cmp(y),
+    (.Vec(.Some(x)), .Vec(.Some(y))) => {
+      for i in 0..std.num.min(x.len(), y.len()) {
+        let first = order(x[i], y[i])
+        if !(first is .Equal) { return first }
+      }
+      x.len().cmp(y.len())
+    },
+    (.Map(.Some(x)), .Map(.Some(y))) => {
+      for i in 0..std.num.min(x.len(), y.len()) {
+        let first = order(x[i].key, y[i].key)
+        if !(first is .Equal) { return first }
+        let first = order(x[i].val, y[i].val)
+        if !(first is .Equal) { return first }
+      }
+      x.len().cmp(y.len())
+    },
+    // addresses, and values of different types: as their bytes are, which start with the type
+    _ => bytes(a).cmp(bytes(b)),
+  }
+}
+
+fn words(a: [u64], b: [u64]) -> Ordering {
+  for i in 0..a.len() { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+  .Equal
+}
+
+fn signed(a_high: i64, a: [u64], b_high: i64, b: [u64]) -> Ordering { if a_high != b_high { a_high.cmp(b_high) } else { words(a, b) } }
+
+fn bytes(v: stellar.xdr.ScVal) -> Vec<u8> {
+  let out: Vec<u8> = []
+  // what is too deep to be written still begins with its type, and that decides here
+  let _ = try stellar.xdr.ScVal.write(v, mut out)
+  out
+}

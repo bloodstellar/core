@@ -1,0 +1,43 @@
+namespace stellar.apply
+
+/// If validators can freeze this line, and then also set it free again.
+fn freezes_line_of(owner: u8, asset: stellar.xdr.TrustLineAsset) -> bool fails { Error } {
+  let key: stellar.xdr.LedgerKey = .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: id(owner), asset })
+  let raw: Vec<u8> = []
+  stellar.xdr.LedgerKey.write(key, mut raw) catch { why => fail unreadable(why) }
+  let freeze: stellar.xdr.ConfigSettingEntry = .FrozenLedgerKeysDelta(
+    stellar.xdr.FrozenLedgerKeysDelta { keys_to_freeze: [raw.clone()], keys_to_unfreeze: [] },
+  )
+  let release: stellar.xdr.ConfigSettingEntry = .FrozenLedgerKeysDelta(
+    stellar.xdr.FrozenLedgerKeysDelta { keys_to_freeze: [], keys_to_unfreeze: [raw] },
+  )
+  assert allowed(freeze, 26) == allowed(release, 26)
+  assert !allowed(freeze, 25) && !allowed(release, 25)
+  allowed(freeze, 26)
+}
+
+test "validators can freeze every line but those that nobody can have or give away" {
+  assert freezes_line_of(1, line_asset(usd(2)))?
+  assert !freezes_line_of(2, line_asset(usd(2)))?
+  assert !freezes_line_of(1, .PoolShare([0; 32]))?
+  // nobody has a line for lumens, but nobody minds either
+  assert freezes_line_of(1, .Native)?
+}
+
+test "a version takes only the settings that it knows" {
+  let quick = stellar.xdr.ConfigSettingScpTiming {
+    ledger_target_close_time_milliseconds: 4_000,
+    nomination_timeout_initial_milliseconds: 1_000,
+    nomination_timeout_increment_milliseconds: 1_000,
+    ballot_timeout_initial_milliseconds: 1_000,
+    ballot_timeout_increment_milliseconds: 1_000,
+  }
+  let later: Vec<(stellar.xdr.ConfigSettingEntry, u32)> = [
+    (.ContractParallelComputeV0(stellar.xdr.ConfigSettingContractParallelComputeV0 { ledger_max_dependent_tx_clusters: 1 }), 23),
+    (.ContractLedgerCostExtV0(stellar.xdr.ConfigSettingContractLedgerCostExtV0 { tx_max_footprint_entries: 3, fee_write1_kb: 0 }), 23),
+    (.ScpTiming(quick), 23),
+    (.FreezeBypassTxsDelta(stellar.xdr.FreezeBypassTxsDelta { add_txs: [], remove_txs: [] }), 26),
+  ]
+  for (setting, since) in later { assert !allowed(setting, since - 1) && allowed(setting, since) }
+  assert !allowed(.FreezeBypassTxs(stellar.xdr.FreezeBypassTxs { tx_hashes: [] }), 30)
+}

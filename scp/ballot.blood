@@ -1,0 +1,661 @@
+namespace stellar.scp
+
+// how many statements may be made while one message is worked on
+const MOST_STEPS: u64 = 50
+
+/// The three phases of the ballots. They only go forward.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Phase { Prepare, Confirm, Externalize }
+
+/// The second part of a slot: the nodes agree on one value, ballot after ballot.
+/// The comments give the names that the papers use.
+@derive(Eq, Hash)
+struct Ballots {
+  phase: Phase
+  // b, the ballot that the node works on
+  current: Option<stellar.xdr.ScpBallot>
+  // p and p', the highest ballots of two values that it accepted as prepared
+  prepared: Option<stellar.xdr.ScpBallot>
+  prepared_prime: Option<stellar.xdr.ScpBallot>
+  // c and h, the first and the last ballot that it votes to commit
+  commit: Option<stellar.xdr.ScpBallot>
+  high: Option<stellar.xdr.ScpBallot>
+  // z, the value for all later ballots
+  locked: Option<Vec<u8>>
+  // M
+  latest: Vec<stellar.xdr.ScpEnvelope>
+  // whether a quorum has come as far as `current`
+  heard: bool
+  timeouts: u32
+  // how many own statements are being worked on, one inside the other
+  depth: u64
+  // the newest own statement, and the newest one that went out
+  made: Option<stellar.xdr.ScpEnvelope>
+  sent: Option<stellar.xdr.ScpEnvelope>
+  unsent: bool
+}
+
+fn Ballots.new() -> Ballots {
+  Ballots {
+    phase: .Prepare,
+    current: .None,
+    prepared: .None,
+    prepared_prime: .None,
+    commit: .None,
+    high: .None,
+    locked: .None,
+    latest: [],
+    heard: false,
+    timeouts: 0,
+    depth: 0,
+    made: .None,
+    sent: .None,
+    unsent: false,
+  }
+}
+
+pub fn Slot.phase(slot: Slot) -> Phase { slot.ballots.phase }
+
+fn Slot.process_ballot<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+  own: bool,
+) -> bool fails { Fault } {
+  let pledges = envelope.statement.pledges.clone()
+  if !has_sane_set(me, d, pledges) || !is_well_formed(pledges, own) { return false }
+  if place(slot.ballots.latest, envelope.statement.node_id) is .Some(at)
+    && !is_newer(slot.ballots.latest[at].statement.pledges, pledges) {
+    return false
+  }
+  let validity = slot.validity(d, pledges)
+  let usable = match validity {
+    .Invalid => false,
+    // when enough others commit to a value they must have its transactions, so
+    // the node follows them and says so
+    .Incomplete => pledges is .Prepare(_) || (own && pledges is .Confirm(_)),
+    .Unchecked | .Valid => true,
+  }
+  if !usable { return false }
+  if slot.decision() is .Some(decision) {
+    if working_value(pledges) != .Some(decision) { return false }
+    record(mut slot.ballots.latest, envelope)
+    return true
+  }
+  if validity is .Unchecked { slot.validated = false }
+  record(mut slot.ballots.latest, envelope)
+  slot.advance(me, mut d, pledges)?
+  true
+}
+
+fn has_sane_set<D: Driver>(me: Local, d: D, pledges: stellar.xdr.ScpStatementPledges) -> bool {
+  if pledges is .Externalize(_) { return true }
+  let hash = quorum_set_hash(pledges)
+  hash == me.set_hash || (d.quorum_set(hash) is .Some(set) && is_sane(set, false))
+}
+
+/// The worst of what the node knows about the values of a ballot statement.
+fn Slot.validity<D: Driver>(slot: Slot, d: D, pledges: stellar.xdr.ScpStatementPledges) -> Validity {
+  if pledges is .Prepare(p) {
+    let worst: Validity = if p.ballot.counter > 0 || p.prepared is .Some(_) || p.prepared_prime is .Some(_) { .Valid } else { .Invalid }
+    if p.ballot.counter > 0 { worst = std.num.min(worst, d.validate(slot.index, p.ballot.value, false)) }
+    if p.prepared is .Some(prepared) { worst = std.num.min(worst, d.validate(slot.index, prepared.value, false)) }
+    if p.prepared_prime is .Some(prime) { worst = std.num.min(worst, d.validate(slot.index, prime.value, false)) }
+    return worst
+  }
+  if working_value(pledges) is .Some(value) { d.validate(slot.index, value, false) } else { .Invalid }
+}
+
+/// Takes every step that a new statement makes possible.
+fn Slot.advance<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  hint: stellar.xdr.ScpStatementPledges,
+) fails { Fault } {
+  slot.ballots.depth += 1
+  if slot.ballots.depth == MOST_STEPS { fail .Steps }
+  let worked = slot.accept_prepared(me, mut d, hint)?
+  if slot.confirm_prepared(me, mut d, hint)? { worked = true }
+  if slot.accept_commit(me, mut d, hint)? { worked = true }
+  if slot.confirm_commit(me, mut d, hint)? { worked = true }
+  if slot.ballots.depth == 1 {
+    while slot.catch_up(me, mut d)? { worked = true }
+    slot.check_heard(me, mut d)
+  }
+  slot.ballots.depth -= 1
+  if worked { slot.send(mut d) }
+}
+
+/// Sends the newest own statement, once all steps are taken.
+fn Slot.send<D: Driver>(mut slot: Slot, mut d: D) {
+  if slot.ballots.depth > 0 || !slot.validated || !slot.ballots.unsent { return }
+  let .Some(made) = slot.ballots.made else { return }
+  let envelope = made.clone()
+  slot.ballots.unsent = false
+  slot.ballots.sent = .Some(envelope.clone())
+  d.emit(envelope)
+}
+
+/// Says where the node is, to itself first.
+fn Slot.announce<D: Driver>(mut slot: Slot, me: Local, mut d: D) fails { Fault } {
+  slot.check()?
+  let pledges = slot.pledges(me)
+  if place(slot.ballots.latest, me.id) is .Some(at) && slot.ballots.latest[at].statement.pledges == pledges { return }
+  // without a ballot the others would refuse it
+  let complete = slot.ballots.current is .Some(_)
+  let envelope = slot.envelope(me, d, pledges)
+  if !slot.process(me, mut d, envelope.clone(), true)? { fail .OwnStatement }
+  if !complete { return }
+  // taking it in may have led to a later statement already
+  if slot.ballots.made is .Some(made) && !is_newer(made.statement.pledges, envelope.statement.pledges) { return }
+  slot.ballots.made = .Some(envelope)
+  slot.ballots.unsent = true
+  slot.send(mut d)
+}
+
+fn Slot.pledges(slot: Slot, me: Local) -> stellar.xdr.ScpStatementPledges {
+  let none = stellar.xdr.ScpBallot { counter: 0, value: [] }
+  let b = slot.ballots
+  let current = b.current.clone() ?? none
+  match b.phase {
+    .Prepare => .Prepare(stellar.xdr.ScpStatementPrepare {
+      quorum_set_hash: me.set_hash,
+      ballot: current,
+      prepared: b.prepared.clone(),
+      prepared_prime: b.prepared_prime.clone(),
+      n_c: counter_of(b.commit),
+      n_h: counter_of(b.high),
+    }),
+    .Confirm => .Confirm(stellar.xdr.ScpStatementConfirm {
+      ballot: current,
+      n_prepared: counter_of(b.prepared),
+      n_commit: counter_of(b.commit),
+      n_h: counter_of(b.high),
+      quorum_set_hash: me.set_hash,
+    }),
+    .Externalize => .Externalize(stellar.xdr.ScpStatementExternalize {
+      commit: b.commit.clone() ?? none,
+      n_h: counter_of(b.high),
+      commit_quorum_set_hash: me.set_hash,
+    }),
+  }
+}
+
+fn counter_of(ballot: Option<stellar.xdr.ScpBallot>) -> u32 {
+  if ballot is .Some(b) { b.counter } else { 0 }
+}
+
+/// What must always hold before the node speaks.
+fn Slot.check(slot: Slot) fails { Fault } {
+  let b = slot.ballots
+  let sound = match (b.current, b.high, b.commit) {
+    (.Some(current), .Some(high), .Some(commit)) => is_covered(high, current) && is_covered(commit, high),
+    (.Some(current), .Some(high), .None) => is_covered(high, current) && b.phase is .Prepare,
+    (_, .None, .None) => b.phase is .Prepare,
+    _ => false,
+  }
+  let ordered = match (b.prepared_prime, b.prepared) {
+    (.Some(prime), .Some(prepared)) => is_aborted(prime, prepared),
+    (_, .None) => b.phase is .Prepare,
+    _ => true,
+  }
+  let started = if b.current is .Some(current) { current.counter > 0 } else { true }
+  if !sound || !ordered || !started { fail .Contradiction }
+}
+
+/// The ballots that `hint` may help to prepare, lowest first.
+fn candidates(
+  latest: Vec<stellar.xdr.ScpEnvelope>,
+  hint: stellar.xdr.ScpStatementPledges,
+) -> Vec<stellar.xdr.ScpBallot> {
+  let tops: Vec<stellar.xdr.ScpBallot> = []
+  match hint {
+    .Prepare(p) => {
+      tops.push(p.ballot.clone())
+      if p.prepared is .Some(prepared) { tops.push(prepared.clone()) }
+      if p.prepared_prime is .Some(prime) { tops.push(prime.clone()) }
+    },
+    .Confirm(c) => {
+      tops.push(ballot(c.n_prepared, c.ballot.value))
+      tops.push(ballot(std.u32.MAX, c.ballot.value))
+    },
+    .Externalize(e) => tops.push(ballot(std.u32.MAX, e.commit.value)),
+    .Nominate(_) => (),
+  }
+  let found: Vec<stellar.xdr.ScpBallot> = []
+  for top in tops {
+    for envelope in latest {
+      match envelope.statement.pledges {
+        .Prepare(p) => {
+          if is_covered(p.ballot, top) { add(mut found, p.ballot.clone()) }
+          if p.prepared is .Some(prepared) && is_covered(prepared, top) { add(mut found, prepared.clone()) }
+          if p.prepared_prime is .Some(prime) && is_covered(prime, top) { add(mut found, prime.clone()) }
+        },
+        .Confirm(c) => {
+          if c.ballot.value == top.value {
+            add(mut found, top.clone())
+            if c.n_prepared < top.counter { add(mut found, ballot(c.n_prepared, top.value)) }
+          }
+        },
+        .Externalize(e) => {
+          if e.commit.value == top.value { add(mut found, top.clone()) }
+        },
+        .Nominate(_) => (),
+      }
+    }
+  }
+  found
+}
+
+fn votes_to_prepare(pledges: stellar.xdr.ScpStatementPledges, ballot: stellar.xdr.ScpBallot) -> bool {
+  match pledges {
+    .Prepare(p) => is_covered(ballot, p.ballot),
+    .Confirm(c) => c.ballot.value == ballot.value,
+    .Externalize(e) => e.commit.value == ballot.value,
+    .Nominate(_) => false,
+  }
+}
+
+fn accepts_prepared(pledges: stellar.xdr.ScpStatementPledges, ballot: stellar.xdr.ScpBallot) -> bool {
+  match pledges {
+    .Prepare(p) => {
+      (p.prepared is .Some(prepared) && is_covered(ballot, prepared))
+        || (p.prepared_prime is .Some(prime) && is_covered(ballot, prime))
+    },
+    .Confirm(c) => ballot.counter <= c.n_prepared && c.ballot.value == ballot.value,
+    .Externalize(e) => e.commit.value == ballot.value,
+    .Nominate(_) => false,
+  }
+}
+
+fn Slot.accept_prepared<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  hint: stellar.xdr.ScpStatementPledges,
+) -> bool fails { Fault } {
+  if slot.ballots.phase is .Externalize { return false }
+  let left = candidates(slot.ballots.latest, hint)
+  while left.try_pop() is .Some(ballot) {
+    let b = slot.ballots
+    if b.phase is .Confirm {
+      // only a higher p is of any use now
+      if !(b.prepared is .Some(prepared) && is_covered(prepared, ballot)) { continue }
+      if !(b.commit is .Some(commit) && commit.value == ballot.value) { fail .Contradiction }
+    }
+    if b.prepared_prime is .Some(prime) && ballot <= prime { continue }
+    if b.prepared is .Some(prepared) && is_covered(ballot, prepared) { continue }
+    if accepts(me, d, b.latest, { p => votes_to_prepare(p, ballot) }, { p => accepts_prepared(p, ballot) }) {
+      slot.set_prepared(ballot)?
+      d.notice(slot.index, .AcceptedPrepared(ballot))
+      slot.announce(me, mut d)?
+      return true
+    }
+  }
+  false
+}
+
+fn Slot.set_prepared(mut slot: Slot, ballot: stellar.xdr.ScpBallot) fails { Fault } {
+  let old = slot.ballots.prepared.clone()
+  if old is .Some(prepared) && prepared > ballot {
+    slot.ballots.prepared_prime = .Some(ballot.clone())
+  } else {
+    if old is .Some(prepared) && prepared.value != ballot.value { slot.ballots.prepared_prime = old }
+    slot.ballots.prepared = .Some(ballot.clone())
+  }
+  let b = slot.ballots
+  if b.commit is .Some(_) && b.high is .Some(high) && b.has_aborted(high) {
+    if !(b.phase is .Prepare) { fail .Contradiction }
+    slot.ballots.commit = .None
+  }
+}
+
+/// Whether the node accepted another ballot in a way that rules this one out.
+fn Ballots.has_aborted(b: Ballots, ballot: stellar.xdr.ScpBallot) -> bool {
+  (b.prepared is .Some(prepared) && is_aborted(ballot, prepared))
+    || (b.prepared_prime is .Some(prime) && is_aborted(ballot, prime))
+}
+
+fn Slot.confirm_prepared<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  hint: stellar.xdr.ScpStatementPledges,
+) -> bool fails { Fault } {
+  let b = slot.ballots
+  if !(b.phase is .Prepare) || b.prepared is .None { return false }
+  let found = candidates(b.latest, hint)
+  let at = found.len()
+  let confirmed = false
+  while !confirmed {
+    if at == 0 { return false }
+    at -= 1
+    if b.high is .Some(high) && found[at] <= high { return false }
+    confirmed = ratifies(me, d, b.latest, { p => accepts_prepared(p, found[at]) })
+  }
+  let high = found[at].clone()
+  let commit: Option<stellar.xdr.ScpBallot> = .None
+  if b.commit is .None && !b.has_aborted(high) {
+    // down to the lowest one that is confirmed and that the node still votes for
+    while b.current is .None || (b.current is .Some(current) && current <= found[at]) {
+      if is_covered(found[at], high) {
+        if !ratifies(me, d, b.latest, { p => accepts_prepared(p, found[at]) }) { break }
+        commit = .Some(found[at].clone())
+      }
+      if at == 0 { break }
+      at -= 1
+    }
+  }
+  slot.set_confirmed_prepared(me, mut d, commit, high)?
+}
+
+fn Slot.set_confirmed_prepared<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move commit: Option<stellar.xdr.ScpBallot>,
+  move high: stellar.xdr.ScpBallot,
+) -> bool fails { Fault } {
+  slot.ballots.locked = .Some(high.value.clone())
+  // c and h always have the value of b
+  let fits = if slot.ballots.current is .Some(current) { current.value == high.value } else { true }
+  if fits {
+    slot.ballots.high = .Some(high.clone())
+    if commit is .Some(ballot) && ballot.counter > 0 {
+      match d.validate(slot.index, ballot.value, false) {
+        .Valid | .Unchecked => { slot.ballots.commit = commit },
+        .Incomplete => d.notice(slot.index, .Waiting(ballot.value.clone())),
+        .Invalid => fail .Decision,
+      }
+    }
+    d.notice(slot.index, .ConfirmedPrepared(high.clone()))
+  }
+  let raised = slot.raise(mut d, high)
+  if fits || raised { slot.announce(me, mut d)? }
+  fits || raised
+}
+
+/// Counters of ballots, from `low` to `high`. None if `low` is 0.
+@derive(Copy)
+struct Range {
+  low: u32
+  high: u32
+}
+
+/// The longest range of counters for which `holds`, among those that end where
+/// it holds first, from the top.
+fn widest(latest: Vec<stellar.xdr.ScpEnvelope>, value: Vec<u8>, holds: Range -> bool) -> Range {
+  let left = boundaries(latest, value)
+  let found = Range { low: 0, high: 0 }
+  while left.try_pop() is .Some(counter) {
+    let range = Range { low: counter, high: if found.low == 0 { counter } else { found.high } }
+    if holds(range) {
+      found = range
+    } else if found.low > 0 {
+      break
+    }
+  }
+  found
+}
+
+/// The counters where the range of commits for a value may begin or end.
+fn boundaries(latest: Vec<stellar.xdr.ScpEnvelope>, value: Vec<u8>) -> Vec<u32> {
+  let found: Vec<u32> = []
+  for envelope in latest {
+    match envelope.statement.pledges {
+      .Prepare(p) => {
+        if p.n_c > 0 && p.ballot.value == value {
+          add(mut found, p.n_c)
+          add(mut found, p.n_h)
+        }
+      },
+      .Confirm(c) => {
+        if c.ballot.value == value {
+          add(mut found, c.n_commit)
+          add(mut found, c.n_h)
+        }
+      },
+      .Externalize(e) => {
+        if e.commit.value == value {
+          add(mut found, e.commit.counter)
+          add(mut found, e.n_h)
+          add(mut found, std.u32.MAX)
+        }
+      },
+      .Nominate(_) => (),
+    }
+  }
+  found
+}
+
+fn votes_to_commit(pledges: stellar.xdr.ScpStatementPledges, value: Vec<u8>, range: Range) -> bool {
+  match pledges {
+    .Prepare(p) => p.n_c > 0 && p.n_c <= range.low && range.high <= p.n_h && p.ballot.value == value,
+    .Confirm(c) => c.n_commit <= range.low && c.ballot.value == value,
+    .Externalize(e) => e.commit.counter <= range.low && e.commit.value == value,
+    .Nominate(_) => false,
+  }
+}
+
+fn accepts_commit(pledges: stellar.xdr.ScpStatementPledges, value: Vec<u8>, range: Range) -> bool {
+  match pledges {
+    .Confirm(c) => c.n_commit <= range.low && range.high <= c.n_h && c.ballot.value == value,
+    .Externalize(e) => e.commit.counter <= range.low && e.commit.value == value,
+    .Prepare(_) | .Nominate(_) => false,
+  }
+}
+
+fn Slot.accept_commit<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  hint: stellar.xdr.ScpStatementPledges,
+) -> bool fails { Fault } {
+  let b = slot.ballots
+  if b.phase is .Externalize { return false }
+  if hint is .Prepare(p) && p.n_c == 0 { return false }
+  let .Some(value) = working_value(hint) else { return false }
+  if b.phase is .Confirm && !(b.high is .Some(high) && high.value == value) { return false }
+  let range = widest(b.latest, value, { range =>
+    accepts(me, d, b.latest, { p => votes_to_commit(p, value, range) }, { p => accepts_commit(p, value, range) })
+  })
+  if range.low == 0 || (b.phase is .Confirm && range.high <= counter_of(b.high)) { return false }
+
+  let high = ballot(range.high, value)
+  slot.ballots.locked = .Some(value.to_owned())
+  slot.ballots.commit = .Some(ballot(range.low, value))
+  slot.ballots.high = .Some(high.clone())
+  if slot.ballots.phase is .Prepare {
+    slot.ballots.phase = .Confirm
+    slot.ballots.prepared_prime = .None
+    // b may be higher and have another value
+    if slot.ballots.current is .Some(current) && !is_covered(high, current) { slot.move_to(mut d, high) }
+  }
+  slot.raise(mut d, high)
+  d.notice(slot.index, .AcceptedCommit(high))
+  slot.announce(me, mut d)?
+  true
+}
+
+fn Slot.confirm_commit<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  hint: stellar.xdr.ScpStatementPledges,
+) -> bool fails { Fault } {
+  let b = slot.ballots
+  if !(b.phase is .Confirm) || hint is .Prepare(_) { return false }
+  let .Some(value) = working_value(hint) else { return false }
+  if !(b.commit is .Some(commit) && commit.value == value) { return false }
+  let range = widest(b.latest, value, { range => ratifies(me, d, b.latest, { p => accepts_commit(p, value, range) }) })
+  if range.low == 0 { return false }
+
+  if !(d.validate(slot.index, value, false) is .Valid | .Unchecked) { fail .Decision }
+  let high = ballot(range.high, value)
+  slot.ballots.commit = .Some(ballot(range.low, value))
+  slot.ballots.high = .Some(high.clone())
+  slot.raise(mut d, high)
+  slot.ballots.phase = .Externalize
+  slot.announce(me, mut d)?
+  slot.stop_nomination()
+  d.notice(slot.index, .Externalized(value.to_owned()))
+  true
+}
+
+/// Moves on to a ballot, if it is higher than the current one.
+fn Slot.raise<D: Driver>(mut slot: Slot, mut d: D, ballot: stellar.xdr.ScpBallot) -> bool {
+  if slot.ballots.current is .Some(current) && ballot <= current { return false }
+  slot.move_to(mut d, ballot)
+  true
+}
+
+fn Slot.move_to<D: Driver>(mut slot: Slot, mut d: D, ballot: stellar.xdr.ScpBallot) {
+  if slot.ballots.current is .None { d.notice(slot.index, .BallotStarted(ballot.clone())) }
+  if counter_of(slot.ballots.current) != ballot.counter { slot.ballots.heard = false }
+  if slot.ballots.high is .Some(high) && high.value != ballot.value {
+    slot.ballots.high = .None
+    slot.ballots.commit = .None
+  }
+  slot.ballots.current = .Some(ballot.clone())
+}
+
+/// Goes to a counter that so many others have passed that the network cannot
+/// decide on a lower one. That ends the wait for the clock.
+fn Slot.catch_up<D: Driver>(mut slot: Slot, me: Local, mut d: D) -> bool fails { Fault } {
+  if slot.ballots.phase is .Externalize { return false }
+  let own = counter_of(slot.ballots.current)
+  if !is_behind(me, slot.ballots.latest, own) { return false }
+  let ahead: Vec<u32> = []
+  for envelope in slot.ballots.latest {
+    let counter = working_counter(envelope.statement.pledges)
+    if counter > own { add(mut ahead, counter) }
+  }
+  for counter in ahead {
+    if !is_behind(me, slot.ballots.latest, counter) { return slot.abandon(me, mut d, .Some(counter))? }
+  }
+  false
+}
+
+fn is_behind(me: Local, latest: Vec<stellar.xdr.ScpEnvelope>, counter: u32) -> bool {
+  is_blocking(me.set, senders(latest, { pledges => working_counter(pledges) > counter }))
+}
+
+/// Gives up the current ballot for one with this counter, or with the next one.
+fn Slot.abandon<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  counter: Option<u32>,
+) -> bool fails { Fault } {
+  let value: Vec<u8> = []
+  if slot.nomination.composite is .Some(composite) { value = composite.clone() }
+  if value.is_empty() && slot.ballots.current is .Some(current) { value = current.value.clone() }
+  if value.is_empty() { return false }
+  slot.start(me, mut d, value, counter)?
+}
+
+/// Starts the ballots with a value, or the next ballot if `force` is set.
+pub fn Slot.bump<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  value: Vec<u8>,
+  force: bool,
+) -> bool fails { Fault } {
+  if !force && slot.ballots.current is .Some(_) { return false }
+  slot.start(me, mut d, value.clone(), .None)?
+}
+
+fn Slot.start<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move value: Vec<u8>,
+  counter: Option<u32>,
+) -> bool fails { Fault } {
+  if slot.ballots.phase is .Externalize { return false }
+  if slot.ballots.locked is .Some(locked) { value = locked.clone() }
+  if slot.ballots.phase is .Prepare && d.validate(slot.index, value, false) is .Incomplete {
+    if d.give_up(slot.index, value) is .Some(other) {
+      value = other
+      d.notice(slot.index, .GaveUp)
+    }
+  }
+  let own = counter_of(slot.ballots.current)
+  if own == std.u32.MAX { fail .Contradiction }
+  if slot.ballots.commit is .Some(commit) && commit.value != value { return false }
+  slot.move_to(mut d, ballot(counter ?? own + 1, value))
+  slot.announce(me, mut d)?
+  slot.check_heard(me, mut d)
+  true
+}
+
+/// The clock of a ballot runs only while a quorum is on it too. So the nodes
+/// that are ahead wait for the others.
+fn Slot.check_heard<D: Driver>(mut slot: Slot, me: Local, mut d: D) {
+  let .Some(current) = slot.ballots.current.clone() else { return }
+  let done = slot.ballots.phase is .Externalize
+  let heard = ratifies(me, d, slot.ballots.latest, { pledges =>
+    !(pledges is .Prepare(p) && p.ballot.counter < current.counter)
+  })
+  if heard && !slot.ballots.heard {
+    let after = d.timeout(current.counter, .Ballot)
+    d.notice(slot.index, .HeardFromQuorum(current))
+    if !done { d.set_timer(slot.index, .Ballot, .Some(after)) }
+  }
+  slot.ballots.heard = heard
+  if !heard || done { d.set_timer(slot.index, .Ballot, .None) }
+}
+
+fn Slot.restore_ballot<D: Driver>(
+  mut slot: Slot,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) fails { Fault } {
+  if slot.ballots.current is .Some(_) { fail .Restore }
+  match envelope.statement.pledges {
+    .Prepare(p) => {
+      slot.move_to(mut d, p.ballot)
+      slot.ballots.prepared = p.prepared.clone()
+      slot.ballots.prepared_prime = p.prepared_prime.clone()
+      if p.n_h > 0 { slot.ballots.high = .Some(ballot(p.n_h, p.ballot.value)) }
+      if p.n_c > 0 { slot.ballots.commit = .Some(ballot(p.n_c, p.ballot.value)) }
+    },
+    .Confirm(c) => {
+      slot.move_to(mut d, c.ballot)
+      slot.ballots.phase = .Confirm
+      slot.ballots.prepared = .Some(ballot(c.n_prepared, c.ballot.value))
+      slot.ballots.high = .Some(ballot(c.n_h, c.ballot.value))
+      slot.ballots.commit = .Some(ballot(c.n_commit, c.ballot.value))
+    },
+    .Externalize(e) => {
+      let last = ballot(std.u32.MAX, e.commit.value)
+      slot.move_to(mut d, last)
+      slot.ballots.phase = .Externalize
+      slot.ballots.prepared = .Some(last)
+      slot.ballots.high = .Some(ballot(e.n_h, e.commit.value))
+      slot.ballots.commit = .Some(e.commit.clone())
+    },
+    .Nominate(_) => (),
+  }
+  slot.ballots.made = .Some(envelope.clone())
+  slot.ballots.sent = .Some(envelope.clone())
+  record(mut slot.ballots.latest, envelope)
+}
+
+fn Slot.ballot_standing(slot: Slot, node: stellar.xdr.PublicKey, moved_on: bool) -> Standing {
+  let b = slot.ballots
+  let .Some(at) = place(b.latest, node) else {
+    return if moved_on || b.timeouts >= PATIENCE { .Missing } else { .Unknown }
+  }
+  let .Some(sent) = b.sent else { return .Agrees }
+  let theirs = b.latest[at].statement.pledges
+  let committed = theirs is .Confirm(_) | .Externalize(_)
+  if committed && b.phase >= .Confirm && working_value(theirs) != working_value(sent.statement.pledges) {
+    return .Disagrees
+  }
+  let done = theirs is .Externalize(_) || (theirs is .Confirm(c) && c.ballot.counter == std.u32.MAX)
+  if b.phase is .Externalize && !done && moved_on { .Behind } else { .Agrees }
+}

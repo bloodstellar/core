@@ -1,0 +1,135 @@
+namespace stellar.apply
+
+/// The first version that can read all of the transaction, or 0 if all can. New kinds of data
+/// came with some versions, and older contracts would not know what to do with them.
+fn Tx.known_since(tx: Tx) -> u32 {
+  let since: u32 = 0
+  if tx.body.ext is .V1(data) {
+    let footprint = data.resources.footprint
+    since = if data.ext is .V1(_) { 23 } else { 0 }
+    for keys in [footprint.read_only.view_of(), footprint.read_write.view_of()] {
+      for key in keys { since = std.num.max(since, key_since(key)) }
+    }
+  }
+  for op in tx.body.operations {
+    match op.body {
+      .InvokeHostFunction(call) => {
+        since = std.num.max(since, function_since(call.host_function))
+        for permission in call.auth { since = std.num.max(since, permission_since(permission)) }
+      },
+      .RevokeSponsorship(.LedgerEntry(key)) => { since = std.num.max(since, key_since(key)) },
+      _ => {},
+    }
+  }
+  since
+}
+
+priv fn function_since(function: stellar.xdr.HostFunction) -> u32 {
+  match function {
+    .InvokeContract(call) => call_since(call),
+    .CreateContract(new) => creation_since(new.contract_id_preimage, new.executable),
+    .UploadContractWasm(_) => 0,
+    .CreateContractV2(new) => made_since(new),
+  }
+}
+
+priv fn call_since(call: stellar.xdr.InvokeContractArgs) -> u32 {
+  std.num.max(address_since(call.contract_address), list_since(call.args))
+}
+
+priv fn made_since(new: stellar.xdr.CreateContractArgsV2) -> u32 {
+  let parts = std.num.max(creation_since(new.contract_id_preimage, new.executable), list_since(new.constructor_args))
+  std.num.max(parts, 22)
+}
+
+priv fn creation_since(from: stellar.xdr.ContractIdPreimage, executable: stellar.xdr.ContractExecutable) -> u32 {
+  let maker: u32 = if from is .Address(by) { address_since(by.address) } else { 0 }
+  std.num.max(maker, executable_since(executable))
+}
+
+priv fn executable_since(executable: stellar.xdr.ContractExecutable) -> u32 {
+  if executable is .ExternalRef(_) { 28 } else { 0 }
+}
+
+priv fn permission_since(permission: stellar.xdr.SorobanAuthorizationEntry) -> u32 {
+  let signed: u32 = match permission.credentials {
+    .SourceAccount => 0,
+    .Address(form) => signature_since(form.address, form.signature),
+    .AddressV2(form) => std.num.max(signature_since(form.address, form.signature), 27),
+    .AddressWithDelegates(all) => {
+      let form = all.address_credentials
+      let own = std.num.max(signature_since(form.address, form.signature), 27)
+      std.num.max(own, delegates_since(all.delegates))
+    },
+  }
+  std.num.max(signed, invocation_since(permission.root_invocation))
+}
+
+priv fn signature_since(by: stellar.xdr.ScAddress, signature: stellar.xdr.ScVal) -> u32 {
+  std.num.max(address_since(by), value_since(signature))
+}
+
+priv fn delegates_since(delegates: Vec<stellar.xdr.SorobanDelegateSignature>) -> u32 {
+  let since: u32 = 0
+  for one in delegates {
+    since = std.num.max(since, signature_since(one.address, one.signature))
+    since = std.num.max(since, delegates_since(one.nested_delegates))
+  }
+  since
+}
+
+priv fn invocation_since(call: stellar.xdr.SorobanAuthorizedInvocation) -> u32 {
+  let since = match call.function {
+    .ContractFn(args) => call_since(args),
+    .CreateContractHostFn(new) => creation_since(new.contract_id_preimage, new.executable),
+    .CreateContractV2HostFn(new) => made_since(new),
+  }
+  for sub in call.sub_invocations { since = std.num.max(since, invocation_since(sub)) }
+  since
+}
+
+priv fn key_since(key: stellar.xdr.LedgerKey) -> u32 {
+  match key {
+    .ContractData(at) => std.num.max(address_since(at.contract), value_since(at.key)),
+    .ConfigSetting(at) => match at.config_setting_id {
+      .ContractParallelComputeV0 | .ContractLedgerCostExtV0 | .ScpTiming => 23,
+      .FrozenLedgerKeys | .FrozenLedgerKeysDelta | .FreezeBypassTxs | .FreezeBypassTxsDelta => 26,
+      _ => 0,
+    },
+    _ => 0,
+  }
+}
+
+priv fn address_since(address: stellar.xdr.ScAddress) -> u32 {
+  match address {
+    .Account(_) | .Contract(_) => 0,
+    .MuxedAccount(_) | .ClaimableBalance(_) | .LiquidityPool(_) => 23,
+    .MuxedContract(_) => 30,
+  }
+}
+
+priv fn list_since(values: Vec<stellar.xdr.ScVal>) -> u32 {
+  let since: u32 = 0
+  for value in values { since = std.num.max(since, value_since(value)) }
+  since
+}
+
+priv fn map_since(entries: Vec<stellar.xdr.ScMapEntry>) -> u32 {
+  let since: u32 = 0
+  for entry in entries { since = std.num.max(since, std.num.max(value_since(entry.key), value_since(entry.val))) }
+  since
+}
+
+priv fn value_since(value: stellar.xdr.ScVal) -> u32 {
+  match value {
+    .Vec(.Some(values)) => list_since(values),
+    .Map(.Some(entries)) => map_since(entries),
+    .Address(address) => address_since(address),
+    .ContractInstance(instance) => {
+      let storage = if instance.storage is .Some(entries) { map_since(entries) } else { 0 }
+      std.num.max(executable_since(instance.executable), storage)
+    },
+    .ExecutableTag(_) => 28,
+    _ => 0,
+  }
+}

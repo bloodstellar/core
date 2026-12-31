@@ -1,0 +1,149 @@
+namespace town
+
+/// A small network on which people do whatever comes to their mind.
+struct Town {
+  network: [u8; 32]
+  ledger: stellar.apply.Ledger
+  buckets: stellar.buckets.Buckets
+  archive: Archive
+  luck: std.rand.Rng
+  /// A little before old versions pay out new lumens for the first time.
+  now: u64 = 1_404_000_000
+  people: Vec<Person>
+  assets: Vec<stellar.xdr.Asset>
+  /// The contracts of the assets, whether they are there or not.
+  asset_contracts: Vec<stellar.xdr.ScAddress>
+  files: Vec<File>
+  sight: Sight = Sight {}
+  /// What the validators will change with the next ledger.
+  wishes: Vec<stellar.xdr.LedgerUpgrade> = []
+  /// Transactions that count without a signature once their time has come.
+  later: Vec<stellar.xdr.TransactionV1Envelope> = []
+  /// What those who may do nothing any more want to do anyway.
+  pleas: Vec<Plea> = []
+  /// Changes of the settings that a contract has written down.
+  proposals: Vec<stellar.xdr.ConfigUpgradeSetKey> = []
+  /// Those whose call of this ledger no validator would have let in. They cannot leave now, as the
+  /// official node takes it for granted that such a call has an account.
+  outcasts: Vec<stellar.xdr.PublicKey> = []
+  /// Its first ledger, if that is not the first one of the network.
+  began: u32 = 0
+  /// How often a kind of operation ended with which code, by version.
+  counts: Map<str, u64> = Map.new()
+  /// If a live node is asked and nothing goes into a ledger.
+  asking: bool = false
+  /// If there are some who never have enough. What most of them want comes from number one, who then
+  /// stays, and asks nobody for permission.
+  crowded: bool
+  /// If people have hardly anything else in mind than how the network is to be run.
+  lawful: bool
+  transactions: u64 = 0
+}
+
+fn Town.new(dir: str, passphrase: str, seed: u32, files: Vec<File>) -> Town needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
+  let network = std.crypto.sha256(passphrase)
+  let (ledger, buckets) = stellar.apply.genesis(network) catch { why => fail broken(why) }
+  let archive = Archive { dir: dir.clone(), passphrase: passphrase.clone() }
+  archive.keep(ledger.header, .Old(stellar.xdr.TransactionSet { previous_ledger_hash: [0; 32], txs: [] }), [], buckets)?
+  let people = everyone(network)
+  let assets = assets(people)
+  let asset_contracts = [stellar.tx.asset_contract(network, asset) catch { why => fail unwritable(why) } for asset in assets]
+  Town { network, ledger, buckets, archive, luck: std.rand.seeded(seed.to_u64()), people, assets, asset_contracts, files: files.clone(), crowded: seed % 4 == 3, lawful: seed % 4 == 2 }
+}
+
+/// Closes a ledger with these transactions.
+fn Town.close(mut t: Town, day: Day) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
+  let version = t.ledger.version()
+  let before = stellar.apply.header_hash(t.ledger.header) catch { why => fail broken(why) }
+  let upgrades: Vec<Vec<u8>> = []
+  for wish in std.mem.replace(mut t.wishes, []) {
+    let raw: Vec<u8> = []
+    stellar.xdr.LedgerUpgrade.write(wish, mut raw)
+    upgrades.push(raw)
+  }
+  let set = t.agree(before, day) catch { why => fail unwritable(why) }
+  let tx_set_hash = hash_of(set)?
+  let lc_value_signature = stellar.xdr.LedgerCloseValueSignature { node_id: .PublicKeyTypeEd25519([0; 32]), signature: [] }
+  let close_time_ms = t.now * 1000 + t.below(1000)
+  let ext: stellar.xdr.StellarValueExt = if version < 30 { .Basic } else {
+    .SignedMs(stellar.xdr.StellarValueSignedMsValue { close_time_ms, lc_value_signature: lc_value_signature.clone() })
+  }
+  if version >= 28 && t.chance(6) {
+    // what the validators proposed did not reach enough of them, so they go on without it
+    let proposed = tx_set_hash
+    ext = if version < 30 {
+      .EmptyTxSet(stellar.xdr.StellarValueProposedValue {
+        tx_set_hash: proposed, previous_ledger_hash: before, previous_ledger_version: version, lc_value_signature,
+      })
+    } else {
+      .EmptyTxSetMs(stellar.xdr.StellarValueProposedMsValue {
+        close_time_ms, tx_set_hash: proposed, previous_ledger_hash: before, previous_ledger_version: version, lc_value_signature,
+      })
+    }
+    set = t.agree(before, Day { classic: [], calls: [] }) catch { why => fail unwritable(why) }
+    tx_set_hash = [0; 32]
+    t.bump("$version ledgers whose transactions were lost")
+  }
+  let order = set.plan(t.network, t.ledger.header) catch { why => fail unwritable(why) }
+  let value = stellar.xdr.StellarValue { tx_set_hash, close_time: t.now, upgrades, ext }
+  let results = t.ledger.close(mut t.buckets, value, order) catch { why => fail broken(why) }
+  t.transactions += results.len()
+  t.count(version, results)?
+  t.archive.keep(t.ledger.header, set, results, t.buckets)?
+}
+
+fn hash_of(set: stellar.apply.TxSet) -> [u8; 32] fails { Problem } {
+  try {
+    match set {
+      .Old(old) => old_hash(old)?,
+      .General(new) => new_hash(new)?,
+    }
+  } catch { why => fail unwritable(why) }
+}
+
+fn unwritable(why: stellar.xdr.Error) -> Problem { Problem { text: "something has no wire form: $why" } }
+
+/// Mostly a few seconds, at times some hours, and now and then a week, after which old
+/// versions pay out new lumens.
+fn Town.pass_time(mut t: Town) {
+  let weeks: u64 = if t.ledger.version() < 12 { 6 } else { 2 }
+  let luck = t.below(100)
+  t.now += if luck < weeks { 604_800 } else if luck == weeks { t.below(86_400) + 1 } else { 1 + t.below(9) }
+}
+
+/// How the operations of a ledger ended, by the numbers that they and their results have.
+fn Town.count(mut t: Town, version: u32, results: Vec<stellar.xdr.TransactionResultPair>) fails { Problem } {
+  for pair in results {
+    let raw: Vec<u8> = []
+    stellar.xdr.TransactionResult.write(pair.result, mut raw) catch { why => fail unwritable(why) }
+    let code = stellar.xdr.load_i32(raw, 8)
+    t.bump("$version transaction $code")
+    let answers: Vec<stellar.xdr.OperationResult> = match pair.result.result {
+      .TxSuccess(ops) | .TxFailed(ops) => ops.clone(),
+      .TxFeeBumpInnerSuccess(inner) | .TxFeeBumpInnerFailed(inner) => match inner.result.result {
+        .TxSuccess(ops) | .TxFailed(ops) => ops.clone(),
+        _ => {
+          let inside: Vec<u8> = []
+          stellar.xdr.InnerTransactionResult.write(inner.result, mut inside) catch { why => fail unwritable(why) }
+          t.bump("$version inside ${stellar.xdr.load_i32(inside, 8)}")
+          []
+        },
+      },
+      _ => [],
+    }
+    for answer in answers {
+      let raw: Vec<u8> = []
+      stellar.xdr.OperationResult.write(answer, mut raw) catch { why => fail unwritable(why) }
+      if raw.len() < 12 {
+        t.bump("$version operation ${stellar.xdr.load_i32(raw, 0)}")
+      } else {
+        t.bump("$version kind ${stellar.xdr.load_i32(raw, 4)} ${stellar.xdr.load_i32(raw, 8)}")
+      }
+    }
+  }
+}
+
+fn Town.bump(mut t: Town, move name: str) {
+  let n = t.counts.get(name) ?? 0
+  t.counts.insert(name, n + 1)
+}

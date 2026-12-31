@@ -1,0 +1,156 @@
+namespace apply_bench
+
+const MOST: i64 = std.i64.MAX
+/// What comes out where an offer cannot be worked out.
+const STOP: i64 = -7_777_777
+/// Of ten thousand that go into a pool, this many count.
+const COUNTED: i64 = 10_000 - stellar.apply.POOL_FEE.to_i64()
+
+/// Works out `size` trades with numbers that follow from the number of the block, and gives a
+/// hash of all that comes out. bench/apply/official/trades.cpp does the same with the arithmetic
+/// of stellar-core.
+fn trades(block: u64, size: u64) -> u64 {
+  let sum = Sum { luck: Luck { state: block.wrapping_mul(0xD1342543DE82EF95) } }
+  for _ in 0..size { sum.one() }
+  sum.hash
+}
+
+@derive(Copy)
+struct Luck { state: u64 }
+
+fn Luck.next(mut l: Luck) -> u64 {
+  l.state = l.state.wrapping_add(0x9E3779B97F4A7C15)
+  let z = l.state
+  z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+  z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+  z ^ (z >> 31)
+}
+
+/// Small ones, where rounding decides, and those next to what does not fit any more.
+fn Luck.amount(mut l: Luck) -> i64 {
+  let kind = l.next() % 16
+  let r = l.next()
+  if kind < 4 { return 1 + (r % 200).to_i64() }
+  if kind == 4 { return 0 }
+  if kind == 5 { return MOST }
+  if kind < 8 { return MOST - (r % 5).to_i64() }
+  if kind < 10 { return 1 + (r % 1_000_000_000_000).to_i64() }
+  if kind < 12 { return MOST / (1 + (r & 255).to_i64()) - ((r >> 8) % 3).to_i64() }
+  if kind < 14 { return (r >> 1).to_i64() }
+  if kind == 14 { return 1 + (r % 10_000).to_i64() }
+  let by = 1 + l.next() % 62
+  (r >> by).to_i64()
+}
+
+fn Luck.price(mut l: Luck) -> stellar.xdr.Price {
+  let top = std.i32.MAX
+  let kind = l.next() % 8
+  let r = l.next()
+  let (low, high) = (r & 0xffffffff, r >> 32)
+  if kind == 5 { return stellar.xdr.Price { n: top - (low % 3).to_i32(), d: top - (high % 3).to_i32() } }
+  if kind == 6 {
+    let (small, large) = ((1 + low % 5).to_i32(), top - (high % 3).to_i32())
+    return if l.next() % 2 == 0 { stellar.xdr.Price { n: small, d: large } } else { stellar.xdr.Price { n: large, d: small } }
+  }
+  let most: u64 = if kind < 3 { 60 } else if kind < 5 { 1_000_000 } else { top.to_u64() }
+  stellar.xdr.Price { n: (1 + low % most).to_i32(), d: (1 + high % most).to_i32() }
+}
+
+fn Luck.version(mut l: Luck) -> u32 { 28 + (l.next() % 3).to_u32() }
+
+fn Luck.rounding(mut l: Luck) -> stellar.apply.Rounding {
+  match l.next() % 3 {
+    0 => .Normal,
+    1 => .StrictSend,
+    _ => .StrictReceive,
+  }
+}
+
+@derive(Copy)
+struct Sum {
+  luck: Luck
+  hash: u64 = 1469598103934665603
+}
+
+fn Sum.add(mut s: Sum, value: i64) { s.hash = (s.hash ^ value.to_u64()).wrapping_mul(1099511628211) }
+
+fn Sum.add_flag(mut s: Sum, flag: bool) { s.add(if flag { 1 } else { 0 }) }
+
+fn Sum.add_trade(mut s: Sum, deal: stellar.apply.Trade) {
+  s.add(deal.wheat)
+  s.add(deal.sheep)
+  s.add_flag(deal.wheat_stays)
+}
+
+fn Sum.one(mut s: Sum) {
+  match s.luck.next() % 10 {
+    0 | 1 | 2 | 3 => s.deal(),
+    4 | 5 => s.crossing() catch { stellar.apply.Stop.Refused(_) | stellar.apply.Stop.Broken(_) | stellar.apply.Stop.TooManySubentries | stellar.apply.Stop.TooManySponsoring | stellar.apply.Stop.WorkLimit => s.add(STOP) },
+    6 => s.old_deal(),
+    7 => s.pool(),
+    8 => s.parts(),
+    _ => {
+      let price = s.luck.price()
+      let amount = (s.luck.next() % 104).to_i64()
+      s.add_flag(stellar.apply.clears_for_nothing(price, amount))
+    },
+  }
+}
+
+fn Sum.deal(mut s: Sum) {
+  let price = s.luck.price()
+  let (wheat_send, wheat_receive, sheep_send, sheep_receive) = (s.luck.amount(), s.luck.amount(), s.luck.amount(), s.luck.amount())
+  let rounding = s.luck.rounding()
+  let version = s.luck.version()
+  if s.luck.next() % 4 == 0 { wheat_receive = wheat_send }
+  let bounds = stellar.apply.Bounds { wheat_send, wheat_receive, sheep_send, sheep_receive }
+  if (try stellar.apply.raw_trade(version, price, bounds, rounding)).ok() is .Some(deal) { s.add_trade(deal) } else { s.add(STOP) }
+  if (try stellar.apply.trade(version, price, bounds, rounding)).ok() is .Some(deal) { s.add_trade(deal) } else { s.add(STOP) }
+}
+
+/// An offer that someone takes: it is cut to what it can still trade, before and after.
+fn Sum.crossing(mut s: Sum) fails { stellar.apply.Stop } {
+  let price = s.luck.price()
+  let (offered, have, room) = (s.luck.amount(), s.luck.amount(), s.luck.amount())
+  let (wheat_receive, sheep_send) = (s.luck.amount(), s.luck.amount())
+  let rounding = s.luck.rounding()
+  let version = s.luck.version()
+  if rounding == .StrictSend { wheat_receive = MOST }
+  if rounding == .StrictReceive { sheep_send = MOST }
+  if s.luck.next() % 4 == 0 && rounding != .StrictSend { wheat_receive = offered }
+  let left = stellar.apply.adjusted(version, price, std.num.min(offered, have), room)?
+  s.add(left)
+  let bounds = stellar.apply.Bounds { wheat_send: std.num.min(left, have), wheat_receive, sheep_send, sheep_receive: room }
+  let deal = stellar.apply.trade(version, price, bounds, rounding)?
+  s.add_trade(deal)
+  if !deal.wheat_stays { return }
+  s.add(stellar.apply.adjusted(version, price, std.num.min(left - deal.wheat, have - deal.wheat), room - deal.sheep)?)
+}
+
+fn Sum.old_deal(mut s: Sum) {
+  let price = s.luck.price()
+  let (wheat, wheat_receive, sheep_send) = (s.luck.amount(), s.luck.amount(), s.luck.amount())
+  let version: u32 = if s.luck.next() % 2 == 0 { 3 } else { 2 }
+  let bounds = stellar.apply.Bounds { wheat_receive, sheep_send }
+  let .Some((deal, reduced)) = (try stellar.apply.old_trade(version, price, wheat, bounds)).ok() else { return s.add(STOP) }
+  s.add(deal.wheat)
+  s.add(deal.sheep)
+  s.add_flag(reduced)
+}
+
+fn Sum.pool(mut s: Sum) {
+  let (into, from, much) = (std.num.max(s.luck.amount(), 1), std.num.max(s.luck.amount(), 1), s.luck.amount())
+  let sends = s.luck.next() % 2 == 0
+  let .Some((sheep, wheat)) = (if sends { stellar.apply.sent_to_pool(into, from, much) } else { stellar.apply.taken_from_pool(into, from, much) }) else {
+    return s.add(STOP)
+  }
+  s.add(sheep)
+  s.add(wheat)
+}
+
+fn Sum.parts(mut s: Sum) {
+  let (a, b, c) = (s.luck.amount(), s.luck.amount(), std.num.max(s.luck.amount(), 1))
+  let up = s.luck.next() % 2 == 0
+  s.add(stellar.apply.share(a, b, c, up) ?? STOP)
+  s.add(stellar.apply.root(a, b))
+}

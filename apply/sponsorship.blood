@@ -1,0 +1,199 @@
+namespace stellar.apply
+
+pub fn Ledger.begin_sponsoring(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.BeginSponsoringFutureReservesOp,
+) -> stellar.xdr.BeginSponsoringFutureReservesResult fails { Stop } {
+  if l.payer_of(op.sponsored_id) is .Some(_) {
+    fail .Refused(.BeginSponsoringFutureReserves(.AlreadySponsored))
+  }
+  if l.payer_of(call.source) is .Some(_) { fail .Refused(.BeginSponsoringFutureReserves(.Recursive)) }
+  for promise in l.promises {
+    if promise.sponsor == op.sponsored_id { fail .Refused(.BeginSponsoringFutureReserves(.Recursive)) }
+  }
+  l.promises.push(Promise { sponsored: op.sponsored_id, sponsor: call.source })
+  .Success
+}
+
+pub fn Ledger.end_sponsoring(
+  mut l: Ledger,
+  call: Call,
+) -> stellar.xdr.EndSponsoringFutureReservesResult fails { Stop } {
+  for at in 0 .. l.promises.len() {
+    if l.promises[at].sponsored == call.source {
+      let _ = l.promises.remove(at) catch { std.NotFound => break }
+      return .Success
+    }
+  }
+  fail .Refused(.EndSponsoringFutureReserves(.NotSponsored))
+}
+
+fn no_revoke(why: stellar.xdr.RevokeSponsorshipResult) -> Stop { .Refused(.RevokeSponsorship(why)) }
+
+/// An entry whose reserves someone can sponsor, by its row.
+@derive(Copy)
+priv enum Entry {
+  Account(u64)
+  Line(u64)
+  Offer(u64)
+  Data(u64)
+  Claim(u64)
+}
+
+priv fn Ledger.sponsor_at(l: Ledger, entry: Entry) -> Option<stellar.xdr.PublicKey> {
+  match entry {
+    .Account(at) => l.accounts.rows[at].sponsor,
+    .Line(at) => l.lines.rows[at].sponsor,
+    .Offer(at) => l.offers.rows[at].sponsor,
+    .Data(at) => l.data.rows[at].sponsor,
+    .Claim(at) => l.claims.rows[at].sponsor,
+  }
+}
+
+priv fn Ledger.set_sponsor(mut l: Ledger, entry: Entry, sponsor: Option<stellar.xdr.PublicKey>) {
+  match entry {
+    .Account(at) => {
+      l.accounts.rows[at].sponsorable = true
+      l.accounts.rows[at].sponsor = sponsor
+    },
+    .Line(at) => {
+      l.lines.rows[at].sponsorable = true
+      l.lines.rows[at].sponsor = sponsor
+    },
+    .Offer(at) => {
+      l.offers.rows[at].sponsorable = true
+      l.offers.rows[at].sponsor = sponsor
+    },
+    .Data(at) => {
+      l.data.rows[at].sponsorable = true
+      l.data.rows[at].sponsor = sponsor
+    },
+    .Claim(at) => {
+      l.claims.rows[at].sponsorable = true
+      l.claims.rows[at].sponsor = sponsor
+    },
+  }
+}
+
+/// Who owns the entry. A claimable balance belongs to nobody but its sponsor.
+priv fn Ledger.owner_at(l: Ledger, entry: Entry) -> stellar.xdr.PublicKey fails { Stop } {
+  match entry {
+    .Account(at) => l.accounts.rows[at].value.id,
+    .Line(at) => l.lines.rows[at].value.owner,
+    .Offer(at) => l.offers.rows[at].value.seller_id,
+    .Data(at) => l.data.rows[at].value.account_id,
+    .Claim(at) => {
+      let .Some(sponsor) = l.claims.rows[at].sponsor else { fail .Broken("a claimable balance has no sponsor") }
+      sponsor
+    },
+  }
+}
+
+priv fn Ledger.units_at(l: Ledger, entry: Entry) -> u32 {
+  match entry {
+    .Account(_) => 2,
+    .Line(at) => l.lines.rows[at].value.units(),
+    .Offer(_) | .Data(_) => 1,
+    .Claim(at) => l.claims.rows[at].value.claimants.len().to_u32(),
+  }
+}
+
+priv fn Ledger.open_entry(mut l: Ledger, key: stellar.xdr.LedgerKey) -> Option<Entry> fails { Stop } {
+  let modified = l.header.ledger_seq
+  match key {
+    .Account(k) => if l.open_account(k.account_id) is .Some(at) { .Some(.Account(at)) } else { .None },
+    .Trustline(k) => if l.open_line(k.account_id, k.asset) is .Some(at) { .Some(.Line(at)) } else { .None },
+    .Offer(k) => if l.open_offer(k.seller_id, k.offer_id) is .Some(at) { .Some(.Offer(at)) } else { .None },
+    .Data(k) => {
+      let name = DataKey { owner: k.account_id, name: k.data_name.clone() }
+      if l.data.open(name, modified) is .Some(at) { .Some(.Data(at)) } else { .None }
+    },
+    .ClaimableBalance(k) => if l.open_claim(k.balance_id) is .Some(at) { .Some(.Claim(at)) } else { .None },
+    .LiquidityPool(_) | .ContractData(_) | .ContractCode(_) | .ConfigSetting(_) | .Ttl(_) => {
+      fail .Broken("nobody can sponsor this kind of entry")
+    },
+  }
+}
+
+pub fn Ledger.revoke_sponsorship(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.RevokeSponsorshipOp,
+) -> stellar.xdr.RevokeSponsorshipResult fails { Stop } {
+  match op {
+    .LedgerEntry(key) => l.revoke_entry(call, key)?,
+    .Signer(signer) => l.revoke_signer(call, signer)?,
+  }
+  .Success
+}
+
+/// Who sponsors what `owner` has once the source of an operation has revoked
+/// it: whoever sponsors the source by now.
+priv fn Ledger.heir(l: Ledger, call: Call, owner: stellar.xdr.PublicKey) -> Option<stellar.xdr.PublicKey> {
+  let next = l.payer_of(call.source)
+  if next == .Some(owner) { .None } else { next }
+}
+
+/// Moves `units` reserves of `owner` from one sponsor to another. Without a
+/// sponsor the owner pays.
+priv fn Ledger.hand_over(
+  mut l: Ledger,
+  owner: stellar.xdr.PublicKey,
+  units: u32,
+  from: Option<stellar.xdr.PublicKey>,
+  to: Option<stellar.xdr.PublicKey>,
+) fails { Stop } {
+  let low: stellar.xdr.OperationResultTr = .RevokeSponsorship(.LowReserve)
+  if from is .Some(old) {
+    let payer = l.open_payer(old)?
+    if to is .Some(new) {
+      let next = l.open_payer(new)?
+      l.charge(next, units, low)?
+      l.refund(payer, units)?
+      return
+    }
+    let at = l.open_payer(owner)?
+    if l.spendable(l.accounts.rows[at].value)? < l.price_of(units) { fail .Refused(low) }
+    l.release(at, old, units)?
+    return
+  }
+  let .Some(new) = to else { return }
+  let next = l.open_payer(new)?
+  l.charge(next, units, low)?
+  let at = l.open_payer(owner)?
+  l.accounts.rows[at].value.extend(2)
+  l.accounts.rows[at].value.sponsored += units
+}
+
+priv fn Ledger.revoke_entry(mut l: Ledger, call: Call, key: stellar.xdr.LedgerKey) fails { Stop } {
+  let .Some(entry) = l.open_entry(key)? else { fail no_revoke(.DoesNotExist) }
+  let from = l.sponsor_at(entry)
+  let owner = l.owner_at(entry)?
+  if (from ?? owner) != call.source { fail no_revoke(.NotSponsor) }
+  let to = l.heir(call, owner)
+  if to is .None && entry is .Claim(_) { fail no_revoke(.OnlyTransferable) }
+  if from is .None && to is .None { return }
+  l.hand_over(owner, l.units_at(entry), from, to)?
+  l.set_sponsor(entry, to)
+}
+
+priv fn Ledger.revoke_signer(
+  mut l: Ledger,
+  call: Call,
+  signer: stellar.xdr.RevokeSponsorshipOpSigner,
+) fails { Stop } {
+  let .Some(at) = l.open_account(signer.account_id) else { fail no_revoke(.DoesNotExist) }
+  let (slot, found) = l.accounts.rows[at].value.signer_slot(signer.signer_key)
+  if !found { fail no_revoke(.DoesNotExist) }
+  let from = if l.accounts.rows[at].value.extensions < 2 {
+    Option<stellar.xdr.PublicKey>.None
+  } else {
+    l.accounts.rows[at].value.signer_sponsors[slot]
+  }
+  if (from ?? signer.account_id) != call.source { fail no_revoke(.NotSponsor) }
+  let to = l.heir(call, signer.account_id)
+  if from is .None && to is .None { return }
+  l.hand_over(signer.account_id, 1, from, to)?
+  l.accounts.rows[at].value.signer_sponsors[slot] = to
+}

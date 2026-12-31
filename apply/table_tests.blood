@@ -1,0 +1,74 @@
+namespace stellar.apply
+
+priv struct Jar { coins: i64, names: Vec<u8> }
+
+priv fn jar(coins: i64) -> Row<Jar> { Row { value: Jar { coins, names: [] } } }
+
+test "a level can be undone inside another" {
+  let t: Table<u64, Jar> = Table.new()
+  let a = t.add(1, jar(5))
+  t.settle()
+  let outer = t.enter()
+  assert t.open(1, 9) == .Some(a)
+  t.rows[a].value.coins += 1
+  let inner = t.enter()
+  assert t.open(1, 9) == .Some(a)
+  t.rows[a].value.coins += 100
+  t.rows[a].value.names.push(7)
+  let b = t.add(2, jar(3))
+  t.remove(a)
+  assert t.find(1) == .None && t.find(2) == .Some(b)
+  t.undo(inner)
+  assert t.rows[a].live && t.rows[a].value.coins == 6 && t.rows[a].value.names.len() == 0
+  assert t.find(2) == .None
+  assert t.add(2, jar(4)) == b
+  assert t.touched().len() == 2
+  t.undo(outer)
+  assert t.rows[a].value.coins == 5 && t.rows[a].modified == 0 && !t.rows[b].live
+}
+
+test "a level knows what it changed" {
+  let t: Table<u64, Jar> = Table.new()
+  let a = t.add(1, jar(5))
+  t.settle()
+  let _ = t.enter()
+  let inner = t.enter()
+  let _ = t.open(1, 4)
+  t.rows[a].value.coins = 8
+  t.leave(inner)
+  let again = t.enter()
+  let _ = t.open(1, 4)
+  t.rows[a].value.coins = 9
+  t.leave(again)
+  let changes = t.touched()
+  assert changes.len() == 1
+  let (at, note) = changes[0]
+  assert at == a
+  assert t.before(note) is .Some(old) && old.value.coins == 5
+}
+
+test "undoing a level undoes the ones left open inside it" {
+  let t: Table<u64, Jar> = Table.new()
+  let a = t.add(1, jar(5))
+  t.settle()
+  let outer = t.enter()
+  let _ = t.open(1, 4)
+  t.rows[a].value.coins = 6
+  let _ = t.enter()
+  let _ = t.open(1, 4)
+  t.rows[a].value.coins = 7
+  t.undo(outer)
+  assert t.rows[a].value.coins == 5
+  let next = t.enter()
+  let _ = t.open(1, 4)
+  assert t.touched().len() == 1
+  t.leave(next)
+}
+
+test "a table counts the keys it does not know" {
+  let t: Table<u64, Jar> = Table.new()
+  let a = t.add(1, jar(5))
+  t.remove(a)
+  assert t.find(1) == .None && t.unknown == 0
+  assert t.find(2) == .None && t.unknown == 1
+}

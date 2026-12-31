@@ -1,0 +1,163 @@
+namespace stellar.archive
+
+/// Why a history archive state could not be used.
+@derive(Copy, Eq, Show)
+pub enum HasError {
+  Json
+  Shape
+  Hex
+}
+
+/// The buckets of one level, by their hashes.
+@derive(Copy)
+pub struct LevelNames {
+  pub curr: [u8; 32]
+  pub snap: [u8; 32]
+}
+
+/// What a History Archive State says about the ledger it was written for.
+pub struct HistoryState {
+  pub ledger: u32
+  pub live: Vec<LevelNames>
+  /// What the merges of the live list will give, as far as the archive says so.
+  /// Since version 12 it leaves that to whoever starts from it.
+  pub next: Vec<Option<[u8; 32]>>
+  /// Empty before the version that added the hot archive.
+  pub hot: Vec<LevelNames>
+}
+
+pub fn HistoryState.read(has: [u8]) -> HistoryState fails { HasError } {
+  let root = try { std.json.Value.parse_bytes(has)? } catch { _ => fail .Json }
+  let ledger = try { root.get("currentLedger")?.as_u64() ?? fail .Shape } catch { _ => fail .Shape }
+  let hot: Vec<LevelNames> = []
+  if root.get_view("hotArchiveBuckets") is .Some(_) { hot = names(root, "hotArchiveBuckets")? }
+  let levels = try { root.get("currentBuckets")? } catch { _ => fail .Shape }
+  let next = [next_at(try { levels.at(i)? } catch { _ => fail .Shape })? for i in 0..levels.len()]
+  HistoryState { ledger: ledger.to_u32(), live: names(root, "currentBuckets")?, next, hot }
+}
+
+/// The hash that the header of the same ledger gives its bucket list. One list
+/// hashes as: for each level, sha256 of the level's current and snapshot bucket
+/// hashes, then sha256 of all the level hashes in order. From the protocol that
+/// added the hot archive, the header names sha256 of the live list hash
+/// followed by the hot one; before that it names the live list hash alone.
+pub fn HistoryState.bucket_list_hash(state: HistoryState) -> [u8; 32] {
+  let live = list_hash(state.live)
+  if state.hot.is_empty() { return live }
+  let both = Vec.new<u8>()
+  both.push_bytes(live)
+  both.push_bytes(list_hash(state.hot))
+  std.crypto.sha256(both)
+}
+
+fn list_hash(levels: Vec<LevelNames>) -> [u8; 32] {
+  let joined = Vec.new<u8>()
+  for level in levels {
+    let pair = Vec.new<u8>()
+    pair.push_bytes(level.curr)
+    pair.push_bytes(level.snap)
+    joined.push_bytes(std.crypto.sha256(pair))
+  }
+  std.crypto.sha256(joined)
+}
+
+fn names(root: std.json.Value, key: str) -> Vec<LevelNames> fails { HasError } {
+  let levels = try { root.get(key)? } catch { _ => fail .Shape }
+  if !levels.is_array() { fail .Shape }
+  let found: Vec<LevelNames> = []
+  for i in 0..levels.len() {
+    let level = try { levels.at(i)? } catch { _ => fail .Shape }
+    found.push(LevelNames { curr: hash_at(level, "curr")?, snap: hash_at(level, "snap")? })
+  }
+  found
+}
+
+fn next_at(level: std.json.Value) -> Option<[u8; 32]> fails { HasError } {
+  let next = try { level.get("next")? } catch { _ => fail .Shape }
+  if next.get_view("output") is .None { return .None }
+  .Some(hash_at(next, "output")?)
+}
+
+fn hash_at(level: std.json.Value, key: str) -> [u8; 32] fails { HasError } {
+  let text = try { level.get(key)?.as_str() ?? fail .Shape } catch { _ => fail .Shape }
+  let out: [u8; 32] = [0; 32]
+  let n = try { std.enc.hex_decode(text, mut out)? } catch { _ => fail .Hex }
+  if n != 32 { fail .Hex }
+  out
+}
+
+/// Checks that the bucket list in a History Archive State hashes to what the
+/// header of its `currentLedger` named. That ledger's header must already have
+/// been read by `check_headers`.
+pub fn check_buckets(has: [u8], mut chain: Chain) fails { HasError } {
+  let state = HistoryState.read(has)?
+  let (ledger, computed) = (state.ledger, state.bucket_list_hash())
+  match promised(chain, ledger) {
+    .Some(expect) => {
+      if computed == expect.bucket_list_hash {
+        chain.buckets_ok += 1
+      } else {
+        chain.buckets_bad += 1
+        note(mut chain, "ledger $ledger: the bucket list does not hash to what the header named")
+      }
+    },
+    .None => {
+      chain.buckets_bad += 1
+      note(mut chain, "the archive state names ledger $ledger, whose header was not read")
+    },
+  }
+}
+
+/// What a bucket file holds: live state entries and tombstones, plus whether
+/// its own sha256 matches the name the archive gives it.
+@derive(Copy)
+pub struct Bucket {
+  pub meta: u64
+  pub init: u64
+  pub live: u64
+  pub dead: u64
+  pub hash_ok: bool
+}
+
+/// Reads a bucket's record-marked BucketEntry stream and, if `expected` is
+/// given (the hash the archive names it by, which is the filename), checks that
+/// the bucket's own bytes hash to it. A bucket holds a slice of ledger state:
+/// INITENTRY and LIVEENTRY are live entries, DEADENTRY is a tombstone.
+pub fn read_bucket(raw: [u8], expected: Option<[u8; 32]>) -> Bucket fails { stellar.xdr.Error } {
+  let b = Bucket { meta: 0, init: 0, live: 0, dead: 0, hash_ok: true }
+  if expected is .Some(want) { b.hash_ok = std.crypto.sha256(raw) == want }
+  let at: u64 = 0
+  while at < raw.len() {
+    let _marker = stellar.xdr.read_u32(raw, mut at)?
+    match stellar.xdr.BucketEntry.read(raw, mut at)? {
+      .Metaentry(_) => b.meta += 1,
+      .Initentry(_) => b.init += 1,
+      .Liveentry(_) => b.live += 1,
+      .Deadentry(_) => b.dead += 1,
+    }
+  }
+  b
+}
+
+/// The 32-byte hash in a bucket file name like `bucket-<64 hex>.xdr.gz`, or
+/// `.None` if the name does not carry one.
+pub fn bucket_name_hash(name: str) -> Option<[u8; 32]> {
+  let mark = "bucket-"
+  if place(name, mark) is .Some(start) {
+    let from = start + mark.len()
+    if from + 64 <= name.len() {
+      let out: [u8; 32] = [0; 32]
+      let n = std.enc.hex_decode(name[from..from + 64], mut out) ?? 0u64
+      if n == 32 { return .Some(out) }
+    }
+  }
+  .None
+}
+
+fn place(haystack: str, needle: str) -> Option<u64> {
+  if needle.len() > haystack.len() { return .None }
+  for start in 0..=haystack.len() - needle.len() {
+    if haystack[start..start + needle.len()] == needle { return .Some(start) }
+  }
+  .None
+}

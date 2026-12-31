@@ -1,0 +1,43 @@
+namespace scp_bench
+
+const MOST_BYTES: u64 = 16 << 20
+
+// Recordings of the official code: its own tests, and few of the random runs,
+// chosen so that they reveal every mistake that was tried out in this code.
+test "the code takes the same steps as the official one" {
+  provide { std.sys.SystemFs } {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    for (name, runs, steps) in [("official", 337u64, 4_025u64), ("random", 109, 2_023)] {
+      let packed = std.sys.Fs.read("bench/scp/testdata/$name.zst")?
+      let raw: Vec<u8> = []
+      std.compress.zstd.decompress_with_scratch_into(packed, MOST_BYTES, mut scratch, mut raw)?
+      let report = Report.new()
+      replay(raw, mut report)?
+      std.test.assert_eq_str(name, report.first, "")
+      assert report.runs == runs
+      assert report.steps == steps
+      assert report.differences == 0
+    }
+  }
+}
+
+// Real SCP messages from mainnet checkpoint 66264511 (ledgers 66264448-66264511),
+// one history-archive file. Every vote's ed25519 signature must verify against
+// the mainnet network id over the preimage stellar-core signs, which also proves
+// the XDR codec re-encodes each statement to the exact original bytes.
+test "every real mainnet vote verifies" {
+  provide { std.sys.SystemFs } {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let packed = std.sys.Fs.read("bench/scp/testdata/mainnet-scp-66264511.zst")?
+    let raw: Vec<u8> = []
+    std.compress.zstd.decompress_with_scratch_into(packed, MOST_BYTES, mut scratch, mut raw)?
+    let network = std.crypto.sha256(b"Public Global Stellar Network ; September 2015")
+    let v = Votes { ledgers: 0, envelopes: 0, verified: 0, failed: 0, nodes: Map.new() }
+    read_votes(raw, network, mut v)?
+    assert v.ledgers == 64
+    assert v.envelopes == 1920
+    assert v.verified == 1920
+    assert v.failed == 0
+    assert v.nodes.len() == 30
+  }
+}

@@ -1,0 +1,130 @@
+namespace town
+
+/// This offer of the public network lost track of who sponsors it in ledger 34793621, and version 16
+/// put that right.
+const RELIC: i64 = 289_733_046
+const RELIC_LEDGER: u32 = 34_793_621
+const RELIC_SELLER: [u8; 32] = [
+  0x4c, 0xfe, 0xea, 0xa3, 0x96, 0xa9, 0xb2, 0xf2, 0xb9, 0x39, 0x18, 0x3e, 0x30, 0x63, 0x67, 0xf0,
+  0x87, 0x0e, 0xeb, 0xc5, 0x4c, 0xec, 0xaf, 0x12, 0x98, 0x07, 0xe7, 0xe5, 0x5c, 0xea, 0x6e, 0x85,
+]
+
+/// Begins again with ledger `first`, as if until then hardly anything had happened: somebody made
+/// the relic, and `damaged` went into the archive. All that lies in the oldest buckets.
+fn Town.begin_at(
+  mut t: Town,
+  first: u32,
+  damaged: Vec<stellar.xdr.LedgerEntry>,
+) needs { stellar.apply.Contracts } fails { Problem } {
+  let entries = t.with_relic() catch { why => fail unwritable(why) }
+  let level = stellar.buckets.LEVELS - 1
+  let buckets = stellar.buckets.Buckets.new()
+  try {
+    sink(mut buckets.live, stellar.buckets.Bucket.fresh(0, .Live, stellar.buckets.Batch { changed: entries })?)
+    if !damaged.is_empty() {
+      // since version 11 a quiet ledger leaves a bucket too, which says no more than its version
+      let quiet = stellar.buckets.Bucket.fresh(23, .HotArchive, stellar.buckets.Batch {})?
+      for i in 0..stellar.buckets.LEVELS {
+        buckets.archive.levels[i].curr = quiet.clone()
+        buckets.archive.levels[i].snap = quiet.clone()
+      }
+      buckets.archive.levels[level].curr = stellar.buckets.Bucket.fresh(23, .HotArchive, stellar.buckets.Batch { changed: damaged.clone() })?
+      buckets.archive.resume(first - 1) catch { _ => fail Problem { text: "the archive cannot be made" } }
+    }
+    // the next offer after the relic has the next number
+    let header = stellar.xdr.LedgerHeader { ledger_seq: first - 1, id_pool: RELIC.to_u64(), bucket_list_hash: buckets.hash(0), ..t.ledger.header.clone() }
+    t.ledger = stellar.apply.Ledger.new(t.network, header)
+    t.ledger.take_over(buckets.live.levels[level].curr)?
+    t.ledger.take_over_archive(buckets.archive.levels[level].curr)?
+  } catch {
+    Problem { text } => fail Problem { text },
+    why => fail unwritable(why),
+  }
+  t.ledger.wake() catch { why => fail broken(why) }
+  t.buckets = buckets
+  t.began = first
+  t.archive = Archive { dir: t.archive.dir.clone(), passphrase: t.archive.passphrase.clone() }
+}
+
+/// Puts all there is into the last level, after so many quiet ledgers that every merge has begun
+/// again with nothing new.
+priv fn sink(mut list: stellar.buckets.BucketList, all: stellar.buckets.Bucket) {
+  let last = stellar.buckets.LEVELS - 1
+  for level in 1..last { list.expect(level, stellar.buckets.Bucket.new()) }
+  list.levels[last].curr = all.clone()
+  list.expect(last, all.clone())
+}
+
+/// All entries of the first ledger and those of the relic. Its price is so high that nobody buys it
+/// by chance.
+priv fn Town.with_relic(mut t: Town) -> Vec<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
+  let seller: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(RELIC_SELLER)
+  let price: i64 = 1_000_000
+  let (owned, amount, modified) = (10_000 * COIN, 1_000 * COIN, 1u32)
+  let buying = t.assets[1]
+  let root = t.id(0)
+  if t.ledger.accounts.find(root) is .Some(at) { t.ledger.accounts.rows[at].value.balance -= owned }
+  // with its own count of sponsored entries the account is not one that version 16 repairs
+  let extensions: u8 = if t.chance(50) { 1 } else { 2 }
+  let account = stellar.apply.Account { id: seller, balance: owned, sequence: 1, subentries: 2, thresholds: [1, 0, 0, 0], selling: amount, extensions }
+  let _ = t.ledger.accounts.add(seller, stellar.apply.Row { value: account, modified })
+  let line = stellar.apply.Line { owner: seller, asset: line_of(buying), limit: std.i64.MAX, buying: amount * price, flags: 1, extensions: 1 }
+  let _ = t.ledger.lines.add(stellar.apply.LineKey { owner: seller, asset: line_of(buying) }, stellar.apply.Row { value: line, modified })
+  let offer = stellar.xdr.OfferEntry {
+    seller_id: seller, offer_id: RELIC, selling: .Native, buying, amount, price: stellar.xdr.Price { n: price.to_i32(), d: 1 }, flags: 0, ext: .V0,
+  }
+  let _ = t.ledger.add_offer(stellar.apply.Row { value: offer, modified })
+  let keys: Vec<stellar.xdr.LedgerKey> = [
+    .Account(stellar.xdr.LedgerKeyAccount { account_id: root }),
+    .Account(stellar.xdr.LedgerKeyAccount { account_id: seller }),
+    .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: seller, asset: line_of(buying) }),
+    .Offer(stellar.xdr.LedgerKeyOffer { seller_id: seller, offer_id: RELIC }),
+  ]
+  let entries: Vec<stellar.xdr.LedgerEntry> = []
+  for key in keys { if t.ledger.read(key)? is .Some(entry) { entries.push(entry.clone()) } }
+  entries
+}
+
+/// What happens just before the ledger of the relic and in it. Someone who can pay with as much as
+/// they like wants everything that costs less, and a part of the relic.
+fn Town.near_relic(mut t: Town) -> Option<Scene> {
+  let by = issuer_of(t.assets[1])?
+  if t.ledger.header.ledger_seq + 1 < RELIC_LEDGER {
+    let root = t.id(0)
+    let body: stellar.xdr.OperationBody = if t.ledger.accounts.has(by) {
+      .Payment(stellar.xdr.PaymentOp { destination: t.muxed(by), asset: .Native, amount: 500 * COIN })
+    } else {
+      .CreateAccount(stellar.xdr.CreateAccountOp { destination: by, starting_balance: 500 * COIN })
+    }
+    return .Some(Scene { by: root, deeds: [Deed { by: root, body }] })
+  }
+  let dest_amount: i64 = 0
+  for offer in t.book(.Native, t.assets[1]) {
+    dest_amount = dest_amount.saturating_add(if offer.offer_id == RELIC { offer.amount / 2 } else { offer.amount })
+    if offer.offer_id != RELIC { continue }
+    let body: stellar.xdr.OperationBody = .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp {
+      send_asset: t.assets[1], send_max: std.i64.MAX, destination: t.muxed(t.id(0)), dest_asset: .Native, dest_amount, path: [],
+    })
+    return .Some(Scene { by, deeds: [Deed { by, body }] })
+  }
+  .None
+}
+
+/// Counts the ledgers after which somebody sponsors the relic.
+fn Town.watch_relic(mut t: Town) {
+  let .Some(at) = t.ledger.offers.find(RELIC) else { return }
+  if t.ledger.offers.rows[at].sponsor is .Some(_) { t.bump("ledgers with a sponsor of the relic") }
+}
+
+/// The entries in a file that holds one after the other.
+fn entries_of(raw: [u8]) -> Vec<stellar.xdr.LedgerEntry> fails { Problem } {
+  let entries: Vec<stellar.xdr.LedgerEntry> = []
+  let at: u64 = 0
+  try {
+    while at < raw.len() {
+      stellar.xdr.advance(raw, mut at, 4)?
+      entries.push(stellar.xdr.LedgerEntry.read(raw, mut at)?)
+    }
+  } catch { why => fail Problem { text: "a file of entries: $why" } }
+  entries
+}

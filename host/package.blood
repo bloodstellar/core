@@ -1,0 +1,14 @@
+Package {
+  name: "stellar.host"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.apply" },
+  ]
+  test_deps: [Dep { name: "stellar.buckets" }]
+  caps: []
+  test_caps: [.Fs]
+  ffi: Ffi {
+    symbols: ["stellar_host_*", "stellar_trial_*"]
+    common: Link { libs: ["stellar_host", "stellar_trial"], lib_dirs: ["native/target/release"] }
+  }
+}

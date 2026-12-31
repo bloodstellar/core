@@ -1,0 +1,64 @@
+namespace stellar.ledger
+
+/// Appends the rows of a decoded LedgerCloseMetaBatch to `out`. `scratch` holds
+/// the arguments of one call at a time.
+pub fn extract(batch: stellar.xdr.LedgerCloseMetaBatch, mut scratch: Vec<u8>, mut out: Vec<u8>) -> Totals fails { stellar.xdr.Error } {
+  let totals = Totals {}
+  for meta in batch.ledger_close_metas {
+    match meta {
+      .V0(ledger) => {
+        for tx in ledger.tx_processing {
+          extract_transaction(ledger.ledger_header.header, tx.result, tx.tx_apply_processing, mut totals, mut scratch, mut out)?
+        }
+      },
+      .V1(ledger) => {
+        for tx in ledger.tx_processing {
+          extract_transaction(ledger.ledger_header.header, tx.result, tx.tx_apply_processing, mut totals, mut scratch, mut out)?
+        }
+      },
+      .V2(ledger) => {
+        for tx in ledger.tx_processing {
+          extract_transaction(ledger.ledger_header.header, tx.result, tx.tx_apply_processing, mut totals, mut scratch, mut out)?
+        }
+      },
+    }
+  }
+  totals
+}
+
+fn extract_transaction(
+  header: stellar.xdr.LedgerHeader,
+  pair: stellar.xdr.TransactionResultPair,
+  meta: stellar.xdr.TransactionMeta,
+  mut totals: Totals,
+  mut scratch: Vec<u8>,
+  mut out: Vec<u8>,
+) fails { stellar.xdr.Error } {
+  totals.count(pair.result.result is .TxSuccess(_) | .TxFeeBumpInnerSuccess(_))
+  let events: [stellar.xdr.DiagnosticEvent] = match meta {
+    .V3(v3) => if v3.soroban_meta is .Some(soroban) { soroban.diagnostic_events.view_of() } else { return },
+    .V4(v4) => if v4.soroban_meta is .Some(_) { v4.diagnostic_events.view_of() } else { return },
+    _ => return,
+  }
+  for event in events {
+    let .V0(body) = event.event.body
+    if body.topics.len() != 3 { continue }
+    let .Symbol(label) = body.topics[0] else { continue }
+    let .Bytes(contract) = body.topics[1] else { continue }
+    let .Symbol(function) = body.topics[2] else { continue }
+    if !label.view_of().eq(b"fn_call") || contract.len() != 32 { continue }
+    scratch.clear()
+    body.data.write(mut scratch)?
+    totals.calls += 1
+    Row {
+      sequence: header.ledger_seq,
+      close_time: header.scp_value.close_time,
+      fee_charged: pair.result.fee_charged,
+      tx_hash: pair.transaction_hash,
+      contract,
+      function,
+      args: scratch,
+    }.write(mut out)
+    return
+  }
+}

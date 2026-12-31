@@ -1,0 +1,226 @@
+namespace stellar.xdr
+
+/// Why bytes are not valid XDR, or why a value cannot be written as XDR.
+@derive(Copy, Eq, Show)
+pub enum Error {
+  /// The bytes end in the middle of a value.
+  End
+  /// Bytes are left after the value.
+  Trailing
+  /// A list or a byte string is longer than its type allows.
+  Length
+  /// A flag is neither 0 nor 1.
+  Flag
+  /// A number names no member of its enum and no arm of its union.
+  Value
+  /// The bytes that fill a value up to a multiple of four are not zero.
+  Padding
+  /// A value holds too many levels of values of its own kind.
+  Depth
+}
+
+/// How many levels of its own kind a value may hold. The network allows fewer.
+pub const MAX_DEPTH: u64 = 500
+
+/// The largest length that XDR can express.
+pub const NO_LIMIT: u64 = 4_294_967_295
+
+/// The next `n` bytes. Moves `at` past them.
+@inline(always)
+pub fn take(src: [u8], mut at: u64, n: u64) -> [u8] from { src } fails { Error } {
+  let from = at
+  if n > src.len() - from { fail .End }
+  at = from + n
+  src[from..from + n]
+}
+
+/// Moves `at` past the next `n` bytes without looking at them.
+@inline(always)
+pub fn advance(src: [u8], mut at: u64, n: u64) fails { Error } {
+  if n > src.len() - at { fail .End }
+  at += n
+}
+
+@inline(always)
+pub fn load_i32(b: [u8], at: u64) -> i32 { std.bytes.load_i32_be(b, at) }
+
+@inline(always)
+pub fn load_u32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
+
+@inline(always)
+pub fn load_i64(b: [u8], at: u64) -> i64 { std.bytes.load_i64_be(b, at) }
+
+@inline(always)
+pub fn load_u64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_be(b, at) }
+
+@inline(always)
+pub fn load_bool(b: [u8], at: u64) -> bool fails { Error } {
+  let word = load_u32(b, at)
+  if word > 1 { fail .Flag }
+  word == 1
+}
+
+@inline(always)
+pub fn load_array4(b: [u8], at: u64) -> [u8; 4] {
+  let part = b[at..at + 4]
+  [part[0], part[1], part[2], part[3]]
+}
+
+@inline(always)
+pub fn load_array12(b: [u8], at: u64) -> [u8; 12] {
+  let part = b[at..at + 12]
+  [
+    part[0], part[1], part[2], part[3], part[4], part[5],
+    part[6], part[7], part[8], part[9], part[10], part[11],
+  ]
+}
+
+@inline(always)
+pub fn load_array16(b: [u8], at: u64) -> [u8; 16] {
+  std.simd.u8x16.to_array(std.simd.u8x16.load_slice(b, at))
+}
+
+@inline(always)
+pub fn load_array32(b: [u8], at: u64) -> [u8; 32] {
+  std.simd.u8x32.to_array(std.simd.u8x32.load_slice(b, at))
+}
+
+@inline(always)
+pub fn read_i32(src: [u8], mut at: u64) -> i32 fails { Error } {
+  let from = at
+  advance(src, mut at, 4)?
+  load_i32(src, from)
+}
+
+@inline(always)
+pub fn read_u32(src: [u8], mut at: u64) -> u32 fails { Error } {
+  let from = at
+  advance(src, mut at, 4)?
+  load_u32(src, from)
+}
+
+@inline(always)
+pub fn read_i64(src: [u8], mut at: u64) -> i64 fails { Error } {
+  let from = at
+  advance(src, mut at, 8)?
+  load_i64(src, from)
+}
+
+@inline(always)
+pub fn read_u64(src: [u8], mut at: u64) -> u64 fails { Error } {
+  let from = at
+  advance(src, mut at, 8)?
+  load_u64(src, from)
+}
+
+@inline(always)
+pub fn read_array4(src: [u8], mut at: u64) -> [u8; 4] fails { Error } {
+  let from = at
+  advance(src, mut at, 4)?
+  load_array4(src, from)
+}
+
+@inline(always)
+pub fn read_array12(src: [u8], mut at: u64) -> [u8; 12] fails { Error } {
+  let from = at
+  advance(src, mut at, 12)?
+  load_array12(src, from)
+}
+
+@inline(always)
+pub fn read_array16(src: [u8], mut at: u64) -> [u8; 16] fails { Error } {
+  let from = at
+  advance(src, mut at, 16)?
+  load_array16(src, from)
+}
+
+@inline(always)
+pub fn read_array32(src: [u8], mut at: u64) -> [u8; 32] fails { Error } {
+  let from = at
+  advance(src, mut at, 32)?
+  load_array32(src, from)
+}
+
+@inline(always)
+pub fn read_bool(src: [u8], mut at: u64) -> bool fails { Error } {
+  let word = read_u32(src, mut at)?
+  if word > 1 { fail .Flag }
+  word == 1
+}
+
+/// The length of a list whose items take at least `least` bytes each. A length
+/// that the remaining bytes cannot hold fails here, before memory is set aside.
+@inline(always)
+pub fn read_count(src: [u8], mut at: u64, most: u64, least: u64) -> u64 fails { Error } {
+  let n = read_u32(src, mut at)?.to_u64()
+  if n > most { fail .Length }
+  if n * least > src.len() - at { fail .End }
+  n
+}
+
+/// The content of a byte string, without its padding.
+@inline(always)
+pub fn take_bytes(src: [u8], mut at: u64, most: u64) -> [u8] from { src } fails { Error } {
+  let n = read_u32(src, mut at)?.to_u64()
+  if n > most { fail .Length }
+  let from = at
+  let whole = (n + 3) & ~3
+  advance(src, mut at, whole)?
+  for i in from + n..from + whole {
+    if src[i] != 0 { fail .Padding }
+  }
+  src[from..from + n]
+}
+
+pub fn read_bytes(src: [u8], mut at: u64, most: u64) -> Vec<u8> fails { Error } {
+  let content = take_bytes(src, mut at, most)?
+  let bytes = Vec.with_capacity_u8(content.len())
+  bytes.push_bytes(content)
+  bytes
+}
+
+@inline(always)
+pub fn skip_bytes(src: [u8], mut at: u64, most: u64) fails { Error } {
+  let n = read_u32(src, mut at)?.to_u64()
+  if n > most { fail .Length }
+  advance(src, mut at, (n + 3) & ~3)?
+}
+
+/// Moves past a list whose items take `size` bytes each.
+@inline(always)
+pub fn skip_items(src: [u8], mut at: u64, most: u64, size: u64) fails { Error } {
+  let n = read_u32(src, mut at)?.to_u64()
+  if n > most { fail .Length }
+  advance(src, mut at, n * size)?
+}
+
+@inline(always)
+pub fn put_i32(mut out: Vec<u8>, x: i32) { out.push_u32_be(x.to_u32()) }
+
+@inline(always)
+pub fn put_u32(mut out: Vec<u8>, x: u32) { out.push_u32_be(x) }
+
+@inline(always)
+pub fn put_i64(mut out: Vec<u8>, x: i64) { out.push_u64_be(x.to_u64()) }
+
+@inline(always)
+pub fn put_u64(mut out: Vec<u8>, x: u64) { out.push_u64_be(x) }
+
+@inline(always)
+pub fn put_bool(mut out: Vec<u8>, x: bool) { out.push_u32_be(if x { 1 } else { 0 }) }
+
+@inline(always)
+pub fn put_array(mut out: Vec<u8>, bytes: [u8]) { out.push_bytes(bytes) }
+
+@inline(always)
+pub fn put_count(mut out: Vec<u8>, n: u64, most: u64) fails { Error } {
+  if n > most { fail .Length }
+  out.push_u32_be(n.to_u32())
+}
+
+pub fn put_bytes(mut out: Vec<u8>, bytes: [u8], most: u64) fails { Error } {
+  let n = bytes.len()
+  put_count(mut out, n, most)?
+  out.push_bytes(bytes)
+  for _ in 0..(4 - n % 4) % 4 { out.push(0) }
+}

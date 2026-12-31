@@ -1,0 +1,434 @@
+namespace town
+
+/// All that people ask contracts for in one ledger, each only once.
+fn Town.errands(mut t: Town, mut turns: Map<stellar.xdr.PublicKey, i64>) -> Vec<stellar.xdr.TransactionEnvelope> needs { stellar.apply.Rehearsals } fails { Problem } {
+  let envelopes: Vec<stellar.xdr.TransactionEnvelope> = []
+  let dues: Map<stellar.xdr.PublicKey, i64> = Map.new()
+  if t.ledger.version() < 20 { return envelopes }
+  t.look_at_contracts()?
+  if t.first_errand()? is .Some(body) {
+    let by = t.id(0)
+    if (turns.get(by) ?? 0) == 0 {
+      turns.insert(by, 1)
+      if t.errand(by, body)? is .Some(envelope) && t.can_send(envelope, mut dues)? { envelopes.push(envelope) }
+    }
+  }
+  if t.sight.shops.is_empty() || t.chance(10) { return envelopes }
+  for _ in 0..1 + t.below(14) {
+    let by = t.resident()
+    if (turns.get(by) ?? 0) > 0 || t.is_poor(by) { continue }
+    turns.insert(by, 1)
+    let made = if t.chance(3) { t.full_letter(by)? } else { t.errand(by, t.some_errand(by))? }
+    if made is .Some(envelope) && t.can_send(envelope, mut dues)? { envelopes.push(envelope) }
+  }
+  envelopes
+}
+
+/// If whoever pays for a call can pay for all that they pay for in this ledger. The validators
+/// look at that before they agree on anything. What else they look at does not have to be right
+/// here, but then nothing else may use up the number of the transaction.
+fn Town.can_send(mut t: Town, envelope: stellar.xdr.TransactionEnvelope, mut dues: Map<stellar.xdr.PublicKey, i64>) -> bool fails { Problem } {
+  let tx = stellar.apply.Tx.of(t.network, envelope) catch { why => fail unwritable(why) }
+  let payer = tx.payer()
+  let .Some(at) = t.ledger.accounts.find(payer) else { return false }
+  let have = (try t.ledger.spendable(t.ledger.accounts.rows[at].value)).ok() ?? 0
+  let due = (dues.get(payer) ?? 0).saturating_add(tx.fee(t.ledger.version())).saturating_add(COIN)
+  if have < due { return false }
+  dues.insert(payer, due)
+  let refusal = t.ledger.refusal(tx, t.now) catch { why => fail broken(why) }
+  if refusal is .Some(_) { t.outcasts.push(tx.source()) }
+  true
+}
+
+fn Town.is_poor(mut t: Town, who: stellar.xdr.PublicKey) -> bool {
+  let .Some(at) = t.ledger.accounts.find(who) else { return true }
+  let free = (try t.ledger.spendable(t.ledger.accounts.rows[at].value)).ok() ?? 0
+  free < 20 * COIN && !t.chance(5)
+}
+
+fn invoke(function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> stellar.xdr.OperationBody {
+  .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: function.clone(), auth: auth.clone() })
+}
+
+fn call_of(visit: Visit) -> stellar.xdr.OperationBody {
+  invoke(.InvokeContract(stellar.xdr.InvokeContractArgs { contract_address: visit.contract, function_name: std.bytes.of_str(visit.name), args: visit.args.clone() }), [])
+}
+
+fn Town.salt(mut t: Town) -> [u8; 32] {
+  let salt: [u8; 32] = [0; 32]
+  for i in 0..32 { salt[i] = t.below(256).to_u8() }
+  salt
+}
+
+/// Makes a contract that runs `code`, for `by`.
+fn Town.creation(mut t: Town, by: stellar.xdr.PublicKey, move executable: stellar.xdr.ContractExecutable) -> stellar.xdr.OperationBody {
+  let salt = t.salt()
+  let preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address: .Account(by), salt })
+  if t.ledger.version() < 22 || t.chance(30) {
+    return invoke(.CreateContract(stellar.xdr.CreateContractArgs { contract_id_preimage: preimage, executable }), [])
+  }
+  let args: Vec<stellar.xdr.ScVal> = if t.chance(95) { [] } else { [.U32(1)] }
+  invoke(.CreateContractV2(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: preimage, executable, constructor_args: args }), [])
+}
+
+fn Town.upload(mut t: Town, kind: Craft) -> stellar.xdr.OperationBody {
+  let own = [file.code.clone() for file in t.files if file.kind == kind]
+  let n = t.below(own.len())
+  invoke(.UploadContractWasm(own[n].clone()), [])
+}
+
+/// A file that is just as large as files may be, or a byte larger, if that is not much.
+fn Town.tight_upload(mut t: Town) -> Option<stellar.xdr.OperationBody> {
+  let most = (try t.ledger.all_settings()).ok()?.code_size.to_u64()
+  let own = [file.code.clone() for file in t.files if file.kind == .Counter]
+  let code = own.try_pop()?
+  if most > 6_000 || most < code.len() + 10 { return .None }
+  // a section that means nothing, with its length in two bytes
+  let room = most + t.below(2) - code.len() - 3
+  code.push_bytes([0, (room % 128 + 128).to_u8(), (room / 128).to_u8(), 1, 'n'])
+  for _ in 2..room { code.push(0) }
+  .Some(invoke(.UploadContractWasm(code), []))
+}
+
+/// What has to be there before anyone can ask contracts for much: some contracts, and terms that
+/// let them do something.
+fn Town.first_errand(mut t: Town) -> Option<stellar.xdr.OperationBody> fails { Problem } {
+  let me = t.id(0)
+  for kind in [Craft.Scribe, Craft.Worker] {
+    if kind == .Worker && t.is_narrow()? { continue }
+    if t.shop(kind) is .Some(_) { continue }
+    for hash in t.sight.codes { if t.file_of(hash) == .Some(kind) { return .Some(t.creation(me, .Wasm(hash))) } }
+    return .Some(t.upload(kind))
+  }
+  let narrow = t.is_narrow()?
+  let due = if narrow { t.chance(50) } else { t.chance(if t.lawful { 80 } else { 5 }) }
+  if !due || (!t.proposals.is_empty() && !t.lawful) { return .None }
+  let changes = if narrow { t.wide_terms()? } else if t.chance(60) && t.lawful { t.edge_terms()? } else { t.other_terms()? }
+  t.proposal(changes)?
+}
+
+fn Town.some_errand(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.OperationBody {
+  if t.ledger.version() >= 28 && t.chance(15) { return t.lending(by) }
+  let roll = t.below(100)
+  if roll < 7 {
+    if t.chance(20) && t.tight_upload() is .Some(body) { return body }
+    return if t.chance(67) { t.upload(.Worker) } else { t.upload(.Counter) }
+  }
+  if roll < 16 && !t.sight.codes.is_empty() {
+    let n = t.below(t.sight.codes.len())
+    let code: [u8; 32] = if t.chance(97) { t.sight.codes[n] } else { [9; 32] }
+    return t.creation(by, .Wasm(code))
+  }
+  if roll < 24 {
+    let nameless: stellar.xdr.Asset = .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [0; 4], issuer: by })
+    let asset = if t.chance(4) { nameless } else { t.asset() }
+    if t.ledger.version() >= 22 && t.chance(30) {
+      return invoke(.CreateContractV2(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: .Asset(asset), executable: .StellarAsset, constructor_args: [] }), [])
+    }
+    return invoke(.CreateContract(stellar.xdr.CreateContractArgs { contract_id_preimage: .Asset(asset), executable: .StellarAsset }), [])
+  }
+  if roll < 50 { return call_of(t.visit_asset(by, .None)) }
+  if roll < 82 { if t.shop(.Worker) is .Some(shop) { return call_of(t.visit_worker(by, shop, 0)) } }
+  if roll < 86 { if t.shop(.Counter) is .Some(shop) { return call_of(Visit { contract: shop.address, name: if t.chance(90) { "increment" } else { "count" }, args: [] }) } }
+  if roll < 93 { return .ExtendFootprintTtl(stellar.xdr.ExtendFootprintTtlOp { ext: .V0, extend_to: t.while_long().to_u32() }) }
+  .RestoreFootprint(stellar.xdr.RestoreFootprintOp { ext: .V0 })
+}
+
+/// What a transaction asks for, and how much of its fee can come back.
+struct Order {
+  data: stellar.xdr.SorobanTransactionData
+  refundable: i64
+  auth: Vec<stellar.xdr.SorobanAuthorizationEntry> = []
+}
+
+fn nothing_asked() -> stellar.xdr.SorobanTransactionData {
+  let footprint = stellar.xdr.LedgerFootprint { read_only: [], read_write: [] }
+  stellar.xdr.SorobanTransactionData { ext: .V0, resources: stellar.xdr.SorobanResources { footprint, instructions: 0, disk_read_bytes: 0, write_bytes: 0 }, resource_fee: 0 }
+}
+
+/// Sends `by` off with something to do for contracts, if it can be tried at all.
+fn Town.errand(mut t: Town, by: stellar.xdr.PublicKey, body: stellar.xdr.OperationBody) -> Option<stellar.xdr.TransactionEnvelope> needs { stellar.apply.Rehearsals } fails { Problem } {
+  let .Some(terms) = t.ledger.terms() catch { why => fail broken(why) } else { return .None }
+  let version = t.ledger.version()
+  let seq_num = t.next_number(by).saturating_add(if t.chance(1) { 1 } else { 0 })
+  let other = if t.chance(8) { Option.Some(t.resident()) } else { Option<stellar.xdr.PublicKey>.None }
+  let source_account: Option<stellar.xdr.MuxedAccount> = if other is .Some(id) { .Some(t.muxed(id)) } else { .None }
+  let memo: stellar.xdr.Memo = if t.chance(6) { .Id(t.luck.next()) } else { .None }
+  let .PublicKeyTypeEd25519(ed25519) = by
+  let draft = stellar.xdr.Transaction {
+    source_account: if t.chance(4) { t.muxed(by) } else { .Ed25519(ed25519) },
+    fee: 100,
+    seq_num,
+    cond: t.conditions(seq_num),
+    memo,
+    operations: [stellar.xdr.Operation { source_account, body: body.clone() }],
+    ext: .V0,
+  }
+  let .Some(order) = t.order(terms, draft)? else { return .None }
+  if t.chance(12) { t.spoil(terms, mut order)? }
+  if t.asking && t.chance(10) { t.look_ahead(by, mut draft, mut order) }
+  if t.asking && t.chance(6) { t.go_deep(by, mut draft, mut order) }
+  // a call never goes together with anything else
+  if t.asking && t.chance(2) {
+    let company = if t.chance(50) { draft.operations[0].clone() } else { t.step(by, t.deed(by)) }
+    draft.operations.push(company)
+  }
+  if draft.operations[0].body is .InvokeHostFunction(op) { draft.operations[0].body = invoke(op.host_function, order.auth) }
+  let keys = t.signing(needs_of(draft), if draft.cond is .V2(cond) { cond.extra_signers.clone() } else { [] })
+  let Order { data, refundable, .. } = move order
+  let short = data.resource_fee
+  // what it costs depends on how long it is
+  let tx = stellar.xdr.Transaction { ext: .V1(data.clone()), ..draft }
+  let sent = t.signed_by(tx, keys)?
+  let measured = stellar.apply.Tx.of(t.network, .Tx(sent)) catch { why => fail unwritable(why) }
+  data.resource_fee = terms.fixed_fee(measured, version).saturating_add(refundable).saturating_add(short)
+  // a set in which someone asks for more than that, or for less than nothing, is none at all
+  let odd = t.asking && t.chance(5)
+  if odd { data.resource_fee = [0i64, -1, 1 << 50, (1 << 50) + 1][t.below(4)] }
+  let inclusion = t.ledger.header.base_fee.to_i64() * (1 + t.below(3).to_i64()) + t.below(50).to_i64()
+  if t.asking && t.chance(4) { inclusion = t.ledger.header.base_fee.to_i64() - t.below(2).to_i64() }
+  let fee = data.resource_fee.saturating_add(inclusion)
+  // someone else can pay for all of it
+  let is_guest = data.resource_fee > 0 && t.chance(6)
+  if is_guest { fee = if t.chance(50) { t.below(data.resource_fee.to_u64()).to_i64() } else { data.resource_fee - 1 + t.below(3).to_i64() } }
+  if t.asking && fee > std.u32.MAX.to_i64() { fee = 100 }
+  if fee < 0 || fee > std.u32.MAX.to_i64() { return .None }
+  let final = t.signed_by(stellar.xdr.Transaction { fee: fee.to_u32(), ext: .V1(data), ..tx }, keys)?
+  let slip = t.below(150)
+  if slip == 0 { let _ = final.signatures.try_pop() }
+  if slip == 1 && !final.signatures.is_empty() && final.signatures.len() < 20 { final.signatures.push(final.signatures[0].clone()) }
+  // only one of them has so much
+  if odd && t.chance(70) { return .Some(t.paid_by(t.id(0), final)?) }
+  .Some(if is_guest { t.bumped(final)? } else { t.maybe_bumped(final)? })
+}
+
+fn Town.signed_by(t: Town, tx: stellar.xdr.Transaction, keys: Vec<stellar.xdr.SignerKey>) -> stellar.xdr.TransactionV1Envelope fails { Problem } {
+  let hash = stellar.tx.hash(t.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] })) catch { why => fail unwritable(why) }
+  let signatures: Vec<stellar.xdr.DecoratedSignature> = []
+  for key in keys { if signatures.len() < 20 && t.signature(key, hash) is .Some(signature) { signatures.push(signature) } }
+  stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures }
+}
+
+/// Finds out what the transaction needs by trying it.
+fn Town.order(mut t: Town, terms: stellar.apply.Terms, draft: stellar.xdr.Transaction) -> Option<Order> needs { stellar.apply.Rehearsals } fails { Problem } {
+  let body = draft.operations[0].body.clone()
+  let .InvokeHostFunction(op) = body else { return .Some(t.upkeep(terms, body)?) }
+  let tried = match move t.attempt(terms, draft, .AnyCall)? {
+    .Good(tried) => tried,
+    .Failed { .. } => return .Some(t.guess(terms, op.host_function)?),
+    .Missing(_) | .Broken(_) => return .None,
+  }
+  let version = t.ledger.version()
+  let asked = if version < 22 { [stellar.tx.without_constructors(entry) for entry in tried.auth] } else { tried.auth.clone() }
+  let auth = [t.agreed(entry)? for entry in asked]
+  if auth.any({ entry => stellar.tx.asked(entry) is .Some(_) }) {
+    // checking the signatures is work too
+    let signed = draft.clone()
+    signed.operations[0].body = invoke(op.host_function, auth)
+    if t.attempt(terms, signed, .Given)? is .Good(again) { tried = again }
+  }
+  let resources = tried.resources.clone()
+  let most = terms.settings.compute.tx_max_instructions.to_u32()
+  if version < 23 {
+    // the call was tried by the rules of version 30, and older ones count more
+    resources.instructions = if t.chance(90) { most } else { std.num.min(resources.instructions.saturating_mul(2), most) }
+    resources.disk_read_bytes = t.bytes_under(resources.footprint)?
+  } else {
+    resources.instructions = std.num.min(t.about(resources.instructions, 200_000), most)
+  }
+  resources.disk_read_bytes = t.about(resources.disk_read_bytes, 300)
+  resources.write_bytes = t.about(resources.write_bytes, 300)
+  let ext: stellar.xdr.SorobanTransactionDataExt = if tried.restored.is_empty() { .V0 } else { .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: tried.restored.clone() }) }
+  let size = tried.value.len()
+  for event in tried.events { size += event.len() }
+  let refundable = tried.rent.saturating_add(terms.event_fee(size))
+  let roll = t.below(100)
+  refundable = if roll < 25 && version >= 23 { refundable } else if roll < 29 { refundable - 1 } else { refundable.saturating_add(refundable / 10 + t.below(100_000).to_i64()) }
+  .Some(Order { data: stellar.xdr.SorobanTransactionData { ext, resources, resource_fee: 0 }, refundable, auth })
+}
+
+/// A call that takes up just as much room as a transaction may have, or a little more, if that is
+/// not much.
+fn Town.full_letter(mut t: Town, by: stellar.xdr.PublicKey) -> Option<stellar.xdr.TransactionEnvelope> needs { stellar.apply.Rehearsals } fails { Problem } {
+  let .Some(shop) = t.shop(.Scribe) else { return .None }
+  let settings = t.ledger.all_settings() catch { why => fail broken(why) }
+  let most = settings.bandwidth.tx_max_size_bytes.to_u64() + 4 * t.below(2)
+  if most > settings.entry_size.to_u64() { return .None }
+  // written twice in the same way, first to see how long it is without the text
+  let luck = t.luck.clone()
+  let .Some(short) = t.errand(by, call_of(Visit { contract: shop.address, name: "write_down", args: [.Bytes([])] }))? else { return .None }
+  let size = (stellar.apply.Tx.of(t.network, short) catch { why => fail unwritable(why) }).size.to_u64()
+  if size > most { return .None }
+  t.luck = luck
+  t.errand(by, call_of(Visit { contract: shop.address, name: "write_down", args: [.Bytes(Vec.filled(most - size, 7))] }))?
+}
+
+/// Mostly a bit more than needed, at times exactly that, and now and then too little.
+fn Town.about(mut t: Town, needed: u32, more: u64) -> u32 {
+  let roll = t.below(100)
+  if roll < 35 { needed } else if roll < 38 { needed.saturating_sub(1) } else { needed.saturating_add(t.below(more).to_u32()) }
+}
+
+/// How many bytes all entries take up that a transaction may look at.
+fn Town.bytes_under(t: Town, footprint: stellar.xdr.LedgerFootprint) -> u32 fails { Problem } {
+  let sum: u64 = 0
+  try {
+    for keys in [footprint.read_only.view_of(), footprint.read_write.view_of()] {
+      for key in keys {
+        let .Some(entry) = t.ledger.read(key)? else { continue }
+        let bytes: Vec<u8> = []
+        stellar.xdr.LedgerEntry.write(entry, mut bytes)?
+        sum += bytes.len()
+      }
+    }
+  } catch { why => fail unwritable(why) }
+  sum.to_u32()
+}
+
+fn Town.attempt(mut t: Town, terms: stellar.apply.Terms, draft: stellar.xdr.Transaction, consent: stellar.apply.Consent) -> stellar.apply.Attempt needs { stellar.apply.Rehearsals } fails { Problem } {
+  let open = nothing_asked()
+  open.resources.instructions = terms.settings.compute.tx_max_instructions.to_u32()
+  let envelope = stellar.xdr.TransactionV1Envelope { tx: stellar.xdr.Transaction { ext: .V1(open), ..draft.clone() }, signatures: [] }
+  let tx = stellar.apply.Tx.of(t.network, .Tx(envelope)) catch { why => fail unwritable(why) }
+  t.ledger.rehearse(tx, t.now, consent) catch { why => fail broken(why) }
+}
+
+/// The permission, signed by whoever gives it if they are someone of the town.
+fn Town.agreed(mut t: Town, entry: stellar.xdr.SorobanAuthorizationEntry) -> stellar.xdr.SorobanAuthorizationEntry fails { Problem } {
+  let .Some(who) = stellar.tx.asked(entry) else { return entry.clone() }
+  let .Account(id) = who else { return entry.clone() }
+  let .Some(n) = t.number_of(id) else { return entry.clone() }
+  let modern = t.ledger.version() >= 27
+  let helpers = if modern && t.chance(20) { [t.below(PEOPLE) for _ in 0..1 + t.below(3)] } else { Vec<u64>.new() }
+  let own = if !helpers.is_empty() {
+    stellar.tx.delegated(entry, [stellar.xdr.ScAddress.Account(t.id(helper)) for helper in helpers])
+  } else if modern && t.chance(40) {
+    stellar.tx.with_address(entry)
+  } else { entry.clone() }
+  let next = t.ledger.header.ledger_seq + 1
+  let roll = t.below(100)
+  let until = if roll < 90 { next + t.below(100).to_u32() } else if roll < 95 { next } else if roll < 98 { next - 1 } else { next + 5_000_000 }
+  let hash = stellar.tx.permission_hash(t.network, own, until) catch { why => fail unwritable(why) }
+  let signer = if t.chance(98) { n } else { (n + 1) % PEOPLE }
+  let signed = stellar.tx.permitted(own, until, t.people[signer].key.vouch(hash))
+  let delegates = stellar.tx.delegates_of(own)
+  for i in 0..delegates.len() {
+    if delegates[i] is .Account(id) && t.number_of(id) is .Some(helper) && t.chance(97) { signed = stellar.tx.countersigned(signed, i, t.people[helper].key.vouch(hash)) }
+  }
+  signed
+}
+
+/// What a call could need that failed when it was tried.
+fn Town.guess(mut t: Town, terms: stellar.apply.Terms, function: stellar.xdr.HostFunction) -> Order fails { Problem } {
+  let data = nothing_asked()
+  if function is .InvokeContract(call) && call.contract_address is .Contract(id) {
+    data.resources.footprint.read_only.push(.ContractData(stellar.xdr.LedgerKeyContractData { contract: call.contract_address, key: .LedgerKeyContractInstance, durability: .Persistent }))
+    for shop in t.sight.shops {
+      if shop.id == id && shop.code is .Some(hash) { data.resources.footprint.read_only.push(.ContractCode(stellar.xdr.LedgerKeyContractCode { hash })) }
+    }
+    // most of what such a call could look at is something else that the contract keeps
+    for key in t.sight.kept {
+      if data.resources.footprint.read_only.len() > 5 || !t.chance(30) { continue }
+      if key is .ContractData(k) && k.contract is .Contract(own) && own == id && !(k.key is .LedgerKeyContractInstance) { data.resources.footprint.read_only.push(key.clone()) }
+    }
+  }
+  data.resources.instructions = (terms.settings.compute.tx_max_instructions / 2).to_u32()
+  data.resources.disk_read_bytes = t.bytes_under(data.resources.footprint)? + 1_000
+  data.resources.write_bytes = 1_000
+  Order { data, refundable: t.below(1_000_000).to_i64() }
+}
+
+/// What it takes to pay for some things for longer, or to take them back.
+fn Town.upkeep(mut t: Town, terms: stellar.apply.Terms, body: stellar.xdr.OperationBody) -> Order fails { Problem } {
+  let chosen: Vec<stellar.xdr.LedgerKey> = []
+  let places: Vec<u64> = []
+  let restores = body is .RestoreFootprint(_)
+  for _ in 0..1 + t.below(6) {
+    if t.sight.kept.is_empty() { break }
+    let place = t.below(t.sight.kept.len())
+    let key = t.sight.kept[place].clone()
+    let fleeting = key is .ContractData(k) && k.durability == .Temporary
+    if places.contains(place) || (restores && fleeting && !t.chance(1)) { continue }
+    // mostly what somebody has to take back
+    if restores && !t.is_unpaid(key)? && t.chance(85) { continue }
+    if !restores && t.is_unpaid(key)? && t.chance(85) { continue }
+    places.push(place)
+    chosen.push(key)
+  }
+  let data = nothing_asked()
+  if restores { data.resources.footprint.read_write = chosen } else { data.resources.footprint.read_only = chosen }
+  match t.ledger.try_upkeep(body, data.resources.footprint) catch { why => fail broken(why) } {
+    .Fine { resources, rent } => {
+      if t.chance(80) { data.resources = resources.clone() } else {
+        data.resources.disk_read_bytes = resources.disk_read_bytes
+        data.resources.write_bytes = resources.write_bytes
+      }
+      data.resources.disk_read_bytes = t.about(data.resources.disk_read_bytes, 300)
+      data.resources.write_bytes = t.about(data.resources.write_bytes, 300)
+      let refundable = if t.chance(30) { rent } else if t.chance(4) { rent - 1 } else { rent.saturating_add(rent / 10 + t.below(50_000).to_i64()) }
+      Order { data, refundable }
+    },
+    .Refused(_) => {
+      let bytes = t.bytes_under(data.resources.footprint)?
+      data.resources.disk_read_bytes = bytes + 2_000
+      data.resources.write_bytes = if restores { bytes + 2_000 } else { 0 }
+      Order { data, refundable: t.below(3_000_000).to_i64() }
+    },
+  }
+}
+
+fn Town.is_unpaid(t: Town, key: stellar.xdr.LedgerKey) -> bool fails { Problem } {
+  let name = stellar.apply.piece_name(key) catch { why => fail unwritable(why) }
+  t.ledger.lasts_until(name) <= t.ledger.header.ledger_seq
+}
+
+/// Asks for something else than the transaction needs.
+fn Town.spoil(mut t: Town, terms: stellar.apply.Terms, mut order: Order) fails { Problem } {
+  let r = order.data.resources.clone()
+  let (reads, writes) = (r.footprint.read_only.len(), r.footprint.read_write.len())
+  let any_read = t.below(reads)
+  let any_write = t.below(writes)
+  let storage = terms.settings.storage
+  match t.below(24) {
+    0 | 1 => { r.instructions = r.instructions / (2 + t.below(8).to_u32()) },
+    2 => { r.disk_read_bytes = r.disk_read_bytes / 2 },
+    3 | 4 => { r.write_bytes = r.write_bytes / 2 },
+    5 => if reads > 0 { let _ = r.footprint.read_only.remove(any_read) catch { std.NotFound => fail Problem { text: "nothing to leave out" } } },
+    6 => if writes > 0 { let _ = r.footprint.read_write.remove(any_write) catch { std.NotFound => fail Problem { text: "nothing to leave out" } } },
+    7 => if writes > 0 {
+      let key = r.footprint.read_write.remove(any_write) catch { std.NotFound => fail Problem { text: "nothing to move" } }
+      r.footprint.read_only.push(key)
+    },
+    8 => if reads > 0 {
+      let key = r.footprint.read_only.remove(any_read) catch { std.NotFound => fail Problem { text: "nothing to move" } }
+      r.footprint.read_write.push(key)
+    },
+    9 => if !t.sight.kept.is_empty() { r.footprint.read_only.push(t.sight.kept[t.below(t.sight.kept.len())].clone()) },
+    10 | 11 => { order.refundable = order.refundable / 3 },
+    12 => { order.data.resource_fee = - 1 - t.below(1_000_000).to_i64() },
+    13 => { r.instructions = (terms.settings.compute.tx_max_instructions + 1).to_u32() },
+    14 => { order.data.ext = if order.data.ext is .V0 && t.ledger.version() >= 23 { .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: [t.below(writes + 1).to_u32()] }) } else { .V0 } },
+    15 => { let _ = order.auth.try_pop() },
+    16 | 17 | 18 => {
+      let key = t.odd_key(t.resident())
+      if t.chance(50) { r.footprint.read_only.push(key) } else { r.footprint.read_write.push(key) }
+    },
+    19 => { r.disk_read_bytes = storage.tx_max_disk_read_bytes + t.below(2).to_u32() },
+    20 => { r.write_bytes = storage.tx_max_write_bytes + t.below(2).to_u32() },
+    21 => {
+      // what the name of something in a contract takes up without the text in it
+      let room = terms.settings.key_size.to_u64() - 56 + 4 * t.below(2)
+      if !t.sight.shops.is_empty() {
+        let contract = t.sight.shops[t.below(t.sight.shops.len())].address
+        r.footprint.read_only.push(.ContractData(stellar.xdr.LedgerKeyContractData { contract, key: .Bytes(Vec.filled(room, 1)), durability: .Persistent }))
+      }
+    },
+    22 => if t.ledger.version() >= 23 {
+      let last = writes.to_u32()
+      let chosen: Vec<u32> = [t.below(writes + 1).to_u32(), t.below(writes + 1).to_u32()]
+      order.data.ext = .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: if t.chance(70) { chosen } else { [last] } })
+    },
+    _ => { r.instructions = terms.settings.compute.tx_max_instructions.to_u32() },
+  }
+  order.data.resources = r
+}

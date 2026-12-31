@@ -1,0 +1,54 @@
+namespace stellar.state
+
+const DIR: str = "archive/testdata"
+
+fn ttl(key_byte: u8, until: u32) -> stellar.xdr.LedgerEntry {
+  stellar.xdr.LedgerEntry {
+    last_modified_ledger_seq: 1,
+    data: .Ttl(stellar.xdr.TtlEntry { key_hash: [key_byte; 32], live_until_ledger_seq: until }),
+    ext: .V0,
+  }
+}
+
+fn ttl_key(key_byte: u8) -> Vec<u8> {
+  key_bytes(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: [key_byte; 32] })) ?? []
+}
+
+/// A record-marked bucket of the given entries.
+fn bucket(entries: Vec<stellar.xdr.BucketEntry>) -> Vec<u8> {
+  let out = Vec.new<u8>()
+  for entry in entries {
+    let body = Vec.new<u8>()
+    stellar.xdr.BucketEntry.write(entry, mut body) ?? ()
+    out.push_u32_be(body.len().to_u32() | 0x8000_0000)
+    out.push_bytes(body.view_of())
+  }
+  out
+}
+
+test "merging buckets keeps the newest entry and honours tombstones" {
+  // older bucket: two live ttl entries; newer bucket: delete #2, raise #1
+  let older = bucket([.Liveentry(ttl(1, 100)), .Liveentry(ttl(2, 200))])
+  let newer = bucket([.Deadentry(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: [2; 32] })), .Initentry(ttl(1, 999))])
+
+  let s = State.new()
+  // newest first
+  s.absorb(newer.view_of())?
+  s.absorb(older.view_of())?
+
+  assert s.live_count() == 1
+  let .Some(entry) = s.get(ttl_key(1)) else { assert false; return }
+  let .Ttl(kept) = entry.data else { assert false; return }
+  assert kept.live_until_ledger_seq == 999
+  assert s.get(ttl_key(2)) is .None
+}
+
+test "a real genesis bucket builds state" {
+  provide { std.sys.SystemFs } {
+    let raw = stellar.archive.gunzip(std.sys.Fs.read("$DIR/bucket-bff0722cb3e89655d3b71c3b517a3bc4b20456298e50073745342f28f6f68b7c.xdr.gz")?, 1 << 20)?
+    let s = State.new()
+    s.absorb(raw.view_of())?
+    assert s.live_count() == 2
+    assert s.decided() == 2
+  }
+}

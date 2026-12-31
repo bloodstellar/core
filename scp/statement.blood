@@ -1,0 +1,133 @@
+namespace stellar.scp
+
+/// Same value, and `a` is not after `b`.
+fn is_covered(a: stellar.xdr.ScpBallot, b: stellar.xdr.ScpBallot) -> bool {
+  a.counter <= b.counter && a.value == b.value
+}
+
+/// Another value, and `a` is not after `b`.
+fn is_aborted(a: stellar.xdr.ScpBallot, b: stellar.xdr.ScpBallot) -> bool {
+  a <= b && a.value != b.value
+}
+
+fn ballot(counter: u32, value: Vec<u8>) -> stellar.xdr.ScpBallot {
+  stellar.xdr.ScpBallot { counter, value: value.clone() }
+}
+
+/// The hash of the quorum set that a node used for a statement.
+pub fn quorum_set_hash(pledges: stellar.xdr.ScpStatementPledges) -> [u8; 32] {
+  match pledges {
+    .Prepare(p) => p.quorum_set_hash,
+    .Confirm(c) => c.quorum_set_hash,
+    .Externalize(e) => e.commit_quorum_set_hash,
+    .Nominate(n) => n.quorum_set_hash,
+  }
+}
+
+/// The value that a ballot statement stands for.
+pub fn working_value(pledges: stellar.xdr.ScpStatementPledges) -> Option<view Vec<u8>> {
+  match pledges {
+    .Prepare(p) => .Some(p.ballot.value),
+    .Confirm(c) => .Some(c.ballot.value),
+    .Externalize(e) => .Some(e.commit.value),
+    .Nominate(_) => .None,
+  }
+}
+
+/// The counter up to which a ballot statement goes.
+fn working_counter(pledges: stellar.xdr.ScpStatementPledges) -> u32 {
+  match pledges {
+    .Prepare(p) => p.ballot.counter,
+    .Confirm(c) => c.ballot.counter,
+    .Externalize(_) => std.u32.MAX,
+    .Nominate(_) => 0,
+  }
+}
+
+/// Whether a statement says more than an earlier one of the same node, which may
+/// arrive later. Nominations and ballots do not compare.
+pub fn is_newer(old: stellar.xdr.ScpStatementPledges, new: stellar.xdr.ScpStatementPledges) -> bool {
+  match (old, new) {
+    (.Prepare(a), .Prepare(b)) => {
+      let order = a.ballot.cmp(b.ballot)
+        .then_with() { a.prepared.cmp(b.prepared) }
+        .then_with() { a.prepared_prime.cmp(b.prepared_prime) }
+        .then_with() { a.n_h.cmp(b.n_h) }
+      order is .Less
+    },
+    (.Confirm(a), .Confirm(b)) => {
+      let order = a.ballot.cmp(b.ballot)
+        .then_with() { a.n_prepared.cmp(b.n_prepared) }
+        .then_with() { a.n_h.cmp(b.n_h) }
+      order is .Less
+    },
+    (.Prepare(_), .Confirm(_) | .Externalize(_)) => true,
+    (.Confirm(_), .Externalize(_)) => true,
+    (.Nominate(a), .Nominate(b)) => {
+      let grows = a.votes.len() < b.votes.len() || a.accepted.len() < b.accepted.len()
+      grows && is_part(a.votes, b.votes) && is_part(a.accepted, b.accepted)
+    },
+    _ => false,
+  }
+}
+
+/// Whether every item of one sorted list is in another one.
+fn is_part(part: Vec<Vec<u8>>, whole: Vec<Vec<u8>>) -> bool {
+  let at: u64 = 0
+  for item in part {
+    while at < whole.len() && whole[at] < item { at += 1 }
+    if at == whole.len() || whole[at] != item { return false }
+    at += 1
+  }
+  true
+}
+
+/// Whether the numbers inside a ballot statement fit together. `own` allows the
+/// ballot that a node starts with before it has one.
+fn is_well_formed(pledges: stellar.xdr.ScpStatementPledges, own: bool) -> bool {
+  match pledges {
+    .Prepare(p) => {
+      let ordered = match (p.prepared_prime, p.prepared) {
+        (.Some(prime), .Some(prepared)) => is_aborted(prime, prepared),
+        _ => true,
+      }
+      let highest = if p.prepared is .Some(prepared) { prepared.counter } else { 0 }
+      (own || p.ballot.counter > 0) && ordered && p.n_h <= highest
+        && (p.n_c == 0 || (p.n_c <= p.n_h && p.n_h <= p.ballot.counter))
+    },
+    .Confirm(c) => c.ballot.counter > 0 && c.n_h <= c.ballot.counter && c.n_commit <= c.n_h,
+    .Externalize(e) => e.commit.counter > 0 && e.n_h >= e.commit.counter,
+    .Nominate(n) => n.votes.len() + n.accepted.len() > 0 && is_ascending(n.votes) && is_ascending(n.accepted),
+  }
+}
+
+fn is_ascending(items: Vec<Vec<u8>>) -> bool {
+  for i in 1..items.len() {
+    if items[i - 1] >= items[i] { return false }
+  }
+  true
+}
+
+/// Puts an item into a sorted list and tells whether it was missing.
+fn add<T: std.Ord>(mut sorted: Vec<T>, move item: T) -> bool {
+  let at = sorted.count { other => other < item }
+  if at < sorted.len() && !(item < sorted[at]) { return false }
+  sorted.insert(at, item) ?? ()
+  true
+}
+
+/// Where the message of a node is in a list sorted by node.
+fn place(latest: Vec<stellar.xdr.ScpEnvelope>, node: stellar.xdr.PublicKey) -> Option<u64> {
+  latest.find_index { envelope => envelope.statement.node_id == node }
+}
+
+/// Keeps a message as the latest one of its node.
+fn record(mut latest: Vec<stellar.xdr.ScpEnvelope>, move envelope: stellar.xdr.ScpEnvelope) {
+  let node = envelope.statement.node_id
+  let at = latest.count { other => other.statement.node_id < node }
+  if at < latest.len() && latest[at].statement.node_id == node {
+    latest[at] = envelope
+  } else {
+    latest.insert(at, envelope) ?? ()
+  }
+}

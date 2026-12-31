@@ -1,0 +1,288 @@
+namespace stellar.scp
+
+/// The node that runs the protocol.
+pub struct Local {
+  pub id: stellar.xdr.PublicKey
+  /// Whether it takes part in the votes. Otherwise it only follows them.
+  pub validator: bool
+  pub set: stellar.xdr.ScpQuorumSet
+  pub set_hash: [u8; 32]
+}
+
+pub fn Local.new(id: stellar.xdr.PublicKey, validator: bool, move set: stellar.xdr.ScpQuorumSet) -> Local fails { Fault } {
+  if !is_sane(set, false) { fail .QuorumSet }
+  normalize(mut set, .None)
+  let set_hash = try { hash(set)? } catch { _ => fail .QuorumSet }
+  Local { id, validator, set, set_hash }
+}
+
+/// Why the protocol has to stop. The slot must not be used after one of these:
+/// going on could mean to vote against an own earlier vote.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+  /// The quorum set of the node cannot be used.
+  QuorumSet
+  /// Only a validator may nominate.
+  NoValidator
+  /// Nominating needs the value of the slot before.
+  NoPreviousValue
+  /// No node of the quorum set ever leads a round.
+  NoLeader
+  /// Only a slot without a state can be restored, from messages of its own node.
+  Restore
+  /// The driver refuses a statement of the node itself, though it accepted the
+  /// values in it before.
+  OwnStatement
+  /// A quorum decided on a value that the driver refuses or cannot check.
+  Decision
+  /// One message led to too many steps.
+  Steps
+  /// The state contradicts itself. Happens only if nodes that the quorum set
+  /// relies on do not follow the protocol.
+  Contradiction
+}
+
+/// How far another node is, seen from this one.
+@derive(Copy, Eq, Show)
+pub enum Standing {
+  Agrees
+  /// It says less than this node did.
+  Behind
+  /// It accepted something else than this node did.
+  Disagrees
+  /// Nothing came from it, though there was time enough.
+  Missing
+  /// Too early to tell.
+  Unknown
+}
+
+// after how many rounds a silent node counts as missing
+const PATIENCE: u32 = 2
+
+/// One decision of the network: the value that it puts at this place.
+@derive(Eq, Hash)
+pub struct Slot {
+  pub index: u64
+  // false once a value could not be checked, and always for a node without a vote
+  validated: bool
+  heard_from_blocking: bool
+  nomination: Nomination
+  ballots: Ballots
+}
+
+pub fn Slot.new(index: u64, me: Local) -> Slot {
+  Slot {
+    index,
+    validated: me.validator,
+    heard_from_blocking: false,
+    nomination: Nomination.new(),
+    ballots: Ballots.new(),
+  }
+}
+
+/// Takes in the message of a node, whose signature has been checked. Tells
+/// whether it was new and made sense; only then it is worth passing on.
+pub fn Slot.receive<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) -> bool fails { Fault } {
+  slot.process(me, mut d, envelope, false)?
+}
+
+fn Slot.process<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+  own: bool,
+) -> bool fails { Fault } {
+  let first = slot.latest(envelope.statement.node_id) is .None
+  let taken = if envelope.statement.pledges is .Nominate(_) {
+    slot.process_nomination(me, mut d, envelope)?
+  } else {
+    slot.process_ballot(me, mut d, envelope, own)?
+  }
+  if taken && first { slot.note_blocking(me) }
+  taken
+}
+
+fn Slot.note_blocking(mut slot: Slot, me: Local) {
+  if slot.heard_from_blocking { return }
+  let nodes = members(me.set).filter { node => slot.latest(node) is .Some(_) }
+  nodes.sort()
+  slot.heard_from_blocking = is_blocking(me.set, nodes)
+}
+
+/// A clock of this slot ran out.
+pub fn Slot.run_out<D: Driver>(mut slot: Slot, me: Local, mut d: D, timer: Timer) fails { Fault } {
+  match timer {
+    .Nomination => {
+      let value = slot.nomination.proposal.clone()
+      let previous = slot.nomination.previous.clone()
+      let _ = slot.next_round(me, mut d, value, previous, true)?
+    },
+    .Ballot => {
+      slot.ballots.timeouts += 1
+      let _ = slot.abandon(me, mut d, .None)?
+    },
+  }
+}
+
+/// Goes back to where the node was when it sent this message, before it sends or
+/// receives anything else. The last nomination and the last ballot statement
+/// together bring back all that the others have seen.
+pub fn Slot.restore<D: Driver>(
+  mut slot: Slot,
+  me: Local,
+  mut d: D,
+  move envelope: stellar.xdr.ScpEnvelope,
+) fails { Fault } {
+  if envelope.statement.node_id != me.id || envelope.statement.slot_index != slot.index { fail .Restore }
+  let first = slot.latest(me.id) is .None
+  if envelope.statement.pledges is .Nominate(_) {
+    slot.restore_nomination(envelope)?
+  } else {
+    slot.restore_ballot(mut d, envelope)?
+  }
+  if first { slot.note_blocking(me) }
+}
+
+/// Whether the node could check every value of this slot. If not, it does not
+/// send anything.
+pub fn Slot.is_validated(slot: Slot) -> bool { slot.validated }
+
+/// Whether enough nodes spoke that the network cannot decide without them.
+pub fn Slot.has_heard_from_blocking(slot: Slot) -> bool { slot.heard_from_blocking }
+
+/// The value that the network decided on.
+pub fn Slot.decision(slot: Slot) -> Option<view Vec<u8>> {
+  if !(slot.ballots.phase is .Externalize) { return .None }
+  match slot.ballots.commit {
+    .Some(commit) => .Some(commit.value),
+    .None => .None,
+  }
+}
+
+/// The last message of a node, its ballot statement if there is one.
+pub fn Slot.latest(slot: Slot, node: stellar.xdr.PublicKey) -> Option<view stellar.xdr.ScpEnvelope> {
+  if place(slot.ballots.latest, node) is .Some(at) { return .Some(slot.ballots.latest[at]) }
+  if place(slot.nomination.latest, node) is .Some(at) { return .Some(slot.nomination.latest[at]) }
+  .None
+}
+
+/// The last message of every node, nominations first. Those of this node are
+/// left out while it may not send them, unless `all` is set.
+pub fn Slot.messages(slot: Slot, me: Local, all: bool) -> Vec<stellar.xdr.ScpEnvelope> {
+  let found: Vec<stellar.xdr.ScpEnvelope> = []
+  for envelope in slot.nomination.latest {
+    if all || slot.validated || envelope.statement.node_id != me.id { found.push(envelope.clone()) }
+  }
+  for envelope in slot.ballots.latest {
+    if all || slot.validated || envelope.statement.node_id != me.id { found.push(envelope.clone()) }
+  }
+  found
+}
+
+/// What the node sent last, for others that may have missed it.
+pub fn Slot.sent(slot: Slot) -> Vec<stellar.xdr.ScpEnvelope> {
+  let found: Vec<stellar.xdr.ScpEnvelope> = []
+  if !slot.validated { return found }
+  if slot.nomination.sent is .Some(envelope) { found.push(envelope.clone()) }
+  if slot.ballots.sent is .Some(envelope) { found.push(envelope.clone()) }
+  found
+}
+
+/// The messages that show another node why the network decided as it did. Empty
+/// before the decision.
+pub fn Slot.proof(slot: Slot, me: Local) -> Vec<stellar.xdr.ScpEnvelope> {
+  let found: Vec<stellar.xdr.ScpEnvelope> = []
+  let .Some(decision) = slot.decision() else { return found }
+  for envelope in slot.ballots.latest {
+    let shown = if envelope.statement.node_id == me.id {
+      slot.validated
+    } else {
+      working_value(envelope.statement.pledges) is .Some(value) && value == decision
+    }
+    if shown { found.push(envelope.clone()) }
+  }
+  found
+}
+
+/// Where a node stands. `moved_on` says that this node already works on a later
+/// slot.
+pub fn Slot.standing(slot: Slot, me: Local, node: stellar.xdr.PublicKey, moved_on: bool) -> Standing {
+  if node == me.id { return .Agrees }
+  let standing = slot.ballot_standing(node, moved_on)
+  if standing is .Unknown { slot.nomination_standing(node, moved_on) } else { standing }
+}
+
+fn Slot.envelope<D: Driver>(
+  slot: Slot,
+  me: Local,
+  d: D,
+  move pledges: stellar.xdr.ScpStatementPledges,
+) -> stellar.xdr.ScpEnvelope {
+  let statement = stellar.xdr.ScpStatement { node_id: me.id, slot_index: slot.index, pledges }
+  let signature = d.sign(statement)
+  stellar.xdr.ScpEnvelope { statement, signature }
+}
+
+/// Whether the node may accept a statement: so many others accepted it that its
+/// opposite cannot win, or a quorum voted for it.
+fn accepts<D: Driver>(
+  me: Local,
+  d: D,
+  latest: Vec<stellar.xdr.ScpEnvelope>,
+  voted: stellar.xdr.ScpStatementPledges -> bool,
+  accepted: stellar.xdr.ScpStatementPledges -> bool,
+) -> bool {
+  is_blocking(me.set, senders(latest, accepted))
+    || ratifies(me, d, latest, { pledges => accepted(pledges) || voted(pledges) })
+}
+
+/// Whether the nodes that voted for a statement hold a quorum: a group with a
+/// slice of this node and a slice of each of its own members.
+fn ratifies<D: Driver>(
+  me: Local,
+  d: D,
+  latest: Vec<stellar.xdr.ScpEnvelope>,
+  voted: stellar.xdr.ScpStatementPledges -> bool,
+) -> bool {
+  let nodes = senders(latest, voted)
+  while has_slice(me.set, nodes) {
+    let kept: Vec<stellar.xdr.PublicKey> = []
+    for envelope in latest {
+      let node = envelope.statement.node_id
+      if contains(nodes, node) && has_own_slice(me, d, envelope.statement.pledges, nodes) { kept.push(node) }
+    }
+    if kept.len() == nodes.len() { return true }
+    nodes = kept
+  }
+  false
+}
+
+fn senders(
+  latest: Vec<stellar.xdr.ScpEnvelope>,
+  said: stellar.xdr.ScpStatementPledges -> bool,
+) -> Vec<stellar.xdr.PublicKey> {
+  let nodes: Vec<stellar.xdr.PublicKey> = []
+  for envelope in latest {
+    if said(envelope.statement.pledges) { nodes.push(envelope.statement.node_id) }
+  }
+  nodes
+}
+
+fn has_own_slice<D: Driver>(
+  me: Local,
+  d: D,
+  pledges: stellar.xdr.ScpStatementPledges,
+  nodes: Vec<stellar.xdr.PublicKey>,
+) -> bool {
+  // a node that is done does not depend on others any more
+  if pledges is .Externalize(_) { return true }
+  let hash = quorum_set_hash(pledges)
+  if hash == me.set_hash { return has_slice(me.set, nodes) }
+  d.quorum_set(hash) is .Some(set) && has_slice(set, nodes)
+}

@@ -1,0 +1,58 @@
+namespace rpc
+
+// about a megabyte each
+const MOST_OPEN: u64 = 8
+
+// the largest page, before the first item that would make it larger
+const MOST_PAGE_BYTES: u64 = 67_108_864
+
+/// What one core works with.
+struct Desk {
+  reader: Reader
+  /// The ledgers it used last, the newest use at the end.
+  ledgers: Vec<Ledger>
+}
+
+fn Desk.new(directory: str) -> Desk { Desk { reader: Reader.new(directory), ledgers: [] } }
+
+fn Desk.open(mut desk: Desk, sequence: u32) -> view Ledger from { desk } needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let known = desk.ledgers.find_index({ ledger => ledger.sequence == sequence })
+  if known is .Some(i) {
+    let ledger = desk.ledgers.remove(i) ?? fail unreadable(sequence)
+    desk.ledgers.push(move ledger)
+  } else {
+    let raw: Vec<u8> = []
+    if desk.ledgers.len() == MOST_OPEN {
+      let old = desk.ledgers.remove(0) ?? fail unreadable(sequence)
+      raw = old.raw
+    }
+    try {
+      let ledger = desk.reader.open(sequence, move raw)?
+      desk.ledgers.push(move ledger)
+    } catch {
+      problem => {
+        std.sys.Stdio.eprintln(problem.text)
+        fail unreadable(sequence)
+      }
+    }
+  }
+  desk.ledgers[desk.ledgers.len() - 1]
+}
+
+fn unreadable(sequence: u32) -> Refusal {
+  Refusal { code: INTERNAL_ERROR, message: "ledger $sequence cannot be read" }
+}
+
+/// How many bytes of XDR a page holds as text.
+@derive(Copy)
+struct Budget {
+  used: u64 = 0
+}
+
+/// Counts an item if the page has room for it. The first one always fits, so a
+/// client that asks for page after page always gets on.
+fn Budget.fits(mut budget: Budget, bytes: u64) -> bool {
+  if budget.used > 0 && budget.used + bytes > MOST_PAGE_BYTES { return false }
+  budget.used += bytes
+  true
+}

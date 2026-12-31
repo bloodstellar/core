@@ -1,0 +1,101 @@
+namespace stellar.apply
+
+pub const MOST: i64 = 9223372036854775807
+const MOST_U64: u64 = 18446744073709551615
+const MOST_BITS: u64 = 0x7fffffffffffffff
+
+/// Two amounts multiplied, in 128 bits. Amounts are never negative here.
+@derive(Copy, Eq, Ord)
+pub struct Big {
+  pub hi: u64
+  pub lo: u64
+}
+
+pub fn times(a: i64, b: i64) -> Big {
+  let wide = std.u64.mul_wide(a.to_u64(), b.to_u64())
+  Big { hi: wide.hi, lo: wide.lo }
+}
+
+pub fn Big.plus(a: Big, b: Big) -> Big {
+  let lo = a.lo.wrapping_add(b.lo)
+  let carry: u64 = if lo < a.lo { 1 } else { 0 }
+  Big { hi: a.hi + b.hi + carry, lo }
+}
+
+pub fn Big.minus(a: Big, b: Big) -> Big {
+  let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+  Big { hi: a.hi - b.hi - borrow, lo: a.lo.wrapping_sub(b.lo) }
+}
+
+pub fn Big.least(a: Big, b: Big) -> Big { if b < a { b } else { a } }
+
+fn Big.scaled(a: Big, by: u64) -> Big {
+  let low = std.u64.mul_wide(a.lo, by)
+  Big { hi: a.hi * by + low.hi, lo: low.lo }
+}
+
+/// `a / d`, or `.None` if the answer is not an amount.
+pub fn Big.over(a: Big, d: i64, up: bool) -> Option<i64> {
+  let wide = std.u64.Wide { hi: a.hi, lo: a.lo }
+  let (whole, rest) = std.u64.div_rem_wide(wide, d.to_u64()) catch { std.DivByZero | std.Overflow => return .None }
+  let extra: u64 = if up && rest > 0 { 1 } else { 0 }
+  if whole > MOST_BITS - extra { .None } else { .Some((whole + extra).to_i64()) }
+}
+
+/// `a * b / c`, or `.None` if the answer is not an amount.
+pub fn share(a: i64, b: i64, c: i64, up: bool) -> Option<i64> { times(a, b).over(c, up) }
+
+/// `a * b / c` with two factors that already fill 128 bits. `a` stays below
+/// 2^31 and `c` below 2^95, so no step can overflow.
+pub fn big_share(a: i64, b: Big, c: Big, up: bool) -> Option<i64> {
+  let (whole, rest) = b.divided(c)
+  if whole.hi > 0 || whole.lo > MOST_BITS { return .None }
+  let part = rest.scaled(a.to_u64())
+  let (small, left) = part.divided(c)
+  let sum = whole.scaled(a.to_u64()).plus(small)
+  let answer = if up && (left.hi > 0 || left.lo > 0) { sum.plus(Big { hi: 0, lo: 1 }) } else { sum }
+  if answer.hi > 0 || answer.lo > MOST_BITS { .None } else { .Some(answer.lo.to_i64()) }
+}
+
+/// The whole quotient and the remainder of two 128-bit numbers.
+fn Big.divided(a: Big, d: Big) -> (Big, Big) {
+  if d.hi == 0 {
+    let hi = a.hi / d.lo
+    let wide = std.u64.Wide { hi: a.hi % d.lo, lo: a.lo }
+    let (lo, rest) = std.u64.div_rem_wide(wide, d.lo) catch { std.DivByZero | std.Overflow => return (a, Big { hi: 0, lo: 0 }) }
+    return (Big { hi, lo }, Big { hi: 0, lo: rest })
+  }
+  // The divisor is shifted until its top bit is set and the number is halved.
+  // Dividing their top words then gives the quotient, or one more than it.
+  let shift = d.hi.leading_zeros()
+  let top = if shift == 0 { d.hi } else { (d.hi << shift) | (d.lo >> (64 - shift)) }
+  let half = std.u64.Wide { hi: a.hi >> 1, lo: (a.hi << 63) | (a.lo >> 1) }
+  let (guess, _) = std.u64.div_rem_wide(half, top) catch { std.DivByZero | std.Overflow => return (a, Big { hi: 0, lo: 0 }) }
+  let whole = guess >> (63 - shift)
+  if whole > 0 { whole -= 1 }
+  let rest = a.minus(d.scaled(whole))
+  if rest >= d {
+    whole += 1
+    rest = rest.minus(d)
+  }
+  (Big { hi: 0, lo: whole }, rest)
+}
+
+/// The square root of `a * b`, rounded down.
+pub fn root(a: i64, b: i64) -> i64 {
+  let goal = times(a, b)
+  let low: i64 = 0
+  let high = MOST
+  while low < high {
+    let middle = high - (high - low) / 2
+    if times(middle, middle) <= goal { low = middle } else { high = middle - 1 }
+  }
+  low
+}
+
+/// Adds `change` to a balance that has to stay between zero and `top`.
+/// `.None` if it would not.
+pub fn moved(balance: i64, change: i64, top: i64) -> Option<i64> {
+  if change == 0 { return .Some(balance) }
+  if change < - balance || top - balance < change { .None } else { .Some(balance + change) }
+}

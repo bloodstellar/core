@@ -1,0 +1,77 @@
+namespace scp_bench
+
+struct Problem { text: str }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { run(args)? } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+  if args.len() >= 2 && args[0] == "explore" {
+    explore(args[1], if args.len() > 2 { std.text.parse_u64(args[2]) ?? 0 } else { 1_000_000_000 })?
+    return
+  }
+  if args.len() == 2 && args[0] == "votes" {
+    votes(args[1])?
+    return
+  }
+  if args.len() < 2 || args[0] != "replay" { fail Problem { text: "usage: scp_bench replay FILE...\n       scp_bench explore NAME [LIMIT]\n       scp_bench votes ARCHIVE" } }
+  let total = Report.new()
+  for path in args.view_of()[1..] {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail Problem { text: "cannot read $path" } }
+    try { replay(bytes, mut total)? } catch { e => fail Problem { text: "$path is no recording: $e" } }
+  }
+  try { std.sys.Stdio.write_out(total.text())? } catch { _ => fail Problem { text: "cannot write the report" } }
+  if total.differences > 0 { fail Problem { text: "${total.differences} steps differ" } }
+}
+
+fn explore(name: str, most: u64) needs { std.sys.Stdio } fails { Problem } {
+  let values = [b"x".to_vec(), b"y".to_vec()]
+  let plan = Plan { name: name.clone(), sets: [], liar: false, values: values.to_vec(), rounds: 1, restarts: 0, forgets: false }
+  let three = [among(2, [0, 1, 2]), among(2, [0, 1, 2]), among(2, [0, 1, 2])]
+  match name {
+    "small" => plan.sets = three.to_vec(),
+    "two2" => { plan.sets = [among(2, [0, 1]), among(2, [0, 1])]
+      plan.rounds = 2 },
+    "two3" => { plan.sets = [among(2, [0, 1]), among(2, [0, 1])]
+      plan.rounds = 3 },
+    "three2" => { plan.sets = three.to_vec()
+      plan.rounds = 2 },
+    "liar" => { plan.sets = [among(3, [0, 1, 2, LIAR]), among(3, [0, 1, 2, LIAR]), among(3, [0, 1, 2, LIAR])]
+      plan.liar = true },
+    "liar2" => { plan.sets = [among(2, [0, 1, LIAR]), among(2, [0, 1, LIAR])]
+      plan.liar = true },
+    "restart" => { plan.sets = three.to_vec()
+      plan.restarts = 1 },
+    "restart2" => { plan.sets = [among(2, [0, 1]), among(2, [0, 1])]
+      plan.rounds = 2
+      plan.restarts = 1 },
+    "forget" => { plan.sets = three.to_vec()
+      plan.restarts = 1
+      plan.forgets = true },
+    "split" => plan.sets = [among(2, [0, 1, 2, 3]), among(2, [0, 1, 2, 3]), among(2, [0, 1, 2, 3]), among(2, [0, 1, 2, 3])],
+    "four" => plan.sets = [among(3, [0, 1, 2, 3]), among(3, [0, 1, 2, 3]), among(3, [0, 1, 2, 3]), among(3, [0, 1, 2, 3])],
+    _ => fail Problem { text: "no plan is called $name" },
+  }
+  let e = try { Explorer.new(plan)? } catch { fault => fail Problem { text: "$fault" } }
+  let started = std.perf.now_ns()
+  let verdict = e.run(most)
+  let ms = (std.perf.now_ns() - started) / 1_000_000
+  let result = if verdict.broken is .Some(broken) { "$broken at ${verdict.at}" } else if verdict.at == e.moments.len() { "holds" } else { "stopped" }
+  try { std.sys.Stdio.write_out("$name $result moments ${e.moments.len()} done ${verdict.at} steps ${e.visits} minds ${e.minds.len()} situations ${e.situations.len()} messages ${e.messages.len()} lies ${e.lies.len()} trails ${e.trails.len()} hears ${e.hears.len()} listenings ${e.steps.len()} runs ${e.runs} ms $ms\n")? } catch { _ => fail Problem { text: "cannot write" } }
+  if verdict.broken is .Some(_) {
+    try { std.sys.Stdio.write_out(e.witness())? } catch { _ => fail Problem { text: "cannot write" } }
+  }
+  if verdict.broken is .None && verdict.at == e.moments.len() {
+    let calm = e.run_to_ends()
+    let ms = (std.perf.now_ns() - started) / 1_000_000
+    let result = if calm.broken is .Some(broken) { "$broken at ${calm.at}" } else { "all come to an end" }
+    try { std.sys.Stdio.write_out("$name $result minds ${e.minds.len()} runs ${e.runs} ms $ms\n")? } catch { _ => fail Problem { text: "cannot write" } }
+  }
+}

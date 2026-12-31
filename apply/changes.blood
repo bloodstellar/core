@@ -1,0 +1,354 @@
+namespace stellar.apply
+
+/// Something the ledger holds, as others read it.
+trait Record {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error }
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error }
+}
+
+impl Record for Account {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .Account(v.entry()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } { .Account(stellar.xdr.LedgerKeyAccount { account_id: v.id }) }
+}
+
+impl Record for Line {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .Trustline(v.entry()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: v.owner, asset: v.asset })
+  }
+}
+
+impl Record for Pool {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .LiquidityPool(v.entry()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .LiquidityPool(stellar.xdr.LedgerKeyLiquidityPool { liquidity_pool_id: v.id })
+  }
+}
+
+impl Record for stellar.xdr.OfferEntry {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .Offer(v.clone()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .Offer(stellar.xdr.LedgerKeyOffer { seller_id: v.seller_id, offer_id: v.offer_id })
+  }
+}
+
+impl Record for stellar.xdr.DataEntry {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .Data(v.clone()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .Data(stellar.xdr.LedgerKeyData { account_id: v.account_id, data_name: v.data_name.clone() })
+  }
+}
+
+impl Record for stellar.xdr.ClaimableBalanceEntry {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .ClaimableBalance(v.clone()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .ClaimableBalance(stellar.xdr.LedgerKeyClaimableBalance { balance_id: v.balance_id })
+  }
+}
+
+impl Record for Piece {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { stellar.xdr.LedgerEntryData.decode(v.data)? }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } { stellar.xdr.LedgerKey.decode(v.key)? }
+}
+
+impl Record for stellar.xdr.TtlEntry {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .Ttl(v) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } { .Ttl(stellar.xdr.LedgerKeyTtl { key_hash: v.key_hash }) }
+}
+
+impl Record for stellar.xdr.ConfigSettingEntry {
+  fn data(v: Self) -> stellar.xdr.LedgerEntryData fails { stellar.xdr.Error } { .ConfigSetting(v.clone()) }
+
+  fn key(v: Self) -> stellar.xdr.LedgerKey fails { stellar.xdr.Error } {
+    .ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: stellar.state.config_id(v) })
+  }
+}
+
+fn Row.entry<V: Record>(row: Row<V>) -> stellar.xdr.LedgerEntry fails { stellar.xdr.Error } {
+  let ext: stellar.xdr.LedgerEntryExt = if row.sponsorable {
+    .V1(stellar.xdr.LedgerEntryExtensionV1 { sponsoring_id: row.sponsor, ext: .V0 })
+  } else {
+    .V0
+  }
+  stellar.xdr.LedgerEntry { last_modified_ledger_seq: row.modified, data: Record.data(row.value)?, ext }
+}
+
+fn Table.read<K: std.Eq + std.Hash, V: Record>(
+  t: Table<K, V>,
+  key: K,
+) -> Option<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
+  let .Some(at) = t.row_of(key) else { return .None }
+  if t.rows[at].live { .Some(t.rows[at].entry()?) } else { .None }
+}
+
+/// Writes down what happened to every entry that the innermost level touched.
+fn Table.report<K, V: Record>(
+  t: Table<K, V>,
+  mut out: Vec<stellar.xdr.LedgerEntryChange>,
+) fails { stellar.xdr.Error } {
+  for (at, note) in t.touched() {
+    match t.before(note) {
+      .Some(old) => {
+        out.push(.State(old.entry()?))
+        out.push(if t.rows[at].live { .Updated(t.rows[at].entry()?) } else { .Removed(Record.key(old.value)?) })
+      },
+      .None => if t.rows[at].live { out.push(.Created(t.rows[at].entry()?)) },
+    }
+  }
+}
+
+/// Writes down that something is paid for until `until`, before others can see it.
+fn Ledger.report_raise(l: Ledger, name: Name, until: u32, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
+  let held = l.lives.read(name) catch { why => fail unreadable(why) }
+  let .Some(old) = held else { return }
+  let life = stellar.xdr.TtlEntry { key_hash: name.hash, live_until_ledger_seq: until }
+  out.push(.State(old))
+  out.push(.Updated(stellar.xdr.LedgerEntry { last_modified_ledger_seq: l.header.ledger_seq, data: .Ttl(life), ext: .V0 }))
+}
+
+/// Remembers something that has just come back, and how long it is paid for.
+fn Ledger.note_return(l: Ledger, name: Name, mut effects: Effects) fails { Error } {
+  if !effects.wanted || l.version() < 23 { return }
+  try {
+    if l.pieces.read(name)? is .Some(piece) { effects.returned.push(piece) }
+    if l.lives.read(name)? is .Some(life) { effects.returned.push(life) }
+  } catch { why => fail unreadable(why) }
+}
+
+/// Tells about what came back as the network does since version 23: first that it is there
+/// again, and then what became of it.
+fn Ledger.report_returns(l: Ledger, returned: Vec<stellar.xdr.LedgerEntry>, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
+  if returned.is_empty() { return }
+  try {
+    let keys = [stellar.state.entry_key_bytes(entry)? for entry in returned]
+    let rest: Vec<stellar.xdr.LedgerEntryChange> = []
+    // what had not been put away yet, as it was when nobody paid for it
+    let still_there: Map<Vec<u8>, stellar.xdr.LedgerEntry> = Map.new()
+    for change in out {
+      let key = match change {
+        .Created(entry) | .Updated(entry) | .State(entry) | .Restored(entry) => stellar.state.entry_key_bytes(entry)?,
+        .Removed(key) => stellar.state.key_bytes(key)?,
+      }
+      if !keys.contains(key) {
+        rest.push(change.clone())
+      } else if change is .State(entry) {
+        still_there.insert(key, entry.clone())
+      }
+    }
+    out = rest
+    for i in 0..returned.len() {
+      let entry = returned[i]
+      let key = stellar.state.key_of(entry)
+      let before = still_there.get(keys[i]) ?? entry.clone()
+      before.last_modified_ledger_seq = l.header.ledger_seq
+      let .Some(now) = l.read(key)? else {
+        out.push(.Restored(before))
+        out.push(.Removed(key))
+        continue
+      }
+      if data_bytes(now)? == data_bytes(entry)? {
+        out.push(.Restored(now))
+      } else {
+        out.push(.Restored(before))
+        out.push(.Updated(now))
+      }
+    }
+  } catch { why => fail unreadable(why) }
+}
+
+fn data_bytes(entry: stellar.xdr.LedgerEntry) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  stellar.xdr.LedgerEntryData.write(entry.data, mut out)?
+  out
+}
+
+/// Sorts out what became of the entries that the innermost level touched.
+fn Table.sort_out<K, V: Record>(t: Table<K, V>, mut batch: stellar.buckets.Batch) fails { stellar.xdr.Error } {
+  for (at, note) in t.touched() {
+    match t.before(note) {
+      .Some(old) => if t.rows[at].live {
+        batch.changed.push(t.rows[at].entry()?)
+      } else {
+        batch.gone.push(Record.key(old.value)?)
+      },
+      .None => if t.rows[at].live { batch.made.push(t.rows[at].entry()?) },
+    }
+  }
+}
+
+/// What the innermost level comes to, for the buckets.
+fn Ledger.batch(l: Ledger) -> stellar.buckets.Batch fails { Error } {
+  let batch = stellar.buckets.Batch {}
+  try {
+    l.accounts.sort_out(mut batch)?
+    l.lines.sort_out(mut batch)?
+    l.offers.sort_out(mut batch)?
+    l.data.sort_out(mut batch)?
+    l.claims.sort_out(mut batch)?
+    l.pools.sort_out(mut batch)?
+    l.pieces.sort_out(mut batch)?
+    l.lives.sort_out(mut batch)?
+    l.settings.sort_out(mut batch)?
+  } catch { why => fail unreadable(why) }
+  batch
+}
+
+/// What the innermost level put away and what it took back, for the buckets of
+/// the archive.
+fn Ledger.archive_batch(l: Ledger) -> stellar.buckets.Batch fails { Error } {
+  let batch = stellar.buckets.Batch {}
+  try { l.archived.sort_out(mut batch)? } catch { why => fail unreadable(why) }
+  batch
+}
+
+/// What the innermost level has changed so far, entry by entry.
+pub fn Ledger.changes(l: Ledger) -> Vec<stellar.xdr.LedgerEntryChange> fails { Error } {
+  let out: Vec<stellar.xdr.LedgerEntryChange> = []
+  try {
+    l.accounts.report(mut out)?
+    l.lines.report(mut out)?
+    l.offers.report(mut out)?
+    l.data.report(mut out)?
+    l.claims.report(mut out)?
+    l.pools.report(mut out)?
+    l.pieces.report(mut out)?
+    l.lives.report(mut out)?
+    l.settings.report(mut out)?
+  } catch { why => fail unreadable(why) }
+  out
+}
+
+/// Writes an entry down as it is, new or changed.
+pub fn Ledger.put(mut l: Ledger, move entry: stellar.xdr.LedgerEntry) fails { stellar.xdr.Error } {
+  let modified = entry.last_modified_ledger_seq
+  let (sponsorable, sponsor) = match entry.ext {
+    .V0 => (false, Option<stellar.xdr.PublicKey>.None),
+    .V1(ext) => (true, ext.sponsoring_id),
+  }
+  match move entry.data {
+    .Account(e) => {
+      let _ = l.accounts.add(e.account_id, Row { value: Account.of(e), modified, sponsorable, sponsor })
+    },
+    .Trustline(e) => {
+      let key = LineKey { owner: e.account_id, asset: e.asset }
+      let _ = l.lines.add(key, Row { value: Line.of(e), modified, sponsorable, sponsor })
+    },
+    .Offer(e) => {
+      if l.offers.row_of(e.offer_id) is .Some(at) { l.unlist(at) }
+      let _ = l.add_offer(Row { value: e, modified, sponsorable, sponsor })
+    },
+    .Data(e) => {
+      let key = DataKey { owner: e.account_id, name: e.data_name.clone() }
+      let _ = l.data.add(key, Row { value: e, modified, sponsorable, sponsor })
+    },
+    .ClaimableBalance(e) => {
+      let .ClaimableBalanceIdTypeV0(hash) = e.balance_id
+      let _ = l.claims.add(Name { hash }, Row { value: e, modified, sponsorable, sponsor })
+    },
+    .LiquidityPool(e) => { let _ = l.add_pool(Pool.of(e), modified) },
+    .ContractData(e) => l.put_piece(.ContractData(e), modified)?,
+    .ContractCode(e) => l.put_piece(.ContractCode(e), modified)?,
+    .Ttl(e) => { let _ = l.lives.add(Name { hash: e.key_hash }, Row { value: e, modified }) },
+    .ConfigSetting(e) => { let _ = l.settings.add(stellar.state.config_id(e).code(), Row { value: e, modified }) },
+  }
+}
+
+/// Writes down that there is no such entry.
+pub fn Ledger.drop(mut l: Ledger, key: stellar.xdr.LedgerKey) fails { stellar.xdr.Error } {
+  match key {
+    .Account(k) => if l.accounts.row_of(k.account_id) is .Some(at) { l.accounts.remove(at) },
+    .Trustline(k) => {
+      if l.lines.row_of(LineKey { owner: k.account_id, asset: k.asset }) is .Some(at) { l.lines.remove(at) }
+    },
+    .Offer(k) => if l.offers.row_of(k.offer_id) is .Some(at) { l.remove_offer(at) },
+    .Data(k) => {
+      if l.data.row_of(DataKey { owner: k.account_id, name: k.data_name.clone() }) is .Some(at) { l.data.remove(at) }
+    },
+    .ClaimableBalance(k) => {
+      let .ClaimableBalanceIdTypeV0(hash) = k.balance_id
+      if l.claims.row_of(Name { hash }) is .Some(at) { l.claims.remove(at) }
+    },
+    .LiquidityPool(k) => {
+      if l.pools.row_of(Name { hash: k.liquidity_pool_id }) is .Some(at) { l.pools.remove(at) }
+    },
+    .ContractData(_) | .ContractCode(_) => if l.pieces.row_of(piece_name(key)?) is .Some(at) { l.pieces.remove(at) },
+    .Ttl(k) => if l.lives.row_of(Name { hash: k.key_hash }) is .Some(at) { l.lives.remove(at) },
+    .ConfigSetting(k) => if l.settings.row_of(k.config_setting_id.code()) is .Some(at) { l.settings.remove(at) },
+  }
+}
+
+/// Takes over what a bucket says. The older ones have to come first.
+pub fn Ledger.take_over(mut l: Ledger, bucket: stellar.buckets.Bucket) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < bucket.bytes.len() {
+    stellar.xdr.advance(bucket.bytes, mut at, 4)?
+    match move stellar.xdr.BucketEntry.read(bucket.bytes, mut at)? {
+      .Liveentry(entry) | .Initentry(entry) => l.put(entry)?,
+      .Deadentry(key) => l.drop(key)?,
+      .Metaentry(_) => (),
+    }
+  }
+  l.settle()
+}
+
+/// Takes over what a bucket of the archive says. The older ones have to come
+/// first.
+pub fn Ledger.take_over_archive(mut l: Ledger, bucket: stellar.buckets.Bucket) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < bucket.bytes.len() {
+    stellar.xdr.advance(bucket.bytes, mut at, 4)?
+    match move stellar.xdr.HotArchiveBucketEntry.read(bucket.bytes, mut at)? {
+      .Archived(entry) => l.archive(entry)?,
+      .Live(key) => if l.archived.row_of(piece_name(key)?) is .Some(at) { l.archived.remove(at) },
+      .Metaentry(_) => (),
+    }
+  }
+  l.settle()
+}
+
+/// Writes down that a piece is in the archive.
+pub fn Ledger.archive(mut l: Ledger, entry: stellar.xdr.LedgerEntry) fails { stellar.xdr.Error } {
+  let data: Vec<u8> = []
+  stellar.xdr.LedgerEntryData.write(entry.data, mut data)?
+  let piece = Piece { key: stellar.state.entry_key_bytes(entry)?, data }
+  let name = Name { hash: std.crypto.sha256(piece.key) }
+  let _ = l.archived.add(name, Row { value: piece, modified: entry.last_modified_ledger_seq })
+}
+
+/// If anything is known about a key, be it only that there is nothing.
+pub fn Ledger.knows(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } {
+  match key {
+    .Account(k) => l.accounts.row_of(k.account_id) is .Some(_),
+    .Trustline(k) => l.lines.row_of(LineKey { owner: k.account_id, asset: k.asset }) is .Some(_),
+    _ => {
+      let name = piece_name(key)?
+      l.pieces.row_of(name) is .Some(_) || l.archived.row_of(name) is .Some(_)
+    },
+  }
+}
+
+/// The entry under a key, if there is one.
+pub fn Ledger.read(l: Ledger, key: stellar.xdr.LedgerKey) -> Option<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
+  match key {
+    .Account(k) => l.accounts.read(k.account_id)?,
+    .Trustline(k) => l.lines.read(LineKey { owner: k.account_id, asset: k.asset })?,
+    .Offer(k) => l.offers.read(k.offer_id)?,
+    .Data(k) => l.data.read(DataKey { owner: k.account_id, name: k.data_name.clone() })?,
+    .ClaimableBalance(k) => {
+      let .ClaimableBalanceIdTypeV0(hash) = k.balance_id
+      l.claims.read(Name { hash })?
+    },
+    .LiquidityPool(k) => l.pools.read(Name { hash: k.liquidity_pool_id })?,
+    .ContractData(_) | .ContractCode(_) => l.pieces.read(piece_name(key)?)?,
+    .Ttl(k) => l.lives.read(Name { hash: k.key_hash })?,
+    .ConfigSetting(k) => l.settings.read(k.config_setting_id.code())?,
+  }
+}

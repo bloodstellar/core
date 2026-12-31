@@ -1,0 +1,102 @@
+namespace stellar.tx
+
+/// Who has to give this permission. Nobody else has to if it is the one who pays.
+pub fn asked(entry: stellar.xdr.SorobanAuthorizationEntry) -> Option<stellar.xdr.ScAddress> {
+  if form_of(entry) is .Some(form) { .Some(form.address) } else { .None }
+}
+
+/// What is signed to give this permission up to the ledger `until`.
+pub fn permission_hash(network: [u8; 32], entry: stellar.xdr.SorobanAuthorizationEntry, until: u32) -> [u8; 32] fails { stellar.xdr.Error } {
+  let .Some(form) = form_of(entry) else { return [0; 32] }
+  let invocation = entry.root_invocation.clone()
+  // the newer kinds say in what is signed whose permission it is
+  let about: stellar.xdr.HashIdPreimage = if entry.credentials is .Address(_) {
+    .SorobanAuthorization(stellar.xdr.HashIdPreimageSorobanAuthorization {
+      network_id: network, nonce: form.nonce, signature_expiration_ledger: until, invocation,
+    })
+  } else {
+    .SorobanAuthorizationWithAddress(stellar.xdr.HashIdPreimageSorobanAuthorizationWithAddress {
+      network_id: network, nonce: form.nonce, signature_expiration_ledger: until, address: form.address, invocation,
+    })
+  }
+  let bytes: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(about, mut bytes)?
+  std.crypto.sha256(bytes)
+}
+
+/// The permission with its signature, in the form that whoever gives it wants.
+pub fn permitted(entry: stellar.xdr.SorobanAuthorizationEntry, until: u32, signature: stellar.xdr.ScVal) -> stellar.xdr.SorobanAuthorizationEntry {
+  let .Some(form) = form_of(entry) else { return entry.clone() }
+  let given = stellar.xdr.SorobanAddressCredentials { signature_expiration_ledger: until, signature: signature.clone(), ..form }
+  stellar.xdr.SorobanAuthorizationEntry {
+    credentials: match entry.credentials {
+      .AddressV2(_) => .AddressV2(given),
+      .AddressWithDelegates(all) => .AddressWithDelegates(stellar.xdr.SorobanAddressCredentialsWithDelegates { address_credentials: given, delegates: all.delegates.clone() }),
+      _ => .Address(given),
+    },
+    root_invocation: entry.root_invocation.clone(),
+  }
+}
+
+/// The permission in the form in which what is signed says whose it is, too. Since version 27.
+pub fn with_address(entry: stellar.xdr.SorobanAuthorizationEntry) -> stellar.xdr.SorobanAuthorizationEntry {
+  let .Address(form) = entry.credentials else { return entry.clone() }
+  stellar.xdr.SorobanAuthorizationEntry { credentials: .AddressV2(form.clone()), ..entry.clone() }
+}
+
+/// The permission in the form in which others sign for whoever gives it, too. They sign the
+/// same hash as that one, which is another one than before. Since version 27.
+pub fn delegated(entry: stellar.xdr.SorobanAuthorizationEntry, to: Vec<stellar.xdr.ScAddress>) -> stellar.xdr.SorobanAuthorizationEntry {
+  let .Some(form) = form_of(entry) else { return entry.clone() }
+  let sorted: Vec<(str, stellar.xdr.ScAddress)> = []
+  for who in to {
+    let bytes: Vec<u8> = []
+    stellar.xdr.ScAddress.write(who, mut bytes)
+    sorted.push((std.enc.hex_str(bytes), who))
+  }
+  // the network takes them in this order only
+  sorted.sort_by { a, b => a.0.cmp(b.0) }
+  let delegates = [stellar.xdr.SorobanDelegateSignature { address: who, signature: .Void, nested_delegates: [] } for (_, who) in sorted]
+  let credentials: stellar.xdr.SorobanCredentials = .AddressWithDelegates(stellar.xdr.SorobanAddressCredentialsWithDelegates { address_credentials: form, delegates })
+  stellar.xdr.SorobanAuthorizationEntry { credentials, ..entry.clone() }
+}
+
+/// The permission in the form of the versions before 22, which knew only contracts that are made
+/// without a constructor.
+pub fn without_constructors(entry: stellar.xdr.SorobanAuthorizationEntry) -> stellar.xdr.SorobanAuthorizationEntry {
+  stellar.xdr.SorobanAuthorizationEntry { root_invocation: unconstructed(entry.root_invocation), ..entry.clone() }
+}
+
+fn unconstructed(call: stellar.xdr.SorobanAuthorizedInvocation) -> stellar.xdr.SorobanAuthorizedInvocation {
+  let function: stellar.xdr.SorobanAuthorizedFunction = match call.function {
+    .CreateContractV2HostFn(args) => .CreateContractHostFn(stellar.xdr.CreateContractArgs {
+      contract_id_preimage: args.contract_id_preimage.clone(),
+      executable: args.executable.clone(),
+    }),
+    other => other.clone(),
+  }
+  stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations: [unconstructed(sub) for sub in call.sub_invocations] }
+}
+
+/// The permission with the signature of the `i`th of those who sign for whoever gives it.
+pub fn countersigned(entry: stellar.xdr.SorobanAuthorizationEntry, i: u64, signature: stellar.xdr.ScVal) -> stellar.xdr.SorobanAuthorizationEntry {
+  let .AddressWithDelegates(all) = entry.credentials else { return entry.clone() }
+  let delegates = all.delegates.clone()
+  delegates[i].signature = signature.clone()
+  let credentials: stellar.xdr.SorobanCredentials = .AddressWithDelegates(stellar.xdr.SorobanAddressCredentialsWithDelegates { delegates, ..all.clone() })
+  stellar.xdr.SorobanAuthorizationEntry { credentials, ..entry.clone() }
+}
+
+/// Who signs for whoever gives this permission, in the order that the network wants.
+pub fn delegates_of(entry: stellar.xdr.SorobanAuthorizationEntry) -> Vec<stellar.xdr.ScAddress> {
+  let .AddressWithDelegates(all) = entry.credentials else { return [] }
+  [d.address for d in all.delegates]
+}
+
+fn form_of(entry: stellar.xdr.SorobanAuthorizationEntry) -> Option<stellar.xdr.SorobanAddressCredentials> {
+  match entry.credentials {
+    .SourceAccount => .None,
+    .Address(form) | .AddressV2(form) => .Some(form.clone()),
+    .AddressWithDelegates(all) => .Some(all.address_credentials.clone()),
+  }
+}

@@ -1,0 +1,6 @@
+Package {
+  name: "stellar.archive"
+  deps: [Dep { name: "stellar.xdr" }]
+  caps: []
+  test_caps: [.Fs]
+}

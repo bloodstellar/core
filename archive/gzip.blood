@@ -1,0 +1,54 @@
+namespace stellar.archive
+
+/// Why a gzip file could not be unpacked.
+@derive(Copy, Eq, Show)
+pub enum GzipError {
+  /// Not a gzip file.
+  Magic
+  /// Compressed with something other than DEFLATE.
+  Method
+  /// The file ends in the middle of a field.
+  Truncated
+  /// The DEFLATE body did not unpack.
+  Body
+  /// The checksum does not match the unpacked bytes.
+  Crc
+  /// The stored length does not match the unpacked bytes.
+  Size
+}
+
+/// Unpacks one gzip member (RFC 1952): the header, the raw DEFLATE body, and a
+/// trailer whose CRC32 and length are both checked against the result. The
+/// history archive stores each file this way. A file that unpacks to more than
+/// `most` bytes is refused.
+pub fn gunzip(src: [u8], most: u64) -> Vec<u8> fails { GzipError } {
+  if src.len() < 18 { fail .Truncated }
+  if src[0] != 0x1f || src[1] != 0x8b { fail .Magic }
+  if src[2] != 8 { fail .Method }
+  let flags = src[3]
+  let at: u64 = 10
+  if (flags & 4) != 0 {
+    if at + 2 > src.len() { fail .Truncated }
+    at += 2 + (src[at].to_u64() | (src[at + 1].to_u64() << 8))
+  }
+  if (flags & 8) != 0 { at = skip_name(src, at)? }
+  if (flags & 16) != 0 { at = skip_name(src, at)? }
+  if (flags & 2) != 0 { at += 2 }
+  if at + 8 > src.len() || at > src.len() - 8 { fail .Truncated }
+  let body_end = src.len() - 8
+  let out = try { std.compress.deflate.inflate_raw(src[at..body_end], most)? } catch { _ => fail .Body }
+  if std.hash.crc32(out.view_of()) != le32(src, body_end) { fail .Crc }
+  if (out.len() & 0xffff_ffff).to_u32() != le32(src, body_end + 4) { fail .Size }
+  out
+}
+
+fn skip_name(src: [u8], at: u64) -> u64 fails { GzipError } {
+  let p = at
+  while p < src.len() && src[p] != 0 { p += 1 }
+  if p >= src.len() { fail .Truncated }
+  p + 1
+}
+
+fn le32(src: [u8], at: u64) -> u32 {
+  src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16) | (src[at + 3].to_u32() << 24)
+}

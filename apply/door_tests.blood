@@ -1,0 +1,152 @@
+namespace stellar.apply
+
+/// Two accounts that have 100 coins each.
+fn Town.with_two(version: u32) -> Town fails { Error } {
+  let t = Town.new(version)?
+  assert good(t.close([t.tx(0, 0, [(0, create(1, 100 * COIN)), (0, create(2, 100 * COIN))])?])?)
+  t
+}
+
+/// The first operations of account 1 after that, under conditions that it sets.
+fn Town.on(t: Town, move cond: stellar.xdr.Preconditions) -> Tx fails { Error } {
+  let .Tx(e) = t.bare(1, 0, [(1, pay(2, .Native, 1))])? else { fail .Broken("an envelope of an old form") }
+  read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx: stellar.xdr.Transaction { cond, ..e.tx.clone() }, signatures: [] }), [1])?)?
+}
+
+test "a transaction is refused for the first thing that cannot work" {
+  let t = Town.with_two(30)?
+  let small = pay(2, .Native, 1)
+  assert t.l.refusal(t.tx(1, 0, [(1, small.clone())])?, 0)? is .None
+  // that there is no account 3 is only seen once the payment is made
+  assert t.l.refusal(t.tx(1, 0, [(1, pay(3, .Native, 1))])?, 0)? is .None
+
+  let wrong = t.tx(1, 0, [(1, small.clone()), (1, pay(2, .Native, -1)), (1, pay(2, .Native, -1))])?
+  let .Some(result) = t.l.refusal(wrong, 0)? else { assert false; return }
+  assert result.fee_charged == 300
+  assert result.result is .TxFailed(ops) && ops.len() == 3 && ops[0] is .OpInner(.Payment(.Success)) &&
+    ops[1] is .OpInner(.Payment(.Malformed)) && ops[2] is .OpInner(.Payment(.Success))
+
+  assert t.l.refusal(t.tx(1, 1, [(1, small.clone())])?, 0)? is .Some(late) && late.result is .TxBadSeq
+  let unsigned = read(signed(t.bare(1, 0, [(1, small.clone())])?, [])?)?
+  assert t.l.refusal(unsigned, 0)? is .Some(nobody) && nobody.result is .TxBadAuth
+  let crowd = read(signed(t.bare(1, 0, [(1, small)])?, [1, 2])?)?
+  assert t.l.refusal(crowd, 0)? is .Some(others) && others.result is .TxBadAuthExtra
+}
+
+test "a transaction has to be in time for a ledger that may take twice as long as planned" {
+  let t = Town.with_two(30)?
+  let last = t.l.header.scp_value.close_time
+  let until = t.on(.Time(stellar.xdr.TimeBounds { min_time: 0, max_time: last + 10 }))?
+  assert t.l.refusal(until, 0)? is .None && t.l.refusal(until, last)? is .None
+  assert t.l.refusal(until, last + 1)? is .Some(late) && late.result is .TxTooLate && late.fee_charged == 100
+  let from = t.on(.Time(stellar.xdr.TimeBounds { min_time: last + 1, max_time: 0 }))?
+  // what the clock says does not help, as the next ledger could close right away
+  assert t.l.refusal(from, last + 100)? is .Some(early) && early.result is .TxTooEarly
+}
+
+fn Town.bumped(t: Town, inner_fee: u32, fee: i64, signers: Vec<u8>) -> Tx fails { Error } {
+  let .Tx(e) = t.bare(1, 0, [(1, pay(2, .Native, 1))])? else { fail .Broken("an envelope of an old form") }
+  let cheap: stellar.xdr.TransactionEnvelope = .Tx(stellar.xdr.TransactionV1Envelope { tx: stellar.xdr.Transaction { fee: inner_fee, ..e.tx.clone() }, signatures: [] })
+  let .Tx(inner) = signed(cheap, [1])? else { fail .Broken("an envelope of another form") }
+  let tx = stellar.xdr.FeeBumpTransaction { fee_source: muxed(2), fee, inner_tx: .Tx(inner), ext: .V0 }
+  read(signed(.TxFeeBump(stellar.xdr.FeeBumpTransactionEnvelope { tx, signatures: [] }), signers)?)?
+}
+
+test "whoever pays for a transaction has to offer more than was offered before" {
+  let t = Town.with_two(30)?
+  assert t.l.refusal(t.bumped(400, 800, [2])?, 0)? is .None
+  // it counts as one operation more, at the price that was offered for each
+  assert t.l.refusal(t.bumped(400, 799, [2])?, 0)? is .Some(less) && less.result is .TxInsufficientFee && less.fee_charged == 800
+  assert t.l.refusal(t.bumped(0, 200, [2])?, 0)? is .None
+  assert t.l.refusal(t.bumped(0, 199, [2])?, 0)? is .Some(least) && least.result is .TxInsufficientFee && least.fee_charged == 200
+  assert t.l.refusal(t.bumped(100, 200, [])?, 0)? is .Some(nobody) && nobody.result is .TxBadAuth
+  assert t.l.refusal(t.bumped(100, 200, [1, 2])?, 0)? is .Some(others) && others.result is .TxBadAuthExtra
+}
+
+test "until version 29 no offer is let in that could end for nothing" {
+  for version in 28u32..=29 {
+    let t = Town.with_two(version)?
+    assert good(t.close([t.tx(2, 0, [(2, trust(1, 1000 * COIN)), (1, pay(2, usd(1), 100 * COIN))])?])?)
+    // 20 of one are worth 33 and a third of the other
+    let odd = t.l.refusal(t.tx(2, 0, [(2, sell(usd(1), .Native, 20, 5, 3))])?, 0)?
+    assert odd is .Some(_) == (version == 28)
+    // a ledger that has it takes it all the same
+    assert good(t.close([t.tx(2, 0, [(2, sell(usd(1), .Native, 20, 5, 3))])?])?)
+  }
+}
+
+test "nobody gets in with what the last vote has frozen" {
+  let t = Town.with_two(26)?
+  let pays = t.tx(1, 0, [(1, pay(2, .Native, 1))])?
+  assert t.l.refusal(pays, 0)? is .None
+  let key = stellar.xdr.LedgerKey.Account(stellar.xdr.LedgerKeyAccount { account_id: id(2) })
+  let raw: Vec<u8> = []
+  try {
+    stellar.xdr.LedgerKey.write(key, mut raw)?
+    t.l.put(stellar.xdr.LedgerEntry { last_modified_ledger_seq: 3, data: .ConfigSetting(.FrozenLedgerKeys(stellar.xdr.FrozenLedgerKeys { keys: [raw] })), ext: .V0 })?
+  } catch { why => fail unreadable(why) }
+  assert t.l.refusal(pays, 0)? is .Some(cold) && cold.result is .TxFrozenKeyAccessed
+}
+
+/// Account 1 uploads a contract without a single byte.
+fn Town.call_with(t: Town, ext: stellar.xdr.SorobanTransactionDataExt, read_only: Vec<stellar.xdr.LedgerKey>) -> Tx fails { Error } {
+  let body: stellar.xdr.OperationBody = .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .UploadContractWasm([]), auth: [] })
+  let .Tx(e) = t.bare(1, 0, [(1, body)])? else { fail .Broken("an envelope of an old form") }
+  let resources = stellar.xdr.SorobanResources { footprint: stellar.xdr.LedgerFootprint { read_only: read_only.clone(), read_write: [] }, instructions: 0, disk_read_bytes: 0, write_bytes: 0 }
+  let data = stellar.xdr.SorobanTransactionData { ext: ext.clone(), resources, resource_fee: 0 }
+  let tx = stellar.xdr.Transaction { ext: .V1(data), ..e.tx.clone() }
+  read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [1])?)?
+}
+
+fn Town.call(t: Town, ext: stellar.xdr.SorobanTransactionDataExt) -> Tx fails { Error } { t.call_with(ext, [])? }
+
+test "nobody can call a contract before there are any" {
+  for version in 19u32..=20 {
+    let t = Town.with_two(version)?
+    let .Some(result) = t.l.refusal(t.call(.V0)?, 0)? else { assert false; return }
+    assert result.result is .TxNotSupported == (version == 19)
+    assert result.fee_charged == (if version == 19 { 0i64 } else { 100 })
+  }
+}
+
+test "a version does not understand the calls of later ones" {
+  for version in 22u32..=23 {
+    let t = Town.with_two(version)?
+    // which entries come back from the archive is something that version 23 began to ask
+    let sent = t.call(.V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: [] }))?
+    let .Some(result) = t.l.refusal(sent, 0)? else { assert false; return }
+    assert result.result is .TxMalformed == (version == 22)
+    assert result.fee_charged == (if version == 22 { 0i64 } else { 100 })
+  }
+}
+
+fn kept_by(contract: stellar.xdr.ScAddress, key: stellar.xdr.ScVal) -> stellar.xdr.LedgerKey {
+  .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: key.clone(), durability: .Persistent })
+}
+
+/// If the network can read a call that names a key of `lists` lists within each other.
+fn is_read(version: u32, lists: u32) -> bool fails { Error } {
+  let key: stellar.xdr.ScVal = .Void
+  for _ in 0..lists { key = .Vec(.Some([key])) }
+  let t = Town.with_two(version)?
+  let .Some(result) = t.l.refusal(t.call_with(.V0, [kept_by(.Contract([1; 32]), key)])?, 0)? else { return true }
+  !(result.result is .TxMalformed)
+}
+
+test "things can be nested only so deep, and version 28 counts differently" {
+  // 11 levels around and in the last value, and 3 for each list
+  assert is_read(27, 163)?
+  assert !is_read(27, 164)?
+  // now 13 around and in the last value, and 4 for each list, as what may be missing counts too
+  assert is_read(28, 246)?
+  assert !is_read(28, 247)?
+}
+
+test "only version 30 knows contracts with a number behind them" {
+  for version in 28u32..=30 {
+    let t = Town.with_two(version)?
+    let muxed: stellar.xdr.ScAddress = .MuxedContract(stellar.xdr.MuxedContract { id: 7, contract_id: [1; 32] })
+    let .Some(result) = t.l.refusal(t.call_with(.V0, [kept_by(muxed, .Void)])?, 0)? else { assert version == 30; continue }
+    assert result.result is .TxMalformed == (version < 30)
+  }
+}

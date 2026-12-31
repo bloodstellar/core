@@ -1,0 +1,11 @@
+Package {
+  name: "stellar.apply"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.strkey" },
+    Dep { name: "stellar.tx" },
+    Dep { name: "stellar.state" },
+    Dep { name: "stellar.buckets" },
+  ]
+  caps: []
+}

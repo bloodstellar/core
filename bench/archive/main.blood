@@ -1,0 +1,119 @@
+namespace arc_bench
+
+// more than any file of the archive unpacks to
+const MOST_BYTES: u64 = 16 << 30
+
+struct Problem { text: str }
+
+// Checks a stretch of the history archive. Give it, in any order, the
+// ledger-header files of a run (in ascending order), and optionally the
+// transaction and result files beside them and the archive state (HAS) json:
+//   arc_bench check ledger-*.xdr.gz transactions-*.xdr.gz results-*.xdr.gz stellar-history.json
+// Headers are read first, then every other file is checked against them.
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { run(args)? } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+  if args.len() < 2 || args[0] != "check" { fail Problem { text: "usage: arc_bench check FILE..." } }
+  let ledgers: Vec<str> = []
+  let txs: Vec<str> = []
+  let results: Vec<str> = []
+  let states: Vec<str> = []
+  let buckets: Vec<str> = []
+  for path in args.view_of()[1..] {
+    if contains(path, "ledger-") { ledgers.push(path.clone()) }
+    else if contains(path, "transactions-") { txs.push(path.clone()) }
+    else if contains(path, "results-") { results.push(path.clone()) }
+    else if contains(path, "bucket-") { buckets.push(path.clone()) }
+    else if ends_with(path, ".json") { states.push(path.clone()) }
+    else { fail Problem { text: "do not know what $path is" } }
+  }
+
+  let chain = stellar.archive.Chain.new()
+  for path in ledgers {
+    let raw = load(path)?
+    try { stellar.archive.check_headers(raw.view_of(), mut chain)? } catch { e => fail Problem { text: "$path is no ledger file: $e" } }
+  }
+  for path in txs {
+    let raw = load(path)?
+    try { stellar.archive.check_transactions(raw.view_of(), mut chain)? } catch { e => fail Problem { text: "$path is no transactions file: $e" } }
+  }
+  for path in results {
+    let raw = load(path)?
+    try { stellar.archive.check_results(raw.view_of(), mut chain)? } catch { e => fail Problem { text: "$path is no results file: $e" } }
+  }
+  for path in states {
+    let bytes = read(path)?
+    try { stellar.archive.check_buckets(bytes.view_of(), mut chain)? } catch { e => fail Problem { text: "$path is no archive state: $e" } }
+  }
+
+  let bucket_bad: u64 = 0
+  for path in buckets {
+    let raw = load(path)?
+    let bucket = try {
+      stellar.archive.read_bucket(raw.view_of(), stellar.archive.bucket_name_hash(base_name(path)))?
+    } catch { e => fail Problem { text: "$path is no bucket file: $e" } }
+    if !bucket.hash_ok { bucket_bad += 1 }
+    say("bucket ${base_name(path)}: ${if bucket.hash_ok { "hash ok" } else { "HASH BAD" }}, live ${bucket.live} init ${bucket.init} dead ${bucket.dead} meta ${bucket.meta}")?
+  }
+  if bucket_bad > 0 { fail Problem { text: "$bucket_bad bucket files did not hash to their name" } }
+
+  report(chain)?
+  if !stellar.archive.Chain.is_sound(chain) { fail Problem { text: "the archive did not check out" } }
+}
+
+fn report(chain: stellar.archive.Chain) needs { std.sys.Stdio } fails { Problem } {
+  let out = ""
+  out.push("ledgers ${chain.ledgers} (${chain.first_seq}..${chain.last_seq})\n")
+  out.push("  header hashes ok ${chain.hash_ok} bad ${chain.hash_bad}, linked ${chain.linked} breaks ${chain.breaks} gaps ${chain.gaps}\n")
+  out.push("  transaction sets ok ${chain.tx_ok} bad ${chain.tx_bad}\n")
+  out.push("  results ok ${chain.res_ok} bad ${chain.res_bad}\n")
+  out.push("  bucket lists ok ${chain.buckets_ok} bad ${chain.buckets_bad}\n")
+  out.push("  orphans ${chain.orphans}\n")
+  if chain.note.len() > 0 { out.push("first problem: ${chain.note}\n") }
+  try { std.sys.Stdio.write_out(out)? } catch { _ => fail Problem { text: "cannot write" } }
+}
+
+fn load(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+  let packed = read(path)?
+  if ends_with(path, ".gz") {
+    try { stellar.archive.gunzip(packed, MOST_BYTES)? } catch { e => fail Problem { text: "$path is not gzip: $e" } }
+  } else {
+    packed
+  }
+}
+
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+  try { std.sys.Fs.read(path)? } catch { _ => fail Problem { text: "cannot read $path" } }
+}
+
+fn say(line: str) -> () needs { std.sys.Stdio } fails { Problem } {
+  try { std.sys.Stdio.write_out("$line\n")? } catch { _ => fail Problem { text: "cannot write" } }
+}
+
+fn base_name(path: str) -> str {
+  let cut: u64 = 0
+  for i in 0..path.len() {
+    if path[i..i + 1] == "/" { cut = i + 1 }
+  }
+  path[cut..].clone()
+}
+
+fn contains(haystack: str, needle: str) -> bool {
+  if needle.len() > haystack.len() { return false }
+  for start in 0..=haystack.len() - needle.len() {
+    if haystack[start..start + needle.len()] == needle { return true }
+  }
+  false
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+  s.len() >= suffix.len() && s[s.len() - suffix.len()..] == suffix
+}

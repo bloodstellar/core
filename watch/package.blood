@@ -1,0 +1,6 @@
+Package {
+  name: "watch"
+  entry: "watch.main"
+  deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.overlay" }]
+  ffi: Ffi {}
+}

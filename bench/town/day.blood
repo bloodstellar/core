@@ -1,0 +1,369 @@
+namespace town
+
+/// All that the people of the town send off for one ledger.
+struct Day {
+  classic: Vec<stellar.xdr.TransactionEnvelope>
+  calls: Vec<stellar.xdr.TransactionEnvelope>
+}
+
+fn Town.day(mut t: Town) -> Day needs { stellar.apply.Rehearsals } fails { Problem } {
+  t.pass_time()
+  t.look_around()
+  t.vote()
+  t.agree_on_proposals()
+  t.outcasts = []
+  let turns: Map<stellar.xdr.PublicKey, i64> = Map.new()
+  let calls = t.errands(mut turns)?
+  let classic = t.classic_day(mut turns)?
+  // some of those who promised something can then no longer keep it
+  let version = t.ledger.version()
+  if version >= 9 && version < 13 && !t.later.is_empty() && t.chance(20) { t.wishes.push(.BaseReserve(2_000_000_000)) }
+  Day { classic, calls }
+}
+
+fn Town.classic_day(mut t: Town, mut turns: Map<stellar.xdr.PublicKey, i64>) -> Vec<stellar.xdr.TransactionEnvelope> fails { Problem } {
+  let envelopes: Vec<stellar.xdr.TransactionEnvelope> = []
+  for due in std.mem.replace(mut t.later, []) {
+    let source = account_of(due.tx.source_account)
+    if (turns.get(source) ?? 0) > 0 || !t.ledger.accounts.has(source) { continue }
+    // no old version can go on if a number is not the next one
+    if t.ledger.version() < 10 && due.tx.seq_num != t.next_number(source) { continue }
+    let envelope = if t.ledger.version() >= 13 { t.maybe_bumped(due)? } else { in_old_form(.Tx(due.clone())) ?? continue }
+    turns.insert(source, 1)
+    envelopes.push(envelope)
+  }
+  t.heard(mut envelopes, mut turns)
+  if t.crowded { t.hoard(mut envelopes, mut turns)? }
+  let is_near = RELIC_LEDGER - 5 <= t.ledger.header.ledger_seq && t.ledger.header.ledger_seq < RELIC_LEDGER
+  let wanted = if is_near { t.near_relic() } else if t.chance(if t.crowded { 60 } else { 45 }) { t.scene() } else { Option<Scene>.None }
+  if wanted is .Some(scene) &&
+    (turns.get(scene.by) ?? 0) == 0 && t.ledger.accounts.has(scene.by) && !t.is_broke(scene.by) {
+    turns.insert(scene.by, 1)
+    let seq_num = t.next_number(scene.by)
+    envelopes.push(t.sealed(scene.by, seq_num, [t.step(scene.by, deed) for deed in scene.deeds])?)
+  }
+  if t.ledger.version() >= 10 { t.race(mut envelopes, mut turns)? }
+  if t.chance(8) { return envelopes }
+  for _ in 0..1 + t.below(24) {
+    let source = t.resident()
+    let before = turns.get(source) ?? 0
+    // since version 20 the validators let nobody send two at once
+    if before > 0 && t.ledger.version() >= 20 && (t.chance(95) || t.outcasts.contains(source)) { continue }
+    if t.is_broke(source) { continue }
+    turns.insert(source, before + 1)
+    envelopes.push(t.draft(source, before)?)
+  }
+  envelopes
+}
+
+/// Someone is to leave, while in the same ledger their number jumps to where those of new accounts
+/// begin, or right before that. Without a jump they have to get there one ledger earlier.
+fn Town.race(mut t: Town, mut envelopes: Vec<stellar.xdr.TransactionEnvelope>, mut turns: Map<stellar.xdr.PublicKey, i64>) fails { Problem } {
+  let start = (t.ledger.header.ledger_seq.to_i64() + 1) << 32
+  let ready = [at for at in t.sight.accounts if t.ledger.accounts.rows[at].value.sequence == start - 1]
+  let is_ready = !ready.is_empty()
+  if !is_ready && !t.chance(5) { return }
+  let .Some(at) = (if is_ready { t.one_of(ready) } else { t.someone_free() }) else { return }
+  let who = t.ledger.accounts.rows[at].value.id
+  let (helper, heir) = (t.resident(), t.resident())
+  if helper == who || heir == who || (turns.get(who) ?? 0) > 0 || (turns.get(helper) ?? 0) > 0 || t.is_broke(who) || t.is_broke(helper) { return }
+  turns.insert(who, 1)
+  let bump = stellar.xdr.Operation { source_account: .None, body: .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to: 0 }) }
+  if !is_ready && (t.ledger.version() < 19 || t.chance(40)) {
+    bump.body = .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to: start + (1 << 32) - 1 })
+    let number = t.next_number(who)
+    envelopes.push(t.sealed(who, number, [bump])?)
+    return
+  }
+  turns.insert(helper, 1)
+  let next = if is_ready { start } else { start - 2 + t.below(5).to_i64() }
+  let jump = t.bare(who, next, [bump])
+  if !is_ready {
+    jump.cond = .V2(stellar.xdr.PreconditionsV2 {
+      time_bounds: .None, ledger_bounds: .None, min_seq_num: .Some(0), min_seq_age: 0, min_seq_ledger_gap: 0, extra_signers: [],
+    })
+  }
+  envelopes.push(t.seal(who, jump)?)
+  let number = t.next_number(helper)
+  envelopes.push(t.sealed(helper, number, [t.step(helper, Deed { by: who, body: .AccountMerge(t.muxed(heir)) })])?)
+}
+
+/// Some never have enough: they write down so much and offer so much that they run into every
+/// limit there is.
+fn Town.hoard(mut t: Town, mut envelopes: Vec<stellar.xdr.TransactionEnvelope>, mut turns: Map<stellar.xdr.PublicKey, i64>) fails { Problem } {
+  let steady: Vec<u64> = [1]
+  for n in PEOPLE - HOARDERS..PEOPLE { steady.push(n) }
+  for n in steady {
+    let who = t.id(n)
+    if (turns.get(who) ?? 0) > 0 { continue }
+    let giver = t.id(0)
+    let .Some(at) = t.ledger.accounts.find(who) else {
+      if (turns.get(giver) ?? 0) > 0 { return }
+      turns.insert(giver, 1)
+      let body: stellar.xdr.OperationBody = .CreateAccount(stellar.xdr.CreateAccountOp { destination: who, starting_balance: 1_000_000 * COIN })
+      let seq_num = t.next_number(giver)
+      envelopes.push(t.sealed(giver, seq_num, [t.step(giver, Deed { by: giver, body })])?)
+      continue
+    }
+    if n == 1 || t.is_broke(who) || !t.chance(85) { continue }
+    let many = t.ledger.accounts.rows[at].value.subentries
+    turns.insert(who, 1)
+    let operations: Vec<stellar.xdr.Operation> = []
+    let wanted = t.assets[1]
+    let has_line = t.sight.lines.any({ at => t.ledger.lines.rows[at].value.owner == who && t.ledger.lines.rows[at].value.asset == line_of(wanted) })
+    if n % 2 == 1 && !has_line { operations.push(t.step(who, Deed { by: who, body: trusts(wanted, std.i64.MAX) })) }
+    if many > 915 && many <= 1_000 && t.ledger.version() >= 14 && t.chance(30) {
+      let seq_num = t.next_number(who)
+      envelopes.push(t.sealed(who, seq_num, t.full_house(who, many))?)
+      continue
+    }
+    let count = if many > 960 { 1 + t.below(20) } else { 100 }
+    for i in operations.len()..count {
+      let body: stellar.xdr.OperationBody = if n % 2 == 0 && t.ledger.version() >= 2 {
+        .ManageData(stellar.xdr.ManageDataOp { data_name: std.bytes.of_str("$many and $i"), data_value: .Some([1]) })
+      } else {
+        .CreatePassiveSellOffer(stellar.xdr.CreatePassiveSellOfferOp { selling: .Native, buying: wanted, amount: 1 + t.below(9).to_i64(), price: stellar.xdr.Price { n: 1 + t.below(3).to_i32(), d: 1 } })
+      }
+      operations.push(t.step(who, Deed { by: who, body }))
+    }
+    let seq_num = t.next_number(who)
+    envelopes.push(t.sealed(who, seq_num, operations)?)
+  }
+  // someone wants all that they offer at once
+  let buyer = t.id(1)
+  if t.chance(4) && (turns.get(buyer) ?? 0) == 0 && t.ledger.accounts.has(buyer) && !t.is_broke(buyer) {
+    turns.insert(buyer, 1)
+    let plan = stellar.xdr.ManageSellOfferOp { selling: t.assets[1], buying: .Native, amount: 1_000_000, price: stellar.xdr.Price { n: 1, d: 5 }, offer_id: 0 }
+    let seq_num = t.next_number(buyer)
+    envelopes.push(t.sealed(buyer, seq_num, [t.step(buyer, Deed { by: buyer, body: .ManageSellOffer(plan) })])?)
+  }
+}
+
+fn Town.next_number(mut t: Town, who: stellar.xdr.PublicKey) -> i64 {
+  let .Some(at) = t.ledger.accounts.find(who) else { return 0 }
+  t.ledger.accounts.rows[at].value.sequence.saturating_add(1)
+}
+
+/// All that someone can pay a fee with, or one more than that.
+fn Town.all_of(mut t: Town, who: stellar.xdr.PublicKey) -> i64 {
+  let .Some(at) = t.ledger.accounts.find(who) else { return 100 }
+  let free = (try t.ledger.spendable(t.ledger.accounts.rows[at].value)).ok() ?? 0
+  std.num.max(free, 0).saturating_add(t.below(2).to_i64())
+}
+
+/// If someone may have less than their reserve in the versions 10 to 12. The official node gives
+/// up on a transaction of theirs when one of its signatures is not needed.
+fn Town.is_broke(mut t: Town, who: stellar.xdr.PublicKey) -> bool {
+  let version = t.ledger.version()
+  if version < 10 || version > 12 { return false }
+  let .Some(at) = t.ledger.accounts.find(who) else { return false }
+  let free = (try t.ledger.spendable(t.ledger.accounts.rows[at].value)).ok() ?? 0
+  free < 100 * COIN
+}
+
+/// The validators change something now and then.
+fn Town.vote(mut t: Town) {
+  let version = t.ledger.version()
+  // nobody can stand such a reserve for long
+  if t.ledger.header.base_reserve > 100_000_000 && t.chance(20) { t.wishes.push(.BaseReserve(5_000_000)) }
+  if !t.chance(4) { return }
+  for _ in 0..1 + t.below(2) {
+    let wish: stellar.xdr.LedgerUpgrade = match t.below(if version >= 20 || t.chance(20) { 6 } else { 5 }) {
+      0 => .BaseFee([100u32, 100, 200, 50, 1000, 0][t.below(6)]),
+      1 | 2 => if version < 10 && t.chance(30) {
+        .BaseReserve([200_000_000u32, 1_500_000_000, std.u32.MAX][t.below(3)])
+      } else {
+        .BaseReserve([5_000_000u32, 10_000_000, 20_000_000, 100_000_000, 1_000_000, 0][t.below(6)])
+      },
+      3 => .MaxTxSetSize([50u32, 100, 101, 150, 1000][t.below(5)]),
+      5 => .MaxSorobanTxSetSize([1u32, 20, 100, 1000][t.below(4)]),
+      _ => if t.chance(50) { .Flags(0) } else { .Flags(t.below(9).to_u32()) },
+    }
+    t.wishes.push(wish)
+  }
+}
+
+/// A transaction of `source`, which has sent off `before` others for the same ledger.
+fn Town.draft(mut t: Town, source: stellar.xdr.PublicKey, before: i64) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let version = t.ledger.version()
+  let held: i64 = if t.ledger.accounts.find(source) is .Some(at) { t.ledger.accounts.rows[at].value.sequence } else { 0 }
+  // old versions take it for granted that the validators have looked at the numbers
+  let slip: i64 = if version >= 10 && t.chance(1) { 1 - t.below(3).to_i64() } else { 0 }
+  let seq_num = held.saturating_add(1 + before + slip)
+  if version >= 3 && t.chance(3) && t.promise(source, seq_num)? is .Some(envelope) { return envelope }
+  let operations = if version >= 14 && t.chance(15) { t.favor(source) } else {
+    let roll = t.below(40)
+    let count = if roll < 28 { 1 } else if roll < 36 { 2 + t.below(3) } else if roll < 39 { 5 + t.below(6) } else { 11 + t.below(90) }
+    t.several(source, count)
+  }
+  // the first contracts came with version 20, and they never go together with anything else
+  let prolongs = stellar.xdr.Operation { source_account: .None, body: .ExtendFootprintTtl(stellar.xdr.ExtendFootprintTtlOp { extend_to: 5, ext: .V0 }) }
+  let odd = t.below(300)
+  if odd == 0 && operations.len() < 100 { operations.push(prolongs.clone()) }
+  // no validator ever let one of these into a ledger, and none could go on after it
+  if odd > 290 && version < 20 && t.asking { operations = [prolongs] }
+  t.sealed(source, seq_num, operations)?
+}
+
+fn Town.several(mut t: Town, source: stellar.xdr.PublicKey, count: u64) -> Vec<stellar.xdr.Operation> {
+  let operations: Vec<stellar.xdr.Operation> = []
+  for _ in 0..count {
+    let by = if t.chance(80) { source } else { t.resident() }
+    let deed = t.deed(by)
+    if t.below(40) == 0 { deed.body = t.slip(deed.by, deed.body) }
+    operations.push(t.step(source, deed))
+  }
+  operations
+}
+
+/// The operation in a transaction of `source`.
+fn Town.step(mut t: Town, source: stellar.xdr.PublicKey, deed: Deed) -> stellar.xdr.Operation {
+  let named = deed.by != source || t.chance(10)
+  let source_account: Option<stellar.xdr.MuxedAccount> = if named { .Some(t.muxed(deed.by)) } else { .None }
+  stellar.xdr.Operation { source_account, body: deed.body.clone() }
+}
+
+/// Someone does things whose reserves someone else pays for.
+fn Town.favor(mut t: Town, source: stellar.xdr.PublicKey) -> Vec<stellar.xdr.Operation> {
+  let friend = if t.chance(70) { t.resident() } else { t.anyone() }
+  let (payer, guest) = if t.chance(70) { (source, friend) } else { (friend, source) }
+  let begin: stellar.xdr.OperationBody = .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: guest })
+  let operations = [t.step(source, Deed { by: payer, body: begin })]
+  if !t.ledger.accounts.has(guest) {
+    let starting_balance = if t.chance(60) { 0 } else { t.amount(100 * COIN) }
+    operations.push(t.step(source, Deed { by: payer, body: .CreateAccount(stellar.xdr.CreateAccountOp { destination: guest, starting_balance }) }))
+  }
+  for _ in 0..1 + t.below(3) {
+    let deed = t.deed(guest)
+    operations.push(t.step(source, deed))
+  }
+  if t.chance(95) { operations.push(t.step(source, Deed { by: guest, body: .EndSponsoringFutureReserves })) }
+  operations
+}
+
+/// Lets a transaction that will follow later sign for itself.
+fn Town.promise(mut t: Town, source: stellar.xdr.PublicKey, seq_num: i64) -> Option<stellar.xdr.TransactionEnvelope> fails { Problem } {
+  if source == t.id(0) { return .None }
+  let operations = t.several(source, 1)
+  let tx = t.bare(source, seq_num.saturating_add(1), operations)
+  let due = stellar.xdr.TransactionV1Envelope { tx, signatures: [] }
+  let hash = stellar.tx.hash(t.network, .Tx(due.clone())) catch { why => fail unwritable(why) }
+  t.later.push(due)
+  // at times it is just enough, or not quite
+  let needed: u32 = if t.ledger.accounts.find(source) is .Some(at) {
+    t.ledger.accounts.rows[at].value.thresholds[stellar.apply.threshold(operations[0].body)].to_u32()
+  } else { 0 }
+  let weight = [255u32, 255, std.num.max(needed, 1), std.num.max(needed, 2) - 1][t.below(4)]
+  .Some(t.sealed(source, seq_num, [stellar.xdr.Operation { source_account: .None, body: trusts_key(.PreAuthTx(hash), weight) }])?)
+}
+
+/// A transaction that nobody has signed yet.
+fn Town.bare(mut t: Town, source: stellar.xdr.PublicKey, seq_num: i64, operations: Vec<stellar.xdr.Operation>) -> stellar.xdr.Transaction {
+  let least = t.ledger.header.base_fee.to_u64() * std.num.max(operations.len(), 1)
+  let roll = t.below(100)
+  let fee = if roll == 0 { least - 1 } else if roll == 1 { 10_000_000 } else if roll < 50 { least } else { least * (1 + t.below(5)) + t.below(100) }
+  if t.asking && t.chance(8) { fee = std.num.min(t.all_of(source), std.u32.MAX.to_i64()).to_u64() }
+  let memo: stellar.xdr.Memo = match t.below(12) {
+    0 => .Text(std.bytes.of_str(["", "hello", "a text of twenty-eight signs"][t.below(3)])),
+    1 => .Id(t.luck.next()),
+    2 => .Hash([t.below(256).to_u8(); 32]),
+    3 => .Return([t.below(256).to_u8(); 32]),
+    _ => .None,
+  }
+  // only contracts have a use for this, but others can have it too
+  let calls = !operations.is_empty() && stellar.apply.is_contract(operations[0].body)
+  let ext: stellar.xdr.TransactionExt = if calls || t.below(150) == 0 {
+    let resources = stellar.xdr.SorobanResources { footprint: stellar.xdr.LedgerFootprint { read_only: [], read_write: [] }, instructions: 0, disk_read_bytes: 0, write_bytes: 0 }
+    .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: t.below(50).to_i64() })
+  } else { .V0 }
+  stellar.xdr.Transaction { source_account: t.muxed(source), fee: fee.to_u32(), seq_num, cond: t.conditions(seq_num), memo, operations: operations.clone(), ext }
+}
+
+/// A stretch of time that is mostly now.
+fn Town.hours(mut t: Town) -> stellar.xdr.TimeBounds {
+  let roll = t.below(20)
+  let last = t.ledger.header.scp_value.close_time
+  let min_time = if roll == 0 { t.now + 10_000_000 } else if roll < 4 { t.now - 100 } else if roll < 6 { [t.now, t.now + 1, last, last + 1][t.below(4)] } else { 0 }
+  // a live node leaves out what may be too late in twice the time that a ledger takes
+  let soon = t.ledger.header.scp_value.close_time + 7 + t.below(6)
+  let max_time = if roll == 1 { t.now - t.below(2) } else if roll == 2 || (t.asking && roll < 9) { soon } else if roll > 11 { t.now + 10_000_000 } else { 0 }
+  stellar.xdr.TimeBounds { min_time, max_time }
+}
+
+/// What has to be so that the transaction counts.
+fn Town.conditions(mut t: Town, seq_num: i64) -> stellar.xdr.Preconditions {
+  if t.chance(65) { return .None }
+  if t.chance(50) || (t.ledger.version() < 19 && t.chance(90)) { return .Time(t.hours()) }
+  let ledger = t.ledger.header.ledger_seq
+  let roll = t.below(20)
+  let min_ledger = if roll == 0 { ledger + 5 } else if roll < 5 { ledger + t.below(3).to_u32() } else { 0 }
+  let max_ledger = if roll == 1 { ledger + 1 } else if roll > 5 { ledger + 2 + t.below(5).to_u32() } else { 0 }
+  let ledger_bounds: Option<stellar.xdr.LedgerBounds> = if t.chance(50) { .Some(stellar.xdr.LedgerBounds { min_ledger, max_ledger }) } else { .None }
+  let extra_signers: Vec<stellar.xdr.SignerKey> = []
+  if t.chance(20) {
+    for _ in 0..1 + t.below(2) {
+      let key = t.signer_key(t.id(0))
+      if t.chance(90) && key is .PreAuthTx(_) { continue }
+      extra_signers.push(key)
+    }
+  }
+  .V2(stellar.xdr.PreconditionsV2 {
+    time_bounds: if t.chance(30) { .Some(t.hours()) } else { .None },
+    ledger_bounds,
+    min_seq_num: if t.chance(20) { .Some(seq_num - t.below(4).to_i64()) } else { .None },
+    min_seq_age: if t.chance(10) { t.below(60) } else if t.chance(2) { [t.now, t.now + 1, t.ledger.header.scp_value.close_time][t.below(3)] } else { 0 },
+    min_seq_ledger_gap: if t.chance(10) { t.below(8).to_u32() } else if t.chance(2) { ledger + t.below(3).to_u32() } else { 0 },
+    extra_signers,
+  })
+}
+
+/// The transaction in its envelope, signed by all who have to.
+fn Town.sealed(
+  mut t: Town,
+  source: stellar.xdr.PublicKey,
+  seq_num: i64,
+  operations: Vec<stellar.xdr.Operation>,
+) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let tx = t.bare(source, seq_num, operations)
+  t.seal(source, tx)?
+}
+
+fn Town.seal(mut t: Town, source: stellar.xdr.PublicKey, tx: stellar.xdr.Transaction) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let needs = needs_of(tx)
+  let extra: Vec<stellar.xdr.SignerKey> = if tx.cond is .V2(cond) { cond.extra_signers.clone() } else { [] }
+  // no validator ever let someone pay for others in an old version, but it can be asked to
+  let ahead = t.asking && t.ledger.version() < 13 && t.chance(5)
+  if !ahead && (t.ledger.version() < 13) != (t.below(200) == 0) {
+    let time_bounds: Option<stellar.xdr.TimeBounds> = if tx.cond is .Time(bounds) { .Some(bounds) } else { .None }
+    let .PublicKeyTypeEd25519(source_account_ed25519) = source
+    let old = stellar.xdr.TransactionV0 { source_account_ed25519, fee: tx.fee, seq_num: tx.seq_num, time_bounds, memo: tx.memo.clone(), operations: tx.operations.clone(), ext: .V0 }
+    let hash = stellar.tx.hash(t.network, .TxV0(stellar.xdr.TransactionV0Envelope { tx: old.clone(), signatures: [] })) catch { why => fail unwritable(why) }
+    return .TxV0(stellar.xdr.TransactionV0Envelope { tx: old, signatures: t.sign(hash, needs, extra) })
+  }
+  let hash = stellar.tx.hash(t.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] })) catch { why => fail unwritable(why) }
+  let inner = stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: t.sign(hash, needs, extra) }
+  if ahead { t.bumped(inner)? } else { t.maybe_bumped(inner)? }
+}
+
+/// Now and then someone else pays for a transaction.
+fn Town.maybe_bumped(mut t: Town, inner: stellar.xdr.TransactionV1Envelope) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  if t.ledger.version() < 13 || !t.chance(12) { return .Tx(inner.clone()) }
+  t.bumped(inner)?
+}
+
+fn Town.bumped(mut t: Town, inner: stellar.xdr.TransactionV1Envelope) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let payer = t.resident()
+  t.paid_by(payer, inner)?
+}
+
+fn Town.paid_by(mut t: Town, payer: stellar.xdr.PublicKey, inner: stellar.xdr.TransactionV1Envelope) -> stellar.xdr.TransactionEnvelope fails { Problem } {
+  let resources = if inner.tx.ext is .V1(data) { std.num.max(data.resource_fee, 0) } else { 0 }
+  let base = resources.saturating_add(t.ledger.header.base_fee.to_i64() * (inner.tx.operations.len().to_i64() + 1))
+  let fee = std.num.max(base, inner.tx.fee.to_i64() * 2) + t.below(1000).to_i64()
+  if t.asking && t.chance(20) { fee = t.all_of(payer) }
+  // as much as a node wants to see, or one less, with and without what the resources cost
+  if t.asking && t.chance(15) { fee = base - t.below(2).to_i64() - (if t.chance(30) { std.num.min(resources, base - 1) } else { 0 }) }
+  let tx = stellar.xdr.FeeBumpTransaction { fee_source: t.muxed(payer), fee, inner_tx: .Tx(inner.clone()), ext: .V0 }
+  let hash = stellar.tx.hash(t.network, .TxFeeBump(stellar.xdr.FeeBumpTransactionEnvelope { tx: tx.clone(), signatures: [] })) catch { why => fail unwritable(why) }
+  .TxFeeBump(stellar.xdr.FeeBumpTransactionEnvelope { tx, signatures: t.sign(hash, [Need { who: payer, level: 1 }], []) })
+}

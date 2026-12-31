@@ -1,0 +1,524 @@
+namespace apply_bench
+
+const MAINNET: str = "Public Global Stellar Network ; September 2015"
+
+/// Runs the classic operations of real ledgers one after the other, and
+/// compares what each did with what the network recorded.
+struct Desk {
+  network: [u8; 32]
+  ledger: Option<stellar.apply.Ledger>
+  counts: Map<str, u64>
+  /// How many differences may still be printed.
+  room: u64
+  report: Vec<str>
+  /// If contracts run too. Little is known about what they look at, so entries
+  /// that are known to be gone count, and those that are missing are noted.
+  runs: bool = false
+  gone: Set<stellar.apply.Name> = Set.new()
+  doubted: Set<stellar.apply.Name> = Set.new()
+  wanted: Set<str> = Set.new()
+  /// Other code for contracts, by the hash of what they run.
+  codes: Option<Map<str, Vec<u8>>> = .None
+}
+
+fn Desk.new(room: u64) -> Desk {
+  Desk { network: std.crypto.sha256(std.bytes.of_str(MAINNET)), ledger: .None, counts: Map.new(), room, report: [] }
+}
+
+fn Desk.say(mut d: Desk, move line: str) {
+  if d.room == 0 { return }
+  d.room -= 1
+  d.report.push(line)
+}
+
+fn Desk.close(
+  mut d: Desk,
+  now: Closed,
+) needs { stellar.apply.Contracts } fails { stellar.xdr.Error, stellar.apply.Error } {
+  d.all_moves(now)?
+  let before = d.ledger.take()
+  let settings: Vec<stellar.xdr.ConfigSettingEntry> = []
+  if before is .Some(l) && l.header.ledger_seq + 1 != now.header.ledger_seq {
+    settings = [row.value.clone() for row in l.settings.rows]
+    before = .None
+  }
+  let .Some(l) = before else {
+    // the first ledger of a run only shows what there is, and settings last
+    let l = stellar.apply.Ledger.new(d.network, now.header.clone())
+    for setting in settings {
+      l.put(stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .ConfigSetting(setting.clone()), ext: .V0 })?
+    }
+    for tx in now.applied { take_all(mut l, tx)? }
+    for upgrade in now.upgrades { take(mut l, upgrade.changes)? }
+    d.ledger = .Some(l)
+    return
+  }
+  let order = now.set.plan(d.network, l.header)?
+  let in_order = order.len() == now.applied.len()
+  for i in 0..std.num.min(order.len(), now.applied.len()) {
+    if order[i].hash != now.applied[i].hash { in_order = false }
+  }
+  bump(mut d.counts, if in_order { "ledger order: same" } else { "ledger order: DIFFERS" })
+  if !in_order {
+    d.say("${now.header.ledger_seq} the transactions are not in order")
+    for tx in now.applied { take_all(mut l, tx)? }
+    for upgrade in now.upgrades { take(mut l, upgrade.changes)? }
+    l.header = now.header.clone()
+    d.ledger = .Some(l)
+    return
+  }
+  l.header.ledger_seq = now.header.ledger_seq
+  l.header.scp_value = now.header.scp_value.clone()
+  let fees = [d.fee(mut l, order[i], now.applied[i])? for i in 0..order.len()]
+  l.note_highest(order)
+  for i in 0..order.len() {
+    if !order[i].runs_contract() { d.transaction(mut l, order[i], fees[i], now.applied[i])? }
+  }
+  let calls = [i for i in 0..order.len() if order[i].runs_contract()]
+  let terms = if d.runs && !calls.is_empty() { l.terms()? } else { Option<stellar.apply.Terms>.None }
+  let later: Map<stellar.apply.Name, u32> = Map.new()
+  if l.version() < 23 {
+    for i in calls {
+      d.contract(mut l, terms, order[i], now.applied[i])?
+      if terms is .Some(own) { d.call(mut l, own, order[i], i, fees[i], now.applied[i], mut later)? }
+      take_operations(mut l, now.applied[i])?
+      d.refund(mut l, order[i], fees[i], now.applied[i])?
+    }
+  } else {
+    for i in calls { d.contract(mut l, terms, order[i], now.applied[i])? }
+    for n in 0..calls.len() {
+      let i = calls[n]
+      if n > 0 && order[i].stage != order[calls[n - 1]].stage { l.raise_all(mut later) }
+      if terms is .Some(own) { d.call(mut l, own, order[i], i, fees[i], now.applied[i], mut later)? }
+      take_call(mut l, order[i], now.applied[i], mut later)?
+    }
+    l.raise_all(mut later)
+    for i in calls { d.refund(mut l, order[i], fees[i], now.applied[i])? }
+  }
+  for upgrade in now.upgrades { d.upgrade(mut l, upgrade)? }
+  let same = l.header.id_pool == now.header.id_pool && l.header.fee_pool == now.header.fee_pool &&
+    l.header.total_coins == now.header.total_coins && l.header.inflation_seq == now.header.inflation_seq
+  bump(mut d.counts, if same { "ledger totals: same" } else { "ledger totals: DIFFER" })
+  if !same {
+    d.say(
+      "${now.header.ledger_seq} fee pool ${now.header.fee_pool} ours ${l.header.fee_pool}, ids ${now.header.id_pool} ours ${l.header.id_pool}",
+    )
+  }
+  l.header = now.header.clone()
+  if d.runs { l.learn_new()? }
+  l.settle()
+  d.ledger = .Some(l)
+}
+
+/// Shows the ledger what a transaction found, as far as it is recorded.
+fn Desk.show(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  parts: Vec<Vec<stellar.xdr.LedgerEntryChange>>,
+) fails { stellar.xdr.Error } {
+  let seen: Set<Vec<u8>> = Set.new()
+  for changes in parts {
+    for change in changes {
+      let key = match change {
+        .Created(entry) | .Updated(entry) | .State(entry) | .Restored(entry) => stellar.state.key_of(entry),
+        .Removed(key) => key.clone(),
+      }
+      if !seen.insert(stellar.state.key_bytes(key)?) { continue }
+      let held = l.read(key)?
+      match change {
+        .State(entry) => {
+          if held is .Some(old) && bytes_of(old)? != bytes_of(entry)? { bump(mut d.counts, "entries that had drifted") }
+          l.put(entry.clone())?
+        },
+        .Created(entry) => {
+          if held is .Some(_) { bump(mut d.counts, "entries that had drifted") }
+          l.put(entry.clone())?
+          l.drop(key)?
+        },
+        _ => (),
+      }
+    }
+  }
+}
+
+fn Desk.fee(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  tx: stellar.apply.Tx,
+  official: Applied,
+) -> i64 fails { stellar.xdr.Error, stellar.apply.Error } {
+  d.show(mut l, [official.fees.clone()])?
+  let level = l.enter()
+  let fee = l.take_fee(tx) catch {
+    stellar.apply.Error.Broken(why) => {
+      bump(mut d.counts, "fee: BROKEN")
+      d.say("${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)}: $why")
+      0
+    },
+  }
+  let same = sorted(l.changes()?)? == sorted(official.fees)?
+  bump(mut d.counts, if same { "fee: same" } else { "fee: DIFFERS" })
+  if !same {
+    d.say("${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} fee")
+    d.differences(l.changes()?, official.fees)?
+  }
+  l.leave(level)
+  if !same { take(mut l, official.fees)? }
+  fee
+}
+
+fn Desk.transaction(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  tx: stellar.apply.Tx,
+  fee: i64,
+  official: Applied,
+) fails { stellar.xdr.Error } {
+  let done = effects(official.meta)
+  let place = "${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)}"
+  let parts: Vec<Vec<stellar.xdr.LedgerEntryChange>> = [done.before.clone()]
+  for changes in done.operations { parts.push(changes.clone()) }
+  parts.push(done.after.clone())
+  d.show(mut l, parts)?
+  let unknown = l.unknown()
+  let level = l.enter()
+  let effects = stellar.apply.Effects { wanted: true }
+  let result = l.apply(tx, fee, mut effects) catch {
+    stellar.apply.Error.Broken(why) => {
+      bump(mut d.counts, "transaction: BROKEN")
+      d.say("$place: $why")
+      l.undo(level)
+      take(mut l, done.before)?
+      return
+    },
+  }
+  let verdict = verdict_name(official.result.result)
+  let same_result = result_bytes(result)? == result_bytes(official.result)?
+  let same_before = sorted(effects.before)? == sorted(done.before)?
+  let same = same_result && same_before && same_operations(effects.operations, done.operations)? &&
+    sorted(effects.after)? == sorted(done.after)?
+  let blind = l.unknown() > unknown || misses_offers(result) || meets_own_offer(official.result)
+  let note = if same { "same" } else if blind { "needs entries that were never seen" } else { "DIFFERS" }
+  bump(mut d.counts, "transaction $verdict: $note")
+  if !same_before { bump(mut d.counts, "transaction $verdict: DIFFERS BEFORE ITS OPERATIONS") }
+  d.count_operations(tx, official, note)
+  if !same && !blind {
+    d.say("$place $verdict\n  official ${base64(result_bytes(official.result)?)}\n  ours     ${base64(result_bytes(result)?)}")
+    d.differences(effects.before, done.before)?
+    for i in 0..std.num.min(effects.operations.len(), done.operations.len()) {
+      d.differences(effects.operations[i], done.operations[i])?
+    }
+  }
+  if same {
+    l.leave(level)
+    return
+  }
+  l.undo(level)
+  take(mut l, done.before)?
+  for changes in done.operations { take(mut l, changes)? }
+  take(mut l, done.after)?
+}
+
+/// Compares what transactions without contracts moved with the events that are recorded about
+/// them. That needs nothing but the ledger itself.
+fn Desk.all_moves(mut d: Desk, now: Closed) fails { stellar.xdr.Error } {
+  // an upgrade is the last thing in a ledger, and goes one version up
+  let is_last = now.upgrades.any({ one => one.upgrade is .Version(_) })
+  let version = if is_last { now.header.ledger_version - 1 } else { now.header.ledger_version }
+  let places: Map<str, u64> = Map.new()
+  for i in 0..now.applied.len() { places.insert(std.enc.hex_32(now.applied[i].hash), i) }
+  for tx in now.set.plan(d.network, now.header)? {
+    if tx.runs_contract() { continue }
+    let name = std.enc.hex_32(tx.hash)
+    let i = places.get(name) ?? continue
+    d.moves("${now.header.ledger_seq} $name", version, tx, now.applied[i])
+  }
+}
+
+fn Desk.moves(mut d: Desk, place: str, version: u32, tx: stellar.apply.Tx, official: Applied) {
+  let .V4(m) = official.meta else { return }
+  let .Some((true, answers)) = operation_results(official.result) else { return }
+  for i in 0..std.num.min(m.operations.len(), answers.len()) {
+    let .OpInner(answer) = answers[i] else { continue }
+    let core = [event_text(event) for event in m.operations[i].events]
+    let ours: Vec<str> = try { [event_text(event) for event in tx.moves(d.network, version, i, answer, m.operations[i].changes)?] } catch {
+      stellar.apply.Error.Broken(why) => [why.clone()].to_vec(),
+    }
+    if core.is_empty() && ours.is_empty() { continue }
+    let kind = operation_name(tx.body.operations[i].body)
+    bump(mut d.counts, "events of $kind: ${if core == ours { "same" } else { "DIFFER" }}")
+    if core == ours { continue }
+    d.say("$place $kind")
+    for one in core { if !ours.contains(one) { d.say("  official $one") } }
+    for one in ours { if !core.contains(one) { d.say("  ours     $one") } }
+  }
+}
+
+/// If the order books ran out. The record of a failed payment does not show the
+/// offers that it found.
+fn misses_offers(result: stellar.xdr.TransactionResult) -> bool {
+  let .Some((_, operations)) = operation_results(result) else { return false }
+  operations.any({ one => one is .OpInner(.PathPaymentStrictReceive(.TooFewOffers)) ||
+    one is .OpInner(.PathPaymentStrictSend(.TooFewOffers)) })
+}
+
+/// If an offer failed because it met another one of its own account. It is not
+/// recorded which one that was.
+fn meets_own_offer(result: stellar.xdr.TransactionResult) -> bool {
+  let .Some((_, operations)) = operation_results(result) else { return false }
+  operations.any({ one => one is .OpInner(.ManageSellOffer(.CrossSelf)) || one is .OpInner(.ManageBuyOffer(.CrossSelf)) ||
+    one is .OpInner(.PathPaymentStrictReceive(.OfferCrossSelf)) || one is .OpInner(.PathPaymentStrictSend(.OfferCrossSelf)) })
+}
+
+fn Desk.count_operations(mut d: Desk, tx: stellar.apply.Tx, official: Applied, note: str) {
+  let how = if operation_results(official.result) is .Some((good, _)) { if good { "ok" } else { "failed" } } else { "not run" }
+  for op in tx.body.operations { bump(mut d.counts, "${operation_name(op.body)} $how: $note") }
+}
+
+fn same_operations(
+  ours: Vec<Vec<stellar.xdr.LedgerEntryChange>>,
+  theirs: Vec<Vec<stellar.xdr.LedgerEntryChange>>,
+) -> bool fails { stellar.xdr.Error } {
+  // nothing is recorded about the operations of a transaction that failed
+  if theirs.is_empty() { return true }
+  if ours.len() != theirs.len() { return false }
+  for i in 0..ours.len() {
+    if sorted(ours[i])? != sorted(theirs[i])? { return false }
+  }
+  true
+}
+
+/// Compares all that comes before a contract runs.
+fn Desk.contract(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  terms: Option<stellar.apply.Terms>,
+  tx: stellar.apply.Tx,
+  official: Applied,
+) fails { stellar.xdr.Error } {
+  let done = effects(official.meta)
+  d.show(mut l, [done.before.clone()])?
+  let unknown = l.unknown()
+  let level = l.enter()
+  let effects = stellar.apply.Effects { wanted: true }
+  let ready = try { l.prepare(tx, terms, mut effects)? is .Ready(_) } catch { stellar.apply.Error.Broken(_) => false }
+  let same = ready == (operation_results(official.result) is .Some(_)) && sorted(effects.before)? == sorted(done.before)?
+  let note = if same { "same" } else if l.unknown() > unknown { "needs entries that were never seen" } else { "DIFFERS" }
+  bump(mut d.counts, "contract before it runs: $note")
+  if note == "DIFFERS" {
+    d.say("${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} before a contract, ready: $ready")
+    d.differences(effects.before, done.before)?
+  }
+  if same {
+    l.leave(level)
+    return
+  }
+  l.undo(level)
+  take(mut l, done.before)?
+}
+
+/// Gives back what the contract did not use, by what is recorded about that.
+fn Desk.refund(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  tx: stellar.apply.Tx,
+  fee: i64,
+  official: Applied,
+) fails { stellar.xdr.Error, stellar.apply.Error } {
+  d.show(mut l, [official.refunds.clone()])?
+  let level = l.enter()
+  let result = official.result.clone()
+  result.fee_charged = fee
+  let (fixed, rest) = resources_paid(official.meta)
+  l.give_back(tx, tx.resource_fee() - fixed - rest, mut result) catch {
+    stellar.apply.Error.Broken(why) => d.say("${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} refund: $why"),
+  }
+  let same = result.fee_charged == official.result.fee_charged && sorted(l.changes()?)? == sorted(official.refunds)?
+  bump(mut d.counts, if same { "refund: same" } else { "refund: DIFFERS" })
+  if !same {
+    d.say(
+      "${l.header.ledger_seq} ${std.enc.hex_32(tx.hash)} refund, charged ${official.result.fee_charged} ours ${result.fee_charged}",
+    )
+    d.differences(l.changes()?, official.refunds)?
+  }
+  l.leave(level)
+  if !same { take(mut l, official.refunds)? }
+}
+
+/// Changes what the validators agreed to change, and compares what that did.
+fn Desk.upgrade(
+  mut d: Desk,
+  mut l: stellar.apply.Ledger,
+  official: stellar.xdr.UpgradeEntryMeta,
+) fails { stellar.xdr.Error, stellar.apply.Error } {
+  d.show(mut l, [official.changes.clone()])?
+  let name = match official.upgrade {
+    .Version(v) => "upgrade to version $v",
+    .BaseFee(_) => "upgrade of the base fee",
+    .MaxTxSetSize(_) => "upgrade of the size of a ledger",
+    .BaseReserve(_) => "upgrade of the base reserve",
+    .Flags(_) => "upgrade of the flags",
+    .Config(_) => "upgrade of the network settings",
+    .MaxSorobanTxSetSize(_) => "upgrade of the number of contract calls",
+  }
+  let level = l.enter()
+  let problem: Option<str> = try {
+    l.upgrade(official.upgrade)?
+    Option<str>.None
+  } catch { stellar.apply.Error.Broken(why) => .Some(why) }
+  let ours = sized_like(l.changes()?, official.changes)
+  let same = problem is .None && sorted(ours)? == sorted(official.changes)?
+  bump(mut d.counts, "$name: ${if same { "same" } else { "DIFFERS" }}, ${official.changes.len()} changes")
+  if same {
+    l.leave(level)
+    return
+  }
+  d.say("${l.header.ledger_seq} $name ${problem ?? ""}")
+  d.differences(ours, official.changes)?
+  l.undo(level)
+  take(mut l, official.changes)?
+}
+
+/// Our changes, with the size of the contracts as it was recorded: nothing here
+/// shows all of them. What is left to compare is where a size was written.
+fn sized_like(
+  move ours: Vec<stellar.xdr.LedgerEntryChange>,
+  theirs: Vec<stellar.xdr.LedgerEntryChange>,
+) -> Vec<stellar.xdr.LedgerEntryChange> {
+  let size: Option<u64> = .None
+  for change in theirs {
+    let entry = match change {
+      .Created(entry) | .Updated(entry) => entry,
+      _ => continue,
+    }
+    if entry.data is .ConfigSetting(.LiveSorobanStateSizeWindow(sizes)) { size = .Some(sizes[0]) }
+  }
+  let .Some(size) = size else { return ours }
+  for i in 0..ours.len() {
+    let entry = match ours[i] {
+      .Created(entry) | .Updated(entry) => entry.clone(),
+      _ => continue,
+    }
+    let .ConfigSetting(.LiveSorobanStateSizeWindow(sizes)) = entry.data else { continue }
+    entry.data = .ConfigSetting(.LiveSorobanStateSizeWindow(Vec.filled(sizes.len(), size)))
+    ours[i] = if ours[i] is .Created(_) { .Created(entry) } else { .Updated(entry) }
+  }
+  ours
+}
+
+fn Desk.differences(
+  mut d: Desk,
+  ours: Vec<stellar.xdr.LedgerEntryChange>,
+  theirs: Vec<stellar.xdr.LedgerEntryChange>,
+) fails { stellar.xdr.Error } {
+  let a = sorted(ours)?
+  let b = sorted(theirs)?
+  for one in b { if !a.contains(one) { d.say("  official ${base64(one.what)}") } }
+  for one in a { if !b.contains(one) { d.say("  ours     ${base64(one.what)}") } }
+}
+
+/// The record of one entry: its key, and all that was written about it.
+@derive(Eq, Ord)
+struct Story {
+  key: Vec<u8>
+  what: Vec<u8>
+}
+
+/// The network lists changes in no particular order.
+fn sorted(changes: Vec<stellar.xdr.LedgerEntryChange>) -> Vec<Story> fails { stellar.xdr.Error } {
+  let stories: Vec<Story> = []
+  for change in changes {
+    let key = match change {
+      .Created(entry) | .Updated(entry) | .State(entry) | .Restored(entry) => stellar.state.entry_key_bytes(entry)?,
+      .Removed(key) => stellar.state.key_bytes(key)?,
+    }
+    let what: Vec<u8> = []
+    stellar.xdr.LedgerEntryChange.write(change, mut what)?
+    stories.push(Story { key, what })
+  }
+  stories.sort()
+  stories
+}
+
+fn bytes_of(entry: stellar.xdr.LedgerEntry) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  stellar.xdr.LedgerEntry.write(entry, mut out)?
+  out
+}
+
+fn result_bytes(result: stellar.xdr.TransactionResult) -> Vec<u8> fails { stellar.xdr.Error } {
+  let out: Vec<u8> = []
+  stellar.xdr.TransactionResult.write(result, mut out)?
+  out
+}
+
+fn base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// Takes over what the network recorded.
+fn take(mut l: stellar.apply.Ledger, changes: Vec<stellar.xdr.LedgerEntryChange>) fails { stellar.xdr.Error } {
+  for change in changes {
+    if change is .Created(entry) && entry.data is .Offer(offer) {
+      l.header.id_pool = std.num.max(l.header.id_pool, offer.offer_id.to_u64())
+    }
+    match change {
+      .Created(entry) | .Updated(entry) | .State(entry) | .Restored(entry) => l.put(entry.clone())?,
+      .Removed(key) => l.drop(key)?,
+    }
+  }
+}
+
+fn take_operations(mut l: stellar.apply.Ledger, tx: Applied) fails { stellar.xdr.Error } {
+  let done = effects(tx.meta)
+  for changes in done.operations { take(mut l, changes)? }
+  take(mut l, done.after)?
+}
+
+fn take_all(mut l: stellar.apply.Ledger, tx: Applied) fails { stellar.xdr.Error } {
+  let done = effects(tx.meta)
+  take(mut l, tx.fees)?
+  take(mut l, done.before)?
+  for changes in done.operations { take(mut l, changes)? }
+  take(mut l, done.after)?
+  take(mut l, tx.refunds)?
+}
+
+fn verdict_name(result: stellar.xdr.TransactionResultResult) -> str {
+  match result {
+    .TxSuccess(_) | .TxFeeBumpInnerSuccess(_) => "ok",
+    .TxFailed(_) => "failed",
+    .TxFeeBumpInnerFailed(pair) => if pair.result.result is .TxFailed(_) { "failed" } else { "refused" },
+    _ => "refused",
+  }
+}
+
+fn operation_name(body: stellar.xdr.OperationBody) -> str {
+  match body {
+    .CreateAccount(_) => "create-account",
+    .Payment(_) => "payment",
+    .PathPaymentStrictReceive(_) => "path-receive",
+    .ManageSellOffer(_) => "sell-offer",
+    .CreatePassiveSellOffer(_) => "passive-offer",
+    .SetOptions(_) => "set-options",
+    .ChangeTrust(_) => "change-trust",
+    .AllowTrust(_) => "allow-trust",
+    .AccountMerge(_) => "merge",
+    .Inflation => "inflation",
+    .ManageData(_) => "manage-data",
+    .BumpSequence(_) => "bump-sequence",
+    .ManageBuyOffer(_) => "buy-offer",
+    .PathPaymentStrictSend(_) => "path-send",
+    .CreateClaimableBalance(_) => "create-claimable",
+    .ClaimClaimableBalance(_) => "claim-claimable",
+    .BeginSponsoringFutureReserves(_) => "begin-sponsoring",
+    .EndSponsoringFutureReserves => "end-sponsoring",
+    .RevokeSponsorship(_) => "revoke-sponsorship",
+    .Clawback(_) => "clawback",
+    .ClawbackClaimableBalance(_) => "clawback-claimable",
+    .SetTrustLineFlags(_) => "set-trust-flags",
+    .LiquidityPoolDeposit(_) => "pool-deposit",
+    .LiquidityPoolWithdraw(_) => "pool-withdraw",
+    .InvokeHostFunction(_) => "invoke",
+    .ExtendFootprintTtl(_) => "extend-ttl",
+    .RestoreFootprint(_) => "restore",
+  }
+}

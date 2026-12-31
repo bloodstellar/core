@@ -1,0 +1,439 @@
+namespace stellar.apply
+
+/// Contracts can be run side by side in at most this many groups.
+const MOST_GROUPS: u32 = 128
+const BUCKET_LEVELS: u32 = 11
+
+/// The network settings for contracts, taken out of the ledger.
+pub struct Settings {
+  pub code_size: u32
+  pub key_size: u32
+  pub entry_size: u32
+  pub compute: stellar.xdr.ConfigSettingContractComputeV0
+  pub storage: stellar.xdr.ConfigSettingContractLedgerCostV0
+  /// Version 23 was the first to have these.
+  pub writes: Option<stellar.xdr.ConfigSettingContractLedgerCostExtV0>
+  pub history: stellar.xdr.ConfigSettingContractHistoricalDataV0
+  pub events: stellar.xdr.ConfigSettingContractEventsV0
+  pub bandwidth: stellar.xdr.ConfigSettingContractBandwidthV0
+  /// What each kind of work counts for, in instructions and in bytes.
+  pub work: Vec<stellar.xdr.ContractCostParamEntry>
+  pub memory: Vec<stellar.xdr.ContractCostParamEntry>
+  pub archival: stellar.xdr.StateArchivalSettings
+  /// How large the state was at some of the last ledgers.
+  pub sizes: Vec<u64>
+  pub sweep: stellar.xdr.EvictionIterator
+}
+
+fn odd_setting() -> Error { .Broken("a network setting is not what its number says") }
+
+fn Ledger.setting(
+  l: Ledger,
+  id: stellar.xdr.ConfigSettingId,
+) -> view stellar.xdr.ConfigSettingEntry from { l } fails { Error } {
+  let .Some(at) = l.settings.row_of(id.code()) else { fail .Broken("network setting ${id.code()} is missing") }
+  l.settings.rows[at].value
+}
+
+/// All settings as they are now.
+pub fn Ledger.all_settings(l: Ledger) -> Settings fails { Error } {
+  let .ContractMaxSizeBytes(code_size) = l.setting(.ContractMaxSizeBytes)? else { fail odd_setting() }
+  let .ContractDataKeySizeBytes(key_size) = l.setting(.ContractDataKeySizeBytes)? else { fail odd_setting() }
+  let .ContractDataEntrySizeBytes(entry_size) = l.setting(.ContractDataEntrySizeBytes)? else { fail odd_setting() }
+  let .ContractComputeV0(compute) = l.setting(.ContractComputeV0)? else { fail odd_setting() }
+  let .ContractLedgerCostV0(storage) = l.setting(.ContractLedgerCostV0)? else { fail odd_setting() }
+  let .ContractHistoricalDataV0(history) = l.setting(.ContractHistoricalDataV0)? else { fail odd_setting() }
+  let .ContractEventsV0(events) = l.setting(.ContractEventsV0)? else { fail odd_setting() }
+  let .ContractBandwidthV0(bandwidth) = l.setting(.ContractBandwidthV0)? else { fail odd_setting() }
+  let .ContractCostParamsCpuInstructions(work) = l.setting(.ContractCostParamsCpuInstructions)? else {
+    fail odd_setting()
+  }
+  let .ContractCostParamsMemoryBytes(memory) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
+  let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
+  let .LiveSorobanStateSizeWindow(sizes) = l.setting(.LiveSorobanStateSizeWindow)? else { fail odd_setting() }
+  let .EvictionIterator(sweep) = l.setting(.EvictionIterator)? else { fail odd_setting() }
+  let writes: Option<stellar.xdr.ConfigSettingContractLedgerCostExtV0> = .None
+  if l.version() >= 23 && l.setting(.ContractLedgerCostExtV0)? is .ContractLedgerCostExtV0(later) { writes = .Some(later) }
+  Settings {
+    code_size,
+    key_size,
+    entry_size,
+    compute,
+    storage: storage.clone(),
+    writes,
+    history,
+    events,
+    bandwidth,
+    work: work.clone(),
+    memory: memory.clone(),
+    archival,
+    sizes: sizes.clone(),
+    sweep,
+  }
+}
+
+/// Writes a setting down, over the one that was there.
+fn Ledger.set(mut l: Ledger, move setting: stellar.xdr.ConfigSettingEntry) {
+  let _ = l.settings.add(stellar.state.config_id(setting).code(), Row { value: setting, modified: l.header.ledger_seq })
+}
+
+/// The settings that version 20 began with. The validators raised most of them
+/// soon after.
+fn Ledger.start_contracts(mut l: Ledger) {
+  l.set(.ContractMaxSizeBytes(2_000))
+  l.set(.ContractDataKeySizeBytes(200))
+  l.set(.ContractDataEntrySizeBytes(2_000))
+  l.set(.ContractComputeV0(stellar.xdr.ConfigSettingContractComputeV0 {
+    ledger_max_instructions: 2_500_000,
+    tx_max_instructions: 2_500_000,
+    fee_rate_per_instructions_increment: 100,
+    tx_memory_limit: 2_000_000,
+  }))
+  l.set(.ContractLedgerCostV0(stellar.xdr.ConfigSettingContractLedgerCostV0 {
+    ledger_max_disk_read_entries: 3,
+    ledger_max_disk_read_bytes: 3_200,
+    ledger_max_write_ledger_entries: 2,
+    ledger_max_write_bytes: 3_200,
+    tx_max_disk_read_entries: 3,
+    tx_max_disk_read_bytes: 3_200,
+    tx_max_write_ledger_entries: 2,
+    tx_max_write_bytes: 3_200,
+    fee_disk_read_ledger_entry: 5_000,
+    fee_write_ledger_entry: 20_000,
+    fee_disk_read1_kb: 1_000,
+    soroban_state_target_size_bytes: 32_212_254_720,
+    rent_fee1_kb_soroban_state_size_low: 1_000,
+    rent_fee1_kb_soroban_state_size_high: 10_000,
+    soroban_state_rent_fee_growth_factor: 1,
+  }))
+  l.set(.ContractHistoricalDataV0(stellar.xdr.ConfigSettingContractHistoricalDataV0 { fee_historical1_kb: 100 }))
+  l.set(.ContractEventsV0(stellar.xdr.ConfigSettingContractEventsV0 {
+    tx_max_contract_events_size_bytes: 200,
+    fee_contract_events1_kb: 200,
+  }))
+  l.set(.ContractBandwidthV0(stellar.xdr.ConfigSettingContractBandwidthV0 {
+    ledger_max_txs_size_bytes: 10_000,
+    tx_max_size_bytes: 10_000,
+    fee_tx_size1_kb: 2_000,
+  }))
+  l.set(.ContractExecutionLanes(stellar.xdr.ConfigSettingContractExecutionLanesV0 { ledger_max_tx_count: 1 }))
+  l.set(.ContractCostParamsCpuInstructions(priced([], KINDS_20, WORK_20)))
+  l.set(.ContractCostParamsMemoryBytes(priced([], KINDS_20, MEMORY_20)))
+  l.set(.StateArchival(stellar.xdr.StateArchivalSettings {
+    max_entry_ttl: 1_054_080,
+    min_temporary_ttl: 16,
+    min_persistent_ttl: 4_096,
+    persistent_rent_rate_denominator: 252_480,
+    temp_rent_rate_denominator: 2_524_800,
+    max_entries_to_archive: 100,
+    live_soroban_state_size_window_sample_size: 30,
+    live_soroban_state_size_window_sample_period: 64,
+    eviction_scan_size: 100_000,
+    starting_eviction_scan_level: 6,
+  }))
+  l.set(.LiveSorobanStateSizeWindow(Vec.filled(30, l.stored)))
+  l.set(.EvictionIterator(stellar.xdr.EvictionIterator {
+    bucket_list_level: 6,
+    is_curr_bucket: true,
+    bucket_file_offset: 0,
+  }))
+}
+
+/// The prices with those of a table written over them, for `kinds` kinds of
+/// work in all.
+priv fn priced(
+  old: Vec<stellar.xdr.ContractCostParamEntry>,
+  kinds: u64,
+  table: [(u64, i64, i64)],
+) -> Vec<stellar.xdr.ContractCostParamEntry> {
+  let prices = Vec.filled(kinds, stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: 0, linear_term: 0 })
+  for kind in 0..std.num.min(kinds, old.len()) { prices[kind] = old[kind] }
+  for (kind, const_term, linear_term) in table {
+    prices[kind] = stellar.xdr.ContractCostParamEntry { ext: .V0, const_term, linear_term }
+  }
+  prices
+}
+
+fn Ledger.reprice(
+  mut l: Ledger,
+  kinds: u64,
+  work: [(u64, i64, i64)],
+  memory: [(u64, i64, i64)],
+) fails { Error } {
+  let .ContractCostParamsCpuInstructions(prices) = l.setting(.ContractCostParamsCpuInstructions)? else {
+    fail odd_setting()
+  }
+  let raised = priced(prices, kinds, work)
+  l.set(.ContractCostParamsCpuInstructions(raised))
+  let .ContractCostParamsMemoryBytes(sizes) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
+  let grown = priced(sizes, kinds, memory)
+  l.set(.ContractCostParamsMemoryBytes(grown))
+}
+
+/// What version 23 brought: contracts that run side by side, rent by the size
+/// of the contracts alone, and the pace of the ledgers.
+fn Ledger.start_groups(mut l: Ledger) fails { Error } {
+  l.set(.ContractParallelComputeV0(stellar.xdr.ConfigSettingContractParallelComputeV0 {
+    ledger_max_dependent_tx_clusters: 1,
+  }))
+  l.set(.ScpTiming(stellar.xdr.ConfigSettingScpTiming {
+    ledger_target_close_time_milliseconds: 5_000,
+    nomination_timeout_initial_milliseconds: 1_000,
+    nomination_timeout_increment_milliseconds: 1_000,
+    ballot_timeout_initial_milliseconds: 1_000,
+    ballot_timeout_increment_milliseconds: 1_000,
+  }))
+  let .ContractLedgerCostV0(old) = l.setting(.ContractLedgerCostV0)? else { fail odd_setting() }
+  let storage = stellar.xdr.ConfigSettingContractLedgerCostV0 {
+    soroban_state_target_size_bytes: 3_000_000_000,
+    rent_fee1_kb_soroban_state_size_low: -17_000,
+    rent_fee1_kb_soroban_state_size_high: 10_000,
+    ..old
+  }
+  l.set(.ContractLedgerCostExtV0(stellar.xdr.ConfigSettingContractLedgerCostExtV0 {
+    tx_max_footprint_entries: storage.tx_max_disk_read_entries,
+    fee_write1_kb: 3_500,
+  }))
+  l.set(.ContractLedgerCostV0(storage))
+  let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
+  l.set(.StateArchival(stellar.xdr.StateArchivalSettings {
+    persistent_rent_rate_denominator: 1_215,
+    temp_rent_rate_denominator: 2_430,
+    ..archival
+  }))
+}
+
+/// Changes how many contracts a ledger may call.
+fn Ledger.limit_calls(mut l: Ledger, most: u32) {
+  l.set(.ContractExecutionLanes(stellar.xdr.ConfigSettingContractExecutionLanesV0 { ledger_max_tx_count: most }))
+}
+
+/// Version 26 lets the validators freeze entries.
+fn Ledger.start_freezing(mut l: Ledger) {
+  l.set(.FrozenLedgerKeys(stellar.xdr.FrozenLedgerKeys { keys: [] }))
+  l.set(.FreezeBypassTxs(stellar.xdr.FreezeBypassTxs { tx_hashes: [] }))
+}
+
+/// Takes over which entries are frozen, from the settings.
+pub fn Ledger.load_frozen(mut l: Ledger) fails { Error } {
+  if l.version() < 26 { return }
+  let accounts: Set<stellar.xdr.PublicKey> = Set.new()
+  let lines: Set<LineKey> = Set.new()
+  let pieces: Set<Name> = Set.new()
+  let .FrozenLedgerKeys(frozen) = l.setting(.FrozenLedgerKeys)? else { fail odd_setting() }
+  for raw in frozen.keys {
+    match try { stellar.xdr.LedgerKey.decode(raw)? } catch { why => fail unreadable(why) } {
+      .Account(k) => { let _ = accounts.insert(k.account_id) },
+      .Trustline(k) => { let _ = lines.insert(LineKey { owner: k.account_id, asset: k.asset }) },
+      _ => { let _ = pieces.insert(Name { hash: std.crypto.sha256(raw) }) },
+    }
+  }
+  let unfrozen: Set<Name> = Set.new()
+  let .FreezeBypassTxs(let_pass) = l.setting(.FreezeBypassTxs)? else { fail odd_setting() }
+  for hash in let_pass.tx_hashes { let _ = unfrozen.insert(Name { hash }) }
+  l.frozen_accounts = accounts
+  l.frozen_lines = lines
+  l.frozen_pieces = pieces
+  l.unfrozen = unfrozen
+}
+
+/// The changes of the settings that a proposal lists, if it can be taken. A
+/// proposal is something temporary that a contract stores under the hash of the
+/// list.
+fn Ledger.proposal(
+  l: Ledger,
+  key: stellar.xdr.ConfigUpgradeSetKey,
+) -> Option<Vec<stellar.xdr.ConfigSettingEntry>> fails { stellar.xdr.Error } {
+  let place: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData {
+    contract: .Contract(key.contract_id),
+    key: .Bytes(key.content_hash.to_vec()),
+    durability: .Temporary,
+  })
+  let name = piece_name(place)?
+  let .Some(entry) = l.pieces.read(name)? else { return .None }
+  if !l.lasts(name) { return .None }
+  let .ContractData(held) = entry.data else { return .None }
+  let .Bytes(raw) = held.val else { return .None }
+  if std.crypto.sha256(raw) != key.content_hash { return .None }
+  let .Some(set) = (try stellar.xdr.ConfigUpgradeSet.decode(raw)).ok() else { return .None }
+  if set.updated_entry.is_empty() { return .None }
+  let last: i32 = -1
+  for setting in set.updated_entry {
+    let id = stellar.state.config_id(setting).code()
+    if id <= last || !allowed(setting, l.version()) { return .None }
+    last = id
+  }
+  .Some(set.updated_entry.clone())
+}
+
+/// If validators may choose this setting. They cannot go below what a small
+/// contract needs, and some settings are only for the network itself.
+fn allowed(setting: stellar.xdr.ConfigSettingEntry, version: u32) -> bool {
+  match setting {
+    .ContractMaxSizeBytes(most) => most >= 2_000,
+    .ContractDataKeySizeBytes(most) => most >= 200,
+    .ContractDataEntrySizeBytes(most) => most >= 2_000,
+    .ContractCostParamsCpuInstructions(prices) | .ContractCostParamsMemoryBytes(prices) => {
+      prices.len() == kinds_of_work(version) && prices.all({ price => price.const_term >= 0 && price.linear_term >= 0 })
+    },
+    .ContractExecutionLanes(_) => true,
+    .ContractBandwidthV0(s) => {
+      s.fee_tx_size1_kb >= 0 && s.tx_max_size_bytes >= 10_000 && s.ledger_max_txs_size_bytes >= s.tx_max_size_bytes
+    },
+    .ContractComputeV0(s) => {
+      s.fee_rate_per_instructions_increment >= 0 && s.tx_max_instructions >= 2_500_000 &&
+        s.ledger_max_instructions >= s.tx_max_instructions && s.tx_memory_limit >= 2_000_000
+    },
+    .ContractHistoricalDataV0(s) => s.fee_historical1_kb >= 0,
+    .ContractLedgerCostV0(s) => {
+      s.tx_max_disk_read_entries >= 3 && s.ledger_max_disk_read_entries >= s.tx_max_disk_read_entries &&
+        s.tx_max_disk_read_bytes >= 3_200 && s.ledger_max_disk_read_bytes >= s.tx_max_disk_read_bytes &&
+        s.tx_max_write_ledger_entries >= 2 && s.ledger_max_write_ledger_entries >= s.tx_max_write_ledger_entries &&
+        s.tx_max_write_bytes >= 3_200 && s.ledger_max_write_bytes >= s.tx_max_write_bytes &&
+        s.fee_disk_read_ledger_entry >= 0 && s.fee_write_ledger_entry >= 0 && s.fee_disk_read1_kb >= 0 &&
+        s.soroban_state_target_size_bytes > 0 && s.rent_fee1_kb_soroban_state_size_high >= 0
+    },
+    .ContractEventsV0(s) => s.tx_max_contract_events_size_bytes >= 200 && s.fee_contract_events1_kb >= 0,
+    .StateArchival(s) => {
+      s.max_entry_ttl >= 1_054_080 && s.min_temporary_ttl >= 16 && s.min_persistent_ttl >= 10 &&
+        s.persistent_rent_rate_denominator > 0 && s.temp_rent_rate_denominator > 0 &&
+        s.live_soroban_state_size_window_sample_size >= 1 && s.live_soroban_state_size_window_sample_period >= 1 &&
+        s.starting_eviction_scan_level >= 1 && s.starting_eviction_scan_level < BUCKET_LEVELS &&
+        s.max_entry_ttl > s.min_persistent_ttl && s.max_entry_ttl > s.min_temporary_ttl
+    },
+    .ContractParallelComputeV0(s) => {
+      version >= 23 && s.ledger_max_dependent_tx_clusters > 0 && s.ledger_max_dependent_tx_clusters < MOST_GROUPS
+    },
+    .ContractLedgerCostExtV0(s) => version >= 23 && s.tx_max_footprint_entries >= 3 && s.fee_write1_kb >= 0,
+    .ScpTiming(s) => {
+      version >= 23 && within(s.ledger_target_close_time_milliseconds, 4_000, 5_000) &&
+        within(s.nomination_timeout_initial_milliseconds, 750, 2_500) &&
+        within(s.nomination_timeout_increment_milliseconds, 750, 2_000) &&
+        within(s.ballot_timeout_initial_milliseconds, 750, 2_500) &&
+        within(s.ballot_timeout_increment_milliseconds, 750, 2_000)
+    },
+    .FrozenLedgerKeysDelta(delta) => {
+      version >= 26 && delta.keys_to_freeze.all({ raw => can_freeze(raw) }) &&
+        delta.keys_to_unfreeze.all({ raw => can_freeze(raw) })
+    },
+    .FreezeBypassTxsDelta(_) => version >= 26,
+    .LiveSorobanStateSizeWindow(_) | .EvictionIterator(_) | .FrozenLedgerKeys(_) | .FreezeBypassTxs(_) => false,
+  }
+}
+
+priv fn within(n: u32, least: u32, most: u32) -> bool { n >= least && n <= most }
+
+priv fn kinds_of_work(version: u32) -> u64 {
+  if version < 21 {
+    KINDS_20
+  } else if version < 22 {
+    KINDS_21
+  } else if version < 25 {
+    KINDS_22
+  } else if version < 26 {
+    KINDS_25
+  } else if version < 30 {
+    KINDS_26
+  } else {
+    KINDS_30
+  }
+}
+
+priv fn can_freeze(raw: Vec<u8>) -> bool {
+  let .Some(key) = (try stellar.xdr.LedgerKey.decode(raw)).ok() else { return false }
+  match key {
+    .Account(_) | .ContractData(_) | .ContractCode(_) => true,
+    .Trustline(k) => match k.asset {
+      .PoolShare(_) => false,
+      .Native => true,
+      .CreditAlphanum4(a) => a.issuer != k.account_id,
+      .CreditAlphanum12(a) => a.issuer != k.account_id,
+    },
+    _ => false,
+  }
+}
+
+/// Changes the settings that a proposal lists.
+fn Ledger.adopt(mut l: Ledger, move changes: Vec<stellar.xdr.ConfigSettingEntry>) fails { Error } {
+  let other_window = false
+  let other_memory = false
+  for change in changes {
+    match change {
+      .FrozenLedgerKeysDelta(delta) => {
+        let .FrozenLedgerKeys(frozen) = l.setting(.FrozenLedgerKeys)? else { fail odd_setting() }
+        let keys = revised(frozen.keys, delta.keys_to_freeze, delta.keys_to_unfreeze)
+        l.set(.FrozenLedgerKeys(stellar.xdr.FrozenLedgerKeys { keys }))
+        continue
+      },
+      .FreezeBypassTxsDelta(delta) => {
+        let .FreezeBypassTxs(let_pass) = l.setting(.FreezeBypassTxs)? else { fail odd_setting() }
+        let names = revised(named(let_pass.tx_hashes), named(delta.add_txs), named(delta.remove_txs))
+        l.set(.FreezeBypassTxs(stellar.xdr.FreezeBypassTxs { tx_hashes: [name.hash for name in names] }))
+        continue
+      },
+      .StateArchival(next) => {
+        let .StateArchival(old) = l.setting(.StateArchival)? else { fail odd_setting() }
+        let same = old.live_soroban_state_size_window_sample_size == next.live_soroban_state_size_window_sample_size
+        if !same { other_window = true }
+      },
+      .ContractCostParamsMemoryBytes(_) => other_memory = true,
+      _ => (),
+    }
+    l.set(change.clone())
+  }
+  if other_window { l.refit_window()? }
+  if other_memory { l.recount_size()? }
+}
+
+priv fn named(hashes: Vec<[u8; 32]>) -> Vec<Name> { [Name { hash } for hash in hashes] }
+
+/// A sorted list without the entries that go and with those that come.
+priv fn revised<T: std.Clone + std.Eq + std.Ord>(old: Vec<T>, come: Vec<T>, go: Vec<T>) -> Vec<T> {
+  let all = [one.clone() for one in old]
+  for one in come { all.push(one.clone()) }
+  all.sort()
+  let kept: Vec<T> = []
+  for one in all {
+    if go.contains(one) || kept.contains(one) { continue }
+    kept.push(one.clone())
+  }
+  kept
+}
+
+/// Makes the list of sizes as long as the settings want it: the oldest go, or
+/// the oldest counts more than once.
+priv fn Ledger.refit_window(mut l: Ledger) fails { Error } {
+  let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
+  let .LiveSorobanStateSizeWindow(old) = l.setting(.LiveSorobanStateSizeWindow)? else { fail odd_setting() }
+  let want = archival.live_soroban_state_size_window_sample_size.to_u64()
+  let sizes: Vec<u64> = []
+  if want < old.len() {
+    for i in old.len() - want .. old.len() { sizes.push(old[i]) }
+  } else {
+    for _ in old.len()..want { sizes.push(old[0]) }
+    for size in old { sizes.push(size) }
+  }
+  l.set(.LiveSorobanStateSizeWindow(sizes))
+}
+
+/// Notes the size of the state every now and then. It is the size after the
+/// ledger before.
+fn Ledger.sample_size(mut l: Ledger) fails { Error } {
+  let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
+  if l.header.ledger_seq % archival.live_soroban_state_size_window_sample_period != 0 { return }
+  let .LiveSorobanStateSizeWindow(old) = l.setting(.LiveSorobanStateSizeWindow)? else { fail odd_setting() }
+  let sizes = [old[i] for i in 1..old.len()]
+  // before version 23 all the buckets counted, not only contracts
+  sizes.push(if l.version() < 23 { l.stored } else { l.size })
+  l.set(.LiveSorobanStateSizeWindow(sizes))
+}
+
+/// Counts the size of the state anew because it is counted in another way now,
+/// and forgets what it was before.
+fn Ledger.recount_size(mut l: Ledger) fails { Error } {
+  l.size = l.size_before()?
+  if l.version() < 23 { return }
+  let .LiveSorobanStateSizeWindow(old) = l.setting(.LiveSorobanStateSizeWindow)? else { fail odd_setting() }
+  let sizes = Vec.filled(old.len(), l.size)
+  l.set(.LiveSorobanStateSizeWindow(sizes))
+}

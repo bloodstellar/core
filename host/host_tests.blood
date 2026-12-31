@@ -1,0 +1,204 @@
+namespace stellar.host
+
+// The name of a network is also the secret key of the account that owns
+// everything in it.
+const PLACE: [u8; 32] = [7; 32]
+const FEE: i64 = 50_000_000
+const DAY: u32 = 10
+/// How much work it is to call the contract, from version 20 on. A host that is built to try
+/// calls counts more than that, and does not agree with the network.
+const WORK: [u64; 11] = [
+  2_021_979, 1_144_385, 1_144_385, 746_317, 746_317, 746_317, 750_565, 750_565, 494_904, 495_272, 495_272,
+]
+
+/// A network with a single account, that closes a ledger for each thing it is
+/// asked to do.
+struct Place {
+  l: stellar.apply.Ledger
+  buckets: stellar.buckets.Buckets
+}
+
+fn owner() -> [u8; 32] { std.crypto.ed25519_public(PLACE) }
+
+/// A network of version `version` that lets contracts do a bit more than the
+/// settings a network begins with, and keeps things for only ten ledgers.
+fn Place.new(
+  version: u32,
+) -> Place needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
+  let (l, buckets) = stellar.apply.genesis(PLACE)?
+  let p = Place { l, buckets }
+  let raw: Vec<u8> = []
+  stellar.xdr.LedgerUpgrade.write(.Version(version), mut raw)
+  let _ = p.close([raw], [])?
+  let s = p.l.all_settings()?
+  p.set(.ContractMaxSizeBytes(10_000))?
+  p.set(.ContractComputeV0(stellar.xdr.ConfigSettingContractComputeV0 { tx_max_instructions: 100_000_000, tx_memory_limit: 40_000_000, ..s.compute }))?
+  p.set(.ContractLedgerCostV0(stellar.xdr.ConfigSettingContractLedgerCostV0 {
+    tx_max_disk_read_bytes: 100_000,
+    tx_max_write_bytes: 100_000,
+    ..s.storage.clone()
+  }))?
+  p.set(.StateArchival(stellar.xdr.StateArchivalSettings { min_persistent_ttl: DAY, ..s.archival }))?
+  p.l.settle()
+  p
+}
+
+fn Place.set(mut p: Place, move setting: stellar.xdr.ConfigSettingEntry) fails { stellar.xdr.Error } {
+  p.l.put(stellar.xdr.LedgerEntry { last_modified_ledger_seq: p.l.header.ledger_seq, data: .ConfigSetting(setting), ext: .V0 })?
+}
+
+fn Place.close(
+  mut p: Place,
+  move upgrades: Vec<Vec<u8>>,
+  txs: Vec<stellar.apply.Tx>,
+) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.apply.Contracts } fails { stellar.apply.Error } {
+  let close_time = 1_600_000_000 + p.l.header.ledger_seq.to_u64() * 5
+  let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time, upgrades, ext: .Basic }
+  p.l.close(mut p.buckets, value, txs)?
+}
+
+/// What a contract may look at and what it may change.
+struct Reach {
+  reads: Vec<stellar.xdr.LedgerKey> = []
+  writes: Vec<stellar.xdr.LedgerKey> = []
+  instructions: u32 = 50_000_000
+}
+
+/// Closes a ledger with one contract operation in it, and gives its result.
+fn Place.ask(
+  mut p: Place,
+  move body: stellar.xdr.OperationBody,
+  reach: Reach,
+) -> stellar.xdr.OperationResultTr needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
+  let id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(owner())
+  let .Some(entry) = p.l.read(.Account(stellar.xdr.LedgerKeyAccount { account_id: id }))? else { fail .End }
+  let .Account(account) = entry.data else { fail .End }
+  let resources = stellar.xdr.SorobanResources {
+    footprint: stellar.xdr.LedgerFootprint { read_only: reach.reads.clone(), read_write: reach.writes.clone() },
+    instructions: reach.instructions,
+    disk_read_bytes: 50_000,
+    write_bytes: 50_000,
+  }
+  let tx = stellar.xdr.Transaction {
+    source_account: .Ed25519(owner()),
+    fee: FEE.to_u32() + 100,
+    seq_num: account.seq_num + 1,
+    cond: .None,
+    memo: .None,
+    operations: [stellar.xdr.Operation { source_account: .None, body }],
+    ext: .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: FEE }),
+  }
+  let ready = stellar.apply.Tx.of(PLACE, .Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }))?
+  let key = owner()
+  ready.signatures.push(stellar.xdr.DecoratedSignature {
+    hint: [key[28], key[29], key[30], key[31]],
+    signature: std.crypto.ed25519_sign_bytes(PLACE, ready.hash).to_vec(),
+  })
+  let results = p.close([], [ready])?
+  match results[0].result.result {
+    .TxSuccess(ops) | .TxFailed(ops) => if ops[0] is .OpInner(answer) { answer.clone() } else { fail .Value },
+    _ => fail .Value,
+  }
+}
+
+fn Place.wait(mut p: Place, ledgers: u32) needs { stellar.apply.Contracts } fails { stellar.apply.Error } {
+  for _ in 0..ledgers { let _ = p.close([], [])? }
+}
+
+fn call(function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> stellar.xdr.OperationBody {
+  .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: function.clone(), auth: auth.clone() })
+}
+
+/// Until when an entry is paid for.
+fn Place.lasts(p: Place, key: stellar.xdr.LedgerKey) -> u32 fails { stellar.xdr.Error } {
+  let life = stellar.xdr.LedgerKeyTtl { key_hash: stellar.apply.piece_name(key)?.hash }
+  let .Some(entry) = p.l.read(.Ttl(life))? else { return 0 }
+  if entry.data is .Ttl(life) { life.live_until_ledger_seq } else { 0 }
+}
+
+fn same(answer: stellar.xdr.OperationResultTr, expected: stellar.xdr.OperationResultTr) -> bool fails { stellar.xdr.Error } {
+  let a: Vec<u8> = []
+  let b: Vec<u8> = []
+  stellar.xdr.OperationResultTr.write(answer, mut a)?
+  stellar.xdr.OperationResultTr.write(expected, mut b)?
+  a == b
+}
+
+/// What the network writes down about a call that gave 42 and said nothing.
+fn forty_two() -> [u8; 32] fails { stellar.xdr.Error } {
+  let said: Vec<u8> = []
+  stellar.xdr.ScVal.write(.U32(42), mut said)?
+  stellar.xdr.put_u32(mut said, 0)
+  std.crypto.sha256(said)
+}
+
+test "a contract written in Blood lives and dies in every version" {
+  provide { std.sys.SystemFs, Native, Hosts } {
+    let wasm = std.sys.Fs.read("host/testdata/hello.wasm")?
+    let hash = std.crypto.sha256(wasm)
+    let code: stellar.xdr.LedgerKey = .ContractCode(stellar.xdr.LedgerKeyContractCode { hash })
+    let preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress {
+      address: .Account(.PublicKeyTypeEd25519(owner())),
+      salt: [1; 32],
+    })
+    let naming: Vec<u8> = []
+    let name: stellar.xdr.HashIdPreimage = .ContractId(stellar.xdr.HashIdPreimageContractId {
+      network_id: PLACE,
+      contract_id_preimage: preimage.clone(),
+    })
+    stellar.xdr.HashIdPreimage.write(name, mut naming)?
+    let contract: stellar.xdr.ScAddress = .Contract(std.crypto.sha256(naming))
+    let instance: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData {
+      contract,
+      key: .LedgerKeyContractInstance,
+      durability: .Persistent,
+    })
+    let made = stellar.xdr.CreateContractArgs { contract_id_preimage: preimage, executable: .Wasm(hash) }
+    let consent = stellar.xdr.SorobanAuthorizationEntry {
+      credentials: .SourceAccount,
+      root_invocation: stellar.xdr.SorobanAuthorizedInvocation {
+        function: .CreateContractHostFn(made.clone()),
+        sub_invocations: [],
+      },
+    }
+    let hello = call(
+      .InvokeContract(stellar.xdr.InvokeContractArgs { contract_address: contract, function_name: b"hello".to_vec(), args: [] }),
+      [],
+    )
+    let both = Reach { reads: [instance.clone(), code.clone()] }
+
+    for version in 20..=stellar.apply.NEWEST {
+      let p = Place.new(version)?
+      assert same(p.ask(hello.clone(), both)?, .InvokeHostFunction(.Trapped))?
+
+      let brought = p.ask(call(.UploadContractWasm(wasm.clone()), []), Reach { writes: [code.clone()] })?
+      assert brought is .InvokeHostFunction(.Success(_))
+      let made_it = p.ask(
+        call(.CreateContract(made.clone()), [consent.clone()]),
+        Reach { reads: [code.clone()], writes: [instance.clone()] },
+      )?
+      assert made_it is .InvokeHostFunction(.Success(_))
+      p.l.watched = true
+      assert same(p.ask(hello.clone(), both)?, .InvokeHostFunction(.Success(forty_two()?)))?
+      assert p.l.effects[0].instructions == WORK[version.to_u64() - 20]
+      assert same(p.ask(hello.clone(), Reach { instructions: 1_000, ..both.clone() })?, .InvokeHostFunction(.ResourceLimitExceeded))?
+
+      let longer: stellar.xdr.OperationBody = .ExtendFootprintTtl(stellar.xdr.ExtendFootprintTtlOp { ext: .V0, extend_to: 20 })
+      assert same(p.ask(longer, both)?, .ExtendFootprintTtl(.Success))?
+      assert p.lasts(code)? == p.l.header.ledger_seq + 20
+      p.wait(20)?
+      assert same(p.ask(hello.clone(), both)?, .InvokeHostFunction(.EntryArchived))?
+
+      let back: stellar.xdr.OperationBody = .RestoreFootprint(stellar.xdr.RestoreFootprintOp { ext: .V0 })
+      assert same(p.ask(back, Reach { writes: [instance.clone(), code.clone()] })?, .RestoreFootprint(.Success))?
+      assert p.lasts(instance)? == p.l.header.ledger_seq + DAY - 1
+      assert same(p.ask(hello.clone(), both)?, .InvokeHostFunction(.Success(forty_two()?)))?
+      assert p.l.troubles.is_empty()
+
+      // a file that is too long is refused with the answer that was there before anyone looked
+      p.set(.ContractMaxSizeBytes(2_000))?
+      let long = p.ask(call(.UploadContractWasm(Vec.filled(2_001, 0)), []), Reach {})?
+      assert same(long, .InvokeHostFunction(.Success([0; 32])))?
+    }
+  }
+}

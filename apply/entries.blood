@@ -1,0 +1,211 @@
+namespace stellar.apply
+
+/// Why an operation did not go through.
+pub enum Stop {
+  /// The operation answers with a failure of its own.
+  Refused(stellar.xdr.OperationResultTr)
+  TooManySubentries
+  TooManySponsoring
+  WorkLimit
+  /// The ledger is not in a state this can happen in. The network answers
+  /// with an internal error.
+  Broken(str)
+}
+
+/// An account, with the optional parts of its wire form laid out flat.
+pub struct Account {
+  pub id: stellar.xdr.PublicKey
+  pub balance: i64
+  pub sequence: i64
+  pub subentries: u32 = 0
+  pub inflation_dest: Option<stellar.xdr.PublicKey> = .None
+  pub flags: u32 = 0
+  pub home_domain: Vec<u8> = []
+  pub thresholds: [u8; 4]
+  pub signers: Vec<stellar.xdr.Signer> = []
+  /// How many of the three extensions below the wire form has.
+  pub extensions: u8 = 0
+  pub buying: i64 = 0
+  pub selling: i64 = 0
+  pub sponsored: u32 = 0
+  pub sponsoring: u32 = 0
+  /// One slot for each signer, once there is a second extension.
+  pub signer_sponsors: Vec<Option<stellar.xdr.PublicKey>> = []
+  pub sequence_ledger: u32 = 0
+  pub sequence_time: u64 = 0
+}
+
+pub struct Line {
+  pub owner: stellar.xdr.PublicKey
+  pub asset: stellar.xdr.TrustLineAsset
+  pub balance: i64 = 0
+  pub limit: i64
+  pub flags: u32 = 0
+  /// How many of the two extensions below the wire form has.
+  pub extensions: u8 = 0
+  pub buying: i64 = 0
+  pub selling: i64 = 0
+  pub pool_uses: i32 = 0
+}
+
+/// A liquidity pool. Its fee is always 30 basis points.
+pub struct Pool {
+  pub id: [u8; 32]
+  pub a: stellar.xdr.Asset
+  pub b: stellar.xdr.Asset
+  pub reserve_a: i64 = 0
+  pub reserve_b: i64 = 0
+  pub shares: i64 = 0
+  pub lines: i64 = 0
+}
+
+pub const POOL_FEE: i32 = 30
+
+pub fn Account.of(move e: stellar.xdr.AccountEntry) -> Account {
+  let a = Account {
+    id: e.account_id,
+    balance: e.balance,
+    sequence: e.seq_num,
+    subentries: e.num_sub_entries,
+    inflation_dest: e.inflation_dest,
+    flags: e.flags,
+    home_domain: e.home_domain,
+    thresholds: e.thresholds,
+    signers: e.signers,
+  }
+  let .V1(one) = e.ext else { return a }
+  a.extensions = 1
+  a.buying = one.liabilities.buying
+  a.selling = one.liabilities.selling
+  let .V2(two) = one.ext else { return a }
+  a.extensions = 2
+  a.sponsored = two.num_sponsored
+  a.sponsoring = two.num_sponsoring
+  let .V3(three) = two.ext else {
+    a.signer_sponsors = two.signer_sponsoring_i_ds
+    return a
+  }
+  a.signer_sponsors = two.signer_sponsoring_i_ds
+  a.extensions = 3
+  a.sequence_ledger = three.seq_ledger
+  a.sequence_time = three.seq_time
+  a
+}
+
+pub fn Account.entry(a: Account) -> stellar.xdr.AccountEntry {
+  stellar.xdr.AccountEntry {
+    account_id: a.id,
+    balance: a.balance,
+    seq_num: a.sequence,
+    num_sub_entries: a.subentries,
+    inflation_dest: a.inflation_dest,
+    flags: a.flags,
+    home_domain: a.home_domain.clone(),
+    thresholds: a.thresholds,
+    signers: a.signers.clone(),
+    ext: a.extension(),
+  }
+}
+
+priv fn Account.extension(a: Account) -> stellar.xdr.AccountEntryExt {
+  if a.extensions == 0 { return .V0 }
+  let last: stellar.xdr.AccountEntryExtensionV2Ext = if a.extensions < 3 {
+    .V0
+  } else {
+    .V3(stellar.xdr.AccountEntryExtensionV3 {
+      ext: .V0,
+      seq_ledger: a.sequence_ledger,
+      seq_time: a.sequence_time,
+    })
+  }
+  let inner: stellar.xdr.AccountEntryExtensionV1Ext = if a.extensions < 2 {
+    .V0
+  } else {
+    .V2(stellar.xdr.AccountEntryExtensionV2 {
+      num_sponsored: a.sponsored,
+      num_sponsoring: a.sponsoring,
+      signer_sponsoring_i_ds: a.signer_sponsors.clone(),
+      ext: last,
+    })
+  }
+  let liabilities = stellar.xdr.Liabilities { buying: a.buying, selling: a.selling }
+  .V1(stellar.xdr.AccountEntryExtensionV1 { liabilities, ext: inner })
+}
+
+/// Gives the account at least this many extensions.
+pub fn Account.extend(mut a: Account, extensions: u8) {
+  if a.extensions >= extensions { return }
+  if a.extensions < 2 && extensions >= 2 { a.signer_sponsors = [Option.None for _ in a.signers] }
+  a.extensions = extensions
+}
+
+pub fn Line.of(e: stellar.xdr.TrustLineEntry) -> Line {
+  let line = Line { owner: e.account_id, asset: e.asset, balance: e.balance, limit: e.limit, flags: e.flags }
+  let .V1(one) = e.ext else { return line }
+  line.extensions = 1
+  line.buying = one.liabilities.buying
+  line.selling = one.liabilities.selling
+  let .V2(two) = one.ext else { return line }
+  line.extensions = 2
+  line.pool_uses = two.liquidity_pool_use_count
+  line
+}
+
+pub fn Line.entry(line: Line) -> stellar.xdr.TrustLineEntry {
+  let inner: stellar.xdr.TrustLineEntryV1Ext = if line.extensions < 2 {
+    .V0
+  } else {
+    .V2(stellar.xdr.TrustLineEntryExtensionV2 { liquidity_pool_use_count: line.pool_uses, ext: .V0 })
+  }
+  let liabilities = stellar.xdr.Liabilities { buying: line.buying, selling: line.selling }
+  let ext: stellar.xdr.TrustLineEntryExt = if line.extensions == 0 {
+    .V0
+  } else {
+    .V1(stellar.xdr.TrustLineEntryV1 { liabilities, ext: inner })
+  }
+  stellar.xdr.TrustLineEntry {
+    account_id: line.owner,
+    asset: line.asset,
+    balance: line.balance,
+    limit: line.limit,
+    flags: line.flags,
+    ext,
+  }
+}
+
+pub fn Line.extend(mut line: Line, extensions: u8) {
+  if line.extensions < extensions { line.extensions = extensions }
+}
+
+pub fn Pool.of(e: stellar.xdr.LiquidityPoolEntry) -> Pool {
+  let .LiquidityPoolConstantProduct(body) = e.body
+  Pool {
+    id: e.liquidity_pool_id,
+    a: body.params.asset_a,
+    b: body.params.asset_b,
+    reserve_a: body.reserve_a,
+    reserve_b: body.reserve_b,
+    shares: body.total_pool_shares,
+    lines: body.pool_shares_trust_line_count,
+  }
+}
+
+pub fn Pool.entry(pool: Pool) -> stellar.xdr.LiquidityPoolEntry {
+  stellar.xdr.LiquidityPoolEntry {
+    liquidity_pool_id: pool.id,
+    body: .LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolEntryConstantProduct {
+      params: parameters(pool.a, pool.b),
+      reserve_a: pool.reserve_a,
+      reserve_b: pool.reserve_b,
+      total_pool_shares: pool.shares,
+      pool_shares_trust_line_count: pool.lines,
+    }),
+  }
+}
+
+pub fn parameters(
+  a: stellar.xdr.Asset,
+  b: stellar.xdr.Asset,
+) -> stellar.xdr.LiquidityPoolConstantProductParameters {
+  stellar.xdr.LiquidityPoolConstantProductParameters { asset_a: a, asset_b: b, fee: POOL_FEE }
+}

@@ -1,0 +1,159 @@
+namespace stellar.buckets
+
+const DATA_NAME_LIMIT: u64 = 64
+
+/// Writes down where an entry belongs in a bucket, as bytes that sort the way
+/// the network sorts entries. `body` holds the entry, or only its key if the
+/// entry is gone.
+fn sort_key(body: [u8], mut key: Vec<u8>) fails { stellar.xdr.Error } {
+  key.clear()
+  let at: u64 = 0
+  let bare = stellar.xdr.read_i32(body, mut at)? == GONE
+  if !bare { stellar.xdr.advance(body, mut at, 4)? }
+  let kind = stellar.xdr.read_i32(body, mut at)?
+  stellar.xdr.put_i32(mut key, kind)
+  let from = at
+  match kind {
+    0 => stellar.xdr.PublicKey.skip(body, mut at)?,
+    1 => {
+      stellar.xdr.PublicKey.skip(body, mut at)?
+      stellar.xdr.TrustLineAsset.skip(body, mut at)?
+    },
+    2 => {
+      stellar.xdr.PublicKey.skip(body, mut at)?
+      stellar.xdr.advance(body, mut at, 8)?
+    },
+    3 => {
+      stellar.xdr.PublicKey.skip(body, mut at)?
+      key.push_bytes(body[from..at])
+      put_text(mut key, stellar.xdr.read_bytes(body, mut at, DATA_NAME_LIMIT)?)
+      return
+    },
+    4 => stellar.xdr.ClaimableBalanceId.skip(body, mut at)?,
+    6 => {
+      if !bare { stellar.xdr.ExtensionPoint.skip(body, mut at)? }
+      from = at
+      stellar.xdr.ScAddress.skip(body, mut at)?
+      key.push_bytes(body[from..at])
+      put_value(mut key, stellar.xdr.ScVal.read(body, mut at)?)?
+      from = at
+      stellar.xdr.advance(body, mut at, 4)?
+    },
+    7 => {
+      if !bare { stellar.xdr.ContractCodeEntryExt.skip(body, mut at)? }
+      from = at
+      stellar.xdr.advance(body, mut at, 32)?
+    },
+    8 => stellar.xdr.advance(body, mut at, 4)?,
+    5 | 9 => stellar.xdr.advance(body, mut at, 32)?,
+    _ => fail .Value,
+  }
+  key.push_bytes(body[from..at])
+}
+
+/// Text sorts letter by letter, and the shorter one first. A zero is followed
+/// by something larger than the two zeros at the end.
+priv fn put_text(mut key: Vec<u8>, text: [u8]) {
+  for b in text {
+    key.push(b)
+    if b == 0 { key.push(255) }
+  }
+  key.push(0)
+  key.push(0)
+}
+
+/// Negative numbers sort before the others.
+priv fn put_signed(mut key: Vec<u8>, x: i64) { stellar.xdr.put_u64(mut key, x.to_u64() ^ (1 << 63)) }
+
+priv fn put_value(mut key: Vec<u8>, value: stellar.xdr.ScVal) fails { stellar.xdr.Error } {
+  key.push(kind_of(value))
+  match value {
+    .Bool(b) => stellar.xdr.put_bool(mut key, b),
+    .Void | .LedgerKeyContractInstance => (),
+    .SError(e) => stellar.xdr.ScError.write(e, mut key),
+    .U32(x) => stellar.xdr.put_u32(mut key, x),
+    .I32(x) => put_signed(mut key, x.to_i64()),
+    .U64(x) | .Timepoint(x) | .Duration(x) => stellar.xdr.put_u64(mut key, x),
+    .I64(x) => put_signed(mut key, x),
+    .U128(x) => {
+      stellar.xdr.put_u64(mut key, x.hi)
+      stellar.xdr.put_u64(mut key, x.lo)
+    },
+    .I128(x) => {
+      put_signed(mut key, x.hi)
+      stellar.xdr.put_u64(mut key, x.lo)
+    },
+    .U256(x) => {
+      stellar.xdr.put_u64(mut key, x.hi_hi)
+      stellar.xdr.put_u64(mut key, x.hi_lo)
+      stellar.xdr.put_u64(mut key, x.lo_hi)
+      stellar.xdr.put_u64(mut key, x.lo_lo)
+    },
+    .I256(x) => {
+      put_signed(mut key, x.hi_hi)
+      stellar.xdr.put_u64(mut key, x.hi_lo)
+      stellar.xdr.put_u64(mut key, x.lo_hi)
+      stellar.xdr.put_u64(mut key, x.lo_lo)
+    },
+    .Bytes(text) | .String(text) | .Symbol(text) | .ExecutableTag(text) => put_text(mut key, text),
+    .Vec(items) => {
+      if items is .Some(list) {
+        for item in list {
+          key.push(2)
+          put_value(mut key, item)?
+        }
+        key.push(1)
+      } else {
+        key.push(0)
+      }
+    },
+    .Map(items) => put_map(mut key, items)?,
+    .Address(address) => stellar.xdr.ScAddress.write(address, mut key),
+    .ContractInstance(instance) => {
+      stellar.xdr.ContractExecutable.write(instance.executable, mut key)?
+      put_map(mut key, instance.storage)?
+    },
+    .LedgerKeyNonce(nonce) => put_signed(mut key, nonce.nonce),
+  }
+}
+
+priv fn kind_of(value: stellar.xdr.ScVal) -> u8 {
+  match value {
+    .Bool(_) => 0,
+    .Void => 1,
+    .SError(_) => 2,
+    .U32(_) => 3,
+    .I32(_) => 4,
+    .U64(_) => 5,
+    .I64(_) => 6,
+    .Timepoint(_) => 7,
+    .Duration(_) => 8,
+    .U128(_) => 9,
+    .I128(_) => 10,
+    .U256(_) => 11,
+    .I256(_) => 12,
+    .Bytes(_) => 13,
+    .String(_) => 14,
+    .Symbol(_) => 15,
+    .Vec(_) => 16,
+    .Map(_) => 17,
+    .Address(_) => 18,
+    .ContractInstance(_) => 19,
+    .LedgerKeyContractInstance => 20,
+    .LedgerKeyNonce(_) => 21,
+    .ExecutableTag(_) => 22,
+  }
+}
+
+priv fn put_map(mut key: Vec<u8>, items: Option<Vec<stellar.xdr.ScMapEntry>>) fails { stellar.xdr.Error } {
+  let .Some(list) = items else {
+    key.push(0)
+    return
+  }
+  for item in list {
+    key.push(2)
+    put_value(mut key, item.key)?
+    put_value(mut key, item.val)?
+  }
+  key.push(1)
+}

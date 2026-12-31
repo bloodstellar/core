@@ -1,0 +1,5 @@
+Package {
+  name: "arc_bench"
+  entry: "arc_bench.main"
+  deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.archive" }]
+}

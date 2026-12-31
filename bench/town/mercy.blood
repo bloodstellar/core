@@ -1,0 +1,61 @@
+namespace town
+
+/// Something that someone wants to do who may not, and the name under which it could be allowed.
+struct Plea {
+  envelope: stellar.xdr.TransactionEnvelope
+  hash: [u8; 32]
+}
+
+/// Someone who may no longer do anything asks to be let through once. For the validators it is only
+/// a name.
+fn Town.plea(mut t: Town) -> [u8; 32] fails { Problem } {
+  let cold = [at for at in t.sight.accounts if t.ledger.frozen_accounts.contains(t.ledger.accounts.rows[at].value.id)]
+  let known = t.pleas.len() > 0 && t.chance(20)
+  if known { return t.pleas[t.below(t.pleas.len())].hash }
+  let .Some(at) = t.one_of(cold) else { return t.salt() }
+  let who = t.ledger.accounts.rows[at].value.id
+  let number = t.next_number(who)
+  // whenever they are heard it has to be right, so it does not depend on the time
+  let tx = stellar.xdr.Transaction { cond: .None, ..t.bare(who, number, t.several(who, 1)) }
+  let hash = stellar.tx.hash(t.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] })) catch { why => fail unwritable(why) }
+  let inner = stellar.xdr.TransactionV1Envelope { tx, signatures: t.sign_well(hash, needs_of(tx), []) }
+  let envelope = if t.chance(30) { t.bumped(inner)? } else { stellar.xdr.TransactionEnvelope.Tx(inner) }
+  // what is allowed is the whole of it, with whoever pays
+  let name = stellar.tx.hash(t.network, envelope) catch { why => fail unwritable(why) }
+  t.pleas.push(Plea { envelope, hash: name })
+  // some name only the inside of it, which does not help
+  if t.chance(10) { hash } else { name }
+}
+
+/// Which of them the validators let through from now on, and which no longer.
+fn Town.pardons(mut t: Town) -> stellar.xdr.FreezeBypassTxsDelta fails { Problem } {
+  let add_txs = [t.plea()? for _ in 0..1 + t.below(2)]
+  let remove_txs = [plea.hash for plea in t.pleas if t.chance(10)]
+  if t.chance(50) { remove_txs.push(t.salt()) }
+  stellar.xdr.FreezeBypassTxsDelta { add_txs, remove_txs }
+}
+
+/// Sends off what was allowed, and now and then what was not.
+fn Town.heard(mut t: Town, mut envelopes: Vec<stellar.xdr.TransactionEnvelope>, mut turns: Map<stellar.xdr.PublicKey, i64>) {
+  for plea in std.mem.replace(mut t.pleas, []) {
+    let source = source_of(plea.envelope)
+    let allowed = t.ledger.unfrozen.contains(stellar.apply.Name { hash: plea.hash })
+    if (turns.get(source) ?? 0) > 0 || !t.ledger.accounts.has(source) || !t.chance(if allowed { 80 } else { 4 }) {
+      t.pleas.push(plea.clone())
+      continue
+    }
+    turns.insert(source, 1)
+    envelopes.push(plea.envelope.clone())
+  }
+}
+
+fn source_of(envelope: stellar.xdr.TransactionEnvelope) -> stellar.xdr.PublicKey {
+  match envelope {
+    .TxV0(e) => .PublicKeyTypeEd25519(e.tx.source_account_ed25519),
+    .Tx(e) => account_of(e.tx.source_account),
+    .TxFeeBump(e) => {
+      let .Tx(inner) = e.tx.inner_tx
+      account_of(inner.tx.source_account)
+    },
+  }
+}

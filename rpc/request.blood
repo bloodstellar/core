@@ -1,0 +1,139 @@
+namespace rpc
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const UNKNOWN_METHOD: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL_ERROR: i64 = -32603
+
+// what the official server allows by default
+const FEW_ITEMS: u64 = 50
+const MOST_ITEMS: u64 = 200
+
+/// Why a call gets an error for an answer. The codes and the words are those of
+/// the official server, as some clients read them.
+struct Refusal {
+  code: i64
+  message: str
+  /// More about it as JSON, or nothing.
+  data: str = ""
+}
+
+/// Refuses parameters of a wrong type.
+fn unusable(why: str) -> Refusal {
+  Refusal { code: INVALID_PARAMS, message: "invalid parameters", data: std.json.encode(why) }
+}
+
+/// Checks the frame of a call and gives the name of its method.
+fn method_of(call: std.json.DocNode) -> str fails { Refusal } {
+  if !call.is_object() && !call.is_null() { fail Refusal { code: PARSE_ERROR, message: "request is not a JSON object" } }
+  let version = ""
+  let method = ""
+  let extra = Vec.new<str>()
+  let fields = call.fields()
+  while fields.next(call) is .Some(field) {
+    let value = field.value
+    let name = field.key_str()
+    match name {
+      "jsonrpc" => {
+        if !value.is_null() {
+          version = value.as_str() ?? fail Refusal { code: PARSE_ERROR, message: "invalid version key" }
+        }
+      },
+      "id" => {
+        if !value.is_str() && !value.is_number() && !value.is_null() {
+          fail Refusal { code: INVALID_REQUEST, message: "invalid request ID" }
+        }
+      },
+      "method" => {
+        if !value.is_null() {
+          method = value.as_str() ?? fail Refusal { code: PARSE_ERROR, message: "invalid method name" }
+        }
+      },
+      "params" => {
+        if !value.is_object() && !value.is_array() && !value.is_null() {
+          fail Refusal { code: INVALID_REQUEST, message: "parameters must be array or object" }
+        }
+      },
+      _ => extra.push(name),
+    }
+  }
+  if version != "2.0" { fail Refusal { code: INVALID_REQUEST, message: "invalid version marker" } }
+  if !extra.is_empty() {
+    fail Refusal { code: INVALID_REQUEST, message: "extra fields in request", data: std.json.encode(extra) }
+  }
+  method
+}
+
+/// A field that has to be a whole number, or 0 if it is missing.
+fn number_of(object: std.json.DocNode, name: str, most: u64) -> u64 fails { Refusal } {
+  let .Some(value) = object.get(name) else { return 0 }
+  if value.is_null() { return 0 }
+  if value.as_u64() is .Some(number) && number <= most { return number }
+  fail unusable("$name must be a whole number from 0 to $most")
+}
+
+fn ledger_of(object: std.json.DocNode, name: str) -> u32 fails { Refusal } {
+  number_of(object, name, std.u32.MAX.to_u64())?.to_u32()
+}
+
+/// A field that has to be a text, or nothing if it is missing.
+fn text_of(object: std.json.DocNode, name: str) -> Option<str> fails { Refusal } {
+  let .Some(value) = object.get(name) else { return .None }
+  if value.is_null() { return .None }
+  if value.as_str() is .Some(text) { return .Some(text) }
+  fail unusable("$name must be a text")
+}
+
+/// Refuses every format but the one that this server speaks.
+fn check_format(params: std.json.DocNode, code: i64) fails { Refusal } {
+  match text_of(params, "xdrFormat")? ?? "" {
+    "" | "base64" => (),
+    "json" => fail Refusal { code: INVALID_PARAMS, message: "xdrFormat 'json' is not supported, only 'base64'" },
+    format => fail Refusal { code, message: "got '$format': expected base64, json for optional 'xdrFormat'" },
+  }
+}
+
+/// The parameter `pagination`.
+struct Page {
+  cursor: Option<str>
+  limit: u64
+}
+
+fn Page.read(params: std.json.DocNode) -> Page fails { Refusal } {
+  let .Some(page) = params.get("pagination") else { return Page { cursor: .None, limit: 0 } }
+  if !page.is_object() && !page.is_null() { fail unusable("pagination must be an object") }
+  Page { cursor: text_of(page, "cursor")?, limit: number_of(page, "limit", std.u64.MAX)? }
+}
+
+/// What getLedgers and getTransactions are asked for: some items from a ledger
+/// on or some items after a cursor.
+struct ListRequest {
+  start: u32
+  cursor: Option<str>
+  limit: u64
+}
+
+fn ListRequest.read(params: std.json.DocNode, window: Window) -> ListRequest fails { Refusal } {
+  let start = ledger_of(params, "startLedger")?
+  let page = Page.read(params)?
+  let cursor = page.cursor ?? ""
+  let oldest = window.oldest.sequence
+  let latest = window.latest.sequence
+  if cursor != "" && start != 0 {
+    fail Refusal { code: INVALID_REQUEST, message: "startLedger ($start) and cursor ($cursor) cannot both be set" }
+  }
+  if cursor == "" && (start < oldest || start > latest) {
+    fail Refusal {
+      code: INVALID_REQUEST,
+      message: "start ledger ($start) must be between the oldest ledger: $oldest and the latest ledger: $latest for this rpc instance",
+    }
+  }
+  if page.limit > MOST_ITEMS { fail Refusal { code: INVALID_REQUEST, message: "limit must not exceed $MOST_ITEMS" } }
+  check_format(params, INVALID_REQUEST)?
+  ListRequest {
+    start,
+    cursor: if cursor == "" { Option.None } else { .Some(cursor) },
+    limit: if page.limit == 0 { FEW_ITEMS } else { page.limit },
+  }
+}

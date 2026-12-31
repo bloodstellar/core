@@ -1,0 +1,118 @@
+namespace town
+
+const CHECKPOINT: u32 = 64
+const LAST_PART: u32 = 0x8000_0000
+
+/// The archive of a network that is being written: what happened since its last checkpoint
+/// is still in memory.
+struct Archive {
+  dir: str
+  passphrase: str
+  headers: Vec<u8> = []
+  sets: Vec<u8> = []
+  results: Vec<u8> = []
+  /// How many states it holds.
+  states: u64 = 0
+}
+
+/// Writes down a ledger that has closed, and at each checkpoint the files.
+fn Archive.keep(
+  mut a: Archive,
+  header: stellar.xdr.LedgerHeader,
+  set: stellar.apply.TxSet,
+  results: Vec<stellar.xdr.TransactionResultPair>,
+  buckets: stellar.buckets.Buckets,
+) needs { std.sys.Fs } fails { Problem } {
+  let hash = stellar.apply.header_hash(header) catch { why => fail broken(why) }
+  let ledger_seq = header.ledger_seq
+  try {
+    let entry: Vec<u8> = []
+    stellar.xdr.LedgerHeaderHistoryEntry.write(stellar.xdr.LedgerHeaderHistoryEntry { hash, header: header.clone(), ext: .V0 }, mut entry)?
+    put_record(mut a.headers, entry)
+    // an archive says nothing about a ledger without transactions
+    if !results.is_empty() {
+      let nothing = stellar.xdr.TransactionSet { previous_ledger_hash: header.previous_ledger_hash, txs: [] }
+      let of_ledger = match set {
+        .Old(old) => stellar.xdr.TransactionHistoryEntry { ledger_seq, tx_set: old.clone(), ext: .V0 },
+        .General(new) => stellar.xdr.TransactionHistoryEntry { ledger_seq, tx_set: nothing, ext: .V1(new.clone()) },
+      }
+      let entry: Vec<u8> = []
+      stellar.xdr.TransactionHistoryEntry.write(of_ledger, mut entry)?
+      put_record(mut a.sets, entry)
+      let entry: Vec<u8> = []
+      stellar.xdr.TransactionHistoryResultEntry.write(
+        stellar.xdr.TransactionHistoryResultEntry { ledger_seq, tx_result_set: stellar.xdr.TransactionResultSet { results: results.clone() }, ext: .V0 },
+        mut entry,
+      )?
+      put_record(mut a.results, entry)
+    }
+  } catch { why => fail Problem { text: "ledger $ledger_seq has no wire form: $why" } }
+  if ledger_seq % CHECKPOINT != CHECKPOINT - 1 { return }
+  let name = hex(ledger_seq)
+  a.write("ledger-$name.xdr", a.headers)?
+  a.write("transactions-$name.xdr", a.sets)?
+  a.write("results-$name.xdr", a.results)?
+  a.headers = []
+  a.sets = []
+  a.results = []
+  a.states += 1
+  let state = a.state(header, buckets)
+  save("${a.dir}/history-$name.json", state)?
+  save("${a.dir}/stellar-history.json", state)?
+}
+
+/// Writes the state after the last ledger, for someone who begins there instead of at the first.
+fn Archive.hand_over(a: Archive, buckets: stellar.buckets.Buckets) needs { std.sys.Fs } fails { Problem } {
+  for bucket in buckets.live.all() { a.write("bucket-${std.enc.hex_32(bucket.hash)}.xdr", bucket.bytes)? }
+  for bucket in buckets.archive.all() { a.write("bucket-${std.enc.hex_32(bucket.hash)}.xdr", bucket.bytes)? }
+}
+
+fn put_record(mut out: Vec<u8>, record: [u8]) {
+  stellar.xdr.put_u32(mut out, LAST_PART | record.len().to_u32())
+  out.push_bytes(record)
+}
+
+fn hex(n: u32) -> str {
+  let bytes: Vec<u8> = []
+  stellar.xdr.put_u32(mut bytes, n)
+  std.enc.hex_str(bytes)
+}
+
+fn Archive.write(a: Archive, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {
+  save("${a.dir}/$name.gz", zipped(bytes))?
+}
+
+fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Problem } {
+  std.sys.Fs.write(path, bytes) catch { why => fail Problem { text: "cannot write $path: $why" } }
+}
+
+fn zipped(bytes: [u8]) -> Vec<u8> {
+  // a file of unknown age from an unknown system
+  let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+  std.compress.deflate.deflate_level_into(bytes, 1, mut out)
+  out.push_u32_le(std.hash.crc32(bytes))
+  out.push_u32_le(bytes.len().to_u32())
+  out
+}
+
+/// Names all buckets that the state of the ledger consists of.
+fn Archive.state(a: Archive, header: stellar.xdr.LedgerHeader, buckets: stellar.buckets.Buckets) -> Vec<u8> {
+  let two = header.ledger_version >= 23
+  let version: u32 = if two { 2 } else { 1 }
+  let out = "{\n  \"version\": $version,\n  \"server\": \"town\",\n  \"networkPassphrase\": \"${a.passphrase}\",\n"
+  out.push("  \"currentLedger\": ${header.ledger_seq},\n  \"currentBuckets\": ${levels(buckets.live)}")
+  if two { out.push(",\n  \"hotArchiveBuckets\": ${levels(buckets.archive)}") }
+  out.push("\n}\n")
+  std.bytes.of_str(out)
+}
+
+fn levels(list: stellar.buckets.BucketList) -> str {
+  let out = "["
+  for i in 0..list.levels.len() {
+    let level = list.levels[i]
+    let next = if list.owed(i) is .Some(hash) { "{ \"state\": 1, \"output\": \"${std.enc.hex_32(hash)}\" }" } else { "{ \"state\": 0 }" }
+    out.push("${if i == 0 { "" } else { "," }}\n    { \"curr\": \"${std.enc.hex_32(level.curr.hash)}\", \"next\": $next, \"snap\": \"${std.enc.hex_32(level.snap.hash)}\" }")
+  }
+  out.push("\n  ]")
+  out
+}

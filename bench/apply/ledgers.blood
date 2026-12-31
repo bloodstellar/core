@@ -1,0 +1,148 @@
+namespace apply_bench
+
+/// One transaction of a closed ledger, with everything the network recorded
+/// about it.
+struct Applied {
+  hash: [u8; 32]
+  result: stellar.xdr.TransactionResult
+  fees: Vec<stellar.xdr.LedgerEntryChange>
+  meta: stellar.xdr.TransactionMeta
+  refunds: Vec<stellar.xdr.LedgerEntryChange>
+}
+
+/// A closed ledger, whatever form it was recorded in.
+struct Closed {
+  form: str
+  header: stellar.xdr.LedgerHeader
+  set: stellar.apply.TxSet
+  applied: Vec<Applied>
+  upgrades: Vec<stellar.xdr.UpgradeEntryMeta>
+  /// The size of all contracts, what it costs to keep a kilobyte of them, and what was put
+  /// away, since there are contracts.
+  size: u64 = 0
+  price: stellar.xdr.LedgerCloseMetaExt = .V0
+  evicted: Vec<stellar.xdr.LedgerKey> = []
+}
+
+fn closed(meta: stellar.xdr.LedgerCloseMeta) -> Closed {
+  match meta {
+    .V0(m) => Closed {
+      form: "V0",
+      header: m.ledger_header.header.clone(),
+      set: .Old(m.tx_set.clone()),
+      applied: [before_refunds(tx) for tx in m.tx_processing],
+      upgrades: m.upgrades_processing.clone(),
+    },
+    .V1(m) => Closed {
+      form: "V1",
+      header: m.ledger_header.header.clone(),
+      set: .General(m.tx_set.clone()),
+      applied: [before_refunds(tx) for tx in m.tx_processing],
+      upgrades: m.upgrades_processing.clone(),
+      size: m.total_byte_size_of_live_soroban_state,
+      price: m.ext,
+      evicted: m.evicted_keys.clone(),
+    },
+    .V2(m) => Closed {
+      form: "V2",
+      header: m.ledger_header.header.clone(),
+      set: .General(m.tx_set.clone()),
+      applied: [
+        Applied {
+          hash: tx.result.transaction_hash,
+          result: tx.result.result.clone(),
+          fees: tx.fee_processing.clone(),
+          meta: tx.tx_apply_processing.clone(),
+          refunds: tx.post_tx_apply_fee_processing.clone(),
+        } for tx in m.tx_processing
+      ],
+      upgrades: m.upgrades_processing.clone(),
+      size: m.total_byte_size_of_live_soroban_state,
+      price: m.ext,
+      evicted: m.evicted_keys.clone(),
+    },
+  }
+}
+
+/// Before version 23 a refund was the last thing that a contract did.
+fn before_refunds(tx: stellar.xdr.TransactionResultMeta) -> Applied {
+  let refunds: Vec<stellar.xdr.LedgerEntryChange> = []
+  let meta: stellar.xdr.TransactionMeta = match tx.tx_apply_processing {
+    .V3(m) if m.soroban_meta is .Some(_) => {
+      refunds = m.tx_changes_after.clone()
+      .V3(stellar.xdr.TransactionMetaV3 { tx_changes_after: [], ..m.clone() })
+    },
+    .V4(m) if m.soroban_meta is .Some(_) => {
+      refunds = m.tx_changes_after.clone()
+      .V4(stellar.xdr.TransactionMetaV4 { tx_changes_after: [], ..m.clone() })
+    },
+    other => other.clone(),
+  }
+  Applied {
+    hash: tx.result.transaction_hash,
+    result: tx.result.result.clone(),
+    fees: tx.fee_processing.clone(),
+    meta,
+    refunds,
+  }
+}
+
+/// What one transaction did, apart from its fee.
+fn effects(meta: stellar.xdr.TransactionMeta) -> stellar.apply.Effects {
+  let wanted = true
+  match meta {
+    .V0(operations) => stellar.apply.Effects { wanted, operations: [op.changes.clone() for op in operations] },
+    .V1(m) => stellar.apply.Effects {
+      wanted,
+      before: m.tx_changes.clone(),
+      operations: [op.changes.clone() for op in m.operations],
+    },
+    .V2(m) => stellar.apply.Effects {
+      wanted,
+      before: m.tx_changes_before.clone(),
+      operations: [op.changes.clone() for op in m.operations],
+      after: m.tx_changes_after.clone(),
+    },
+    .V3(m) => stellar.apply.Effects {
+      wanted,
+      before: m.tx_changes_before.clone(),
+      operations: [op.changes.clone() for op in m.operations],
+      after: m.tx_changes_after.clone(),
+    },
+    .V4(m) => stellar.apply.Effects {
+      wanted,
+      before: m.tx_changes_before.clone(),
+      operations: [op.changes.clone() for op in m.operations],
+      after: m.tx_changes_after.clone(),
+    },
+  }
+}
+
+/// The results of the operations, if the transaction came to run them, and
+/// whether it went through.
+fn operation_results(result: stellar.xdr.TransactionResult) -> Option<(bool, Vec<stellar.xdr.OperationResult>)> {
+  match result.result {
+    .TxSuccess(ops) => .Some((true, ops.clone())),
+    .TxFailed(ops) => .Some((false, ops.clone())),
+    .TxFeeBumpInnerSuccess(pair) | .TxFeeBumpInnerFailed(pair) => match pair.result.result {
+      .TxSuccess(ops) => .Some((true, ops.clone())),
+      .TxFailed(ops) => .Some((false, ops.clone())),
+      _ => .None,
+    },
+    _ => .None,
+  }
+}
+
+/// What a contract was charged for all that it might use, and what for rent and
+/// events.
+fn resources_paid(meta: stellar.xdr.TransactionMeta) -> (i64, i64) {
+  let ext: stellar.xdr.SorobanTransactionMetaExt = match meta {
+    .V3(m) => if m.soroban_meta is .Some(s) { s.ext } else { .V0 },
+    .V4(m) => if m.soroban_meta is .Some(s) { s.ext } else { .V0 },
+    _ => .V0,
+  }
+  match ext {
+    .V1(fees) => (fees.total_non_refundable_resource_fee_charged, fees.total_refundable_resource_fee_charged),
+    .V0 => (0, 0),
+  }
+}

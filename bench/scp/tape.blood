@@ -1,0 +1,178 @@
+namespace scp_bench
+
+/// What the official driver knew about a value.
+struct Answer {
+  nominated: stellar.scp.Validity
+  balloted: stellar.scp.Validity
+  repaired: Option<Vec<u8>>
+  given_up: Option<Vec<u8>>
+  plain: Option<Vec<u8>>
+}
+
+@derive(Copy, Eq, Hash)
+struct NodeQuestion {
+  priority: bool
+  round: u32
+  node: stellar.xdr.PublicKey
+}
+
+@derive(Eq, Hash)
+struct ValueQuestion {
+  round: u32
+  value: Vec<u8>
+}
+
+@derive(Eq, Hash)
+struct SlotValue {
+  slot: u64
+  value: Vec<u8>
+}
+
+/// Gives the answers of the official driver and writes down what the protocol
+/// does, in the form of the recording.
+struct Tape {
+  // the one that the step is about
+  slot: u64
+  sets: Map<stellar.xdr.PublicKey, stellar.xdr.ScpQuorumSet>
+  values: Map<SlotValue, Answer>
+  node_draws: Map<NodeQuestion, u64>
+  value_draws: Map<ValueQuestion, u64>
+  weights: Map<stellar.xdr.PublicKey, u64>
+  own_weight: u64
+  timeouts: Map<u32, u64>
+  ballot_timeouts: Map<u32, u64>
+  combined: Vec<(Vec<Vec<u8>>, Vec<u8>)>
+  upgrade_rounds: u32
+  effects: Vec<u8>
+}
+
+fn Tape.new() -> Tape {
+  Tape {
+    slot: 0,
+    sets: Map.new(),
+    values: Map.new(),
+    node_draws: Map.new(),
+    value_draws: Map.new(),
+    weights: Map.new(),
+    own_weight: 0,
+    timeouts: Map.new(),
+    ballot_timeouts: Map.new(),
+    combined: [],
+    upgrade_rounds: std.u32.MAX,
+    effects: [],
+  }
+}
+
+fn Tape.known(tape: Tape, value: Vec<u8>) -> Option<view Answer> {
+  tape.values.get_view(SlotValue { slot: tape.slot, value: value.clone() })
+}
+
+/// Makes room for the answers of the next step.
+fn Tape.forget(mut tape: Tape) {
+  tape.node_draws.clear()
+  tape.value_draws.clear()
+  tape.weights.clear()
+  tape.timeouts.clear()
+  tape.ballot_timeouts.clear()
+  tape.combined.clear()
+  tape.effects.clear()
+}
+
+// a bare array cannot be the key of a map
+fn named(hash: [u8; 32]) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519(hash) }
+
+fn put(mut out: Vec<u8>, number: u32) { stellar.xdr.put_u32(mut out, number) }
+
+fn put_value(mut out: Vec<u8>, value: Vec<u8>) {
+  stellar.xdr.put_bytes(mut out, value, stellar.xdr.NO_LIMIT) ?? ()
+}
+
+fn put_ballot(mut out: Vec<u8>, ballot: stellar.xdr.ScpBallot) {
+  stellar.xdr.ScpBallot.write(ballot, mut out) ?? ()
+}
+
+fn put_envelope(mut out: Vec<u8>, envelope: stellar.xdr.ScpEnvelope) {
+  stellar.xdr.ScpEnvelope.write(envelope, mut out) ?? ()
+}
+
+fn timer_code(timer: stellar.scp.Timer) -> u32 { if timer is .Nomination { 0 } else { 1 } }
+
+impl stellar.scp.Driver for Tape {
+  fn quorum_set(tape: Self, hash: [u8; 32]) -> Option<view stellar.xdr.ScpQuorumSet> { tape.sets.get_view(named(hash)) }
+
+  fn validate(tape: Self, _slot: u64, value: Vec<u8>, nomination: bool) -> stellar.scp.Validity {
+    let .Some(answer) = tape.known(value) else { return .Invalid }
+    if nomination { answer.nominated } else { answer.balloted }
+  }
+
+  fn repair(tape: Self, _slot: u64, value: Vec<u8>) -> Option<Vec<u8>> {
+    let .Some(answer) = tape.known(value) else { return .None }
+    answer.repaired.clone()
+  }
+
+  fn combine(tape: Self, _slot: u64, candidates: Vec<Vec<u8>>) -> Vec<u8> {
+    for (question, answer) in tape.combined {
+      if question == candidates { return answer.clone() }
+    }
+    []
+  }
+
+  fn give_up(tape: Self, _slot: u64, value: Vec<u8>) -> Option<Vec<u8>> {
+    let .Some(answer) = tape.known(value) else { return .None }
+    answer.given_up.clone()
+  }
+
+  fn without_upgrades(tape: Self, value: Vec<u8>) -> Option<Vec<u8>> {
+    let .Some(answer) = tape.known(value) else { return .None }
+    answer.plain.clone()
+  }
+
+  fn upgrade_rounds(tape: Self) -> u32 { tape.upgrade_rounds }
+
+  fn timeout(tape: Self, round: u32, timer: stellar.scp.Timer) -> u64 {
+    let known = if timer is .Nomination { tape.timeouts } else { tape.ballot_timeouts }
+    known.get(round) ?? 0
+  }
+
+  fn weight(tape: Self, node: stellar.xdr.PublicKey, _set: stellar.xdr.ScpQuorumSet, own: bool) -> u64 {
+    if own { tape.own_weight } else { tape.weights.get(node) ?? 0 }
+  }
+
+  fn node_draw(tape: Self, _slot: u64, _previous: Vec<u8>, priority: bool, round: u32, node: stellar.xdr.PublicKey) -> u64 {
+    tape.node_draws.get(NodeQuestion { priority, round, node }) ?? 0
+  }
+
+  fn value_draw(tape: Self, _slot: u64, _previous: Vec<u8>, round: u32, value: Vec<u8>) -> u64 {
+    tape.value_draws.get(ValueQuestion { round, value: value.clone() }) ?? 0
+  }
+
+  fn sign(_tape: Self, _statement: stellar.xdr.ScpStatement) -> Vec<u8> { [] }
+
+  fn emit(mut tape: Self, envelope: stellar.xdr.ScpEnvelope) {
+    put(mut tape.effects, 1)
+    put_envelope(mut tape.effects, envelope)
+  }
+
+  fn set_timer(mut tape: Self, _slot: u64, timer: stellar.scp.Timer, after: Option<u64>) {
+    put(mut tape.effects, 2)
+    put(mut tape.effects, timer_code(timer))
+    stellar.xdr.put_bool(mut tape.effects, after is .Some(_))
+    stellar.xdr.put_u64(mut tape.effects, after ?? 0)
+  }
+
+  fn notice(mut tape: Self, _slot: u64, event: stellar.scp.Event) {
+    put(mut tape.effects, 3)
+    match event {
+      .Nominating(value) => { put(mut tape.effects, 1); put_value(mut tape.effects, value) },
+      .Candidate(value) => { put(mut tape.effects, 2); put_value(mut tape.effects, value) },
+      .BallotStarted(ballot) => { put(mut tape.effects, 3); put_ballot(mut tape.effects, ballot) },
+      .AcceptedPrepared(ballot) => { put(mut tape.effects, 4); put_ballot(mut tape.effects, ballot) },
+      .ConfirmedPrepared(ballot) => { put(mut tape.effects, 5); put_ballot(mut tape.effects, ballot) },
+      .AcceptedCommit(ballot) => { put(mut tape.effects, 6); put_ballot(mut tape.effects, ballot) },
+      .HeardFromQuorum(ballot) => { put(mut tape.effects, 7); put_ballot(mut tape.effects, ballot) },
+      .Waiting(value) => { put(mut tape.effects, 8); put_value(mut tape.effects, value) },
+      .GaveUp => put(mut tape.effects, 9),
+      .Externalized(value) => { put(mut tape.effects, 10); put_value(mut tape.effects, value) },
+    }
+  }
+}

@@ -1,0 +1,297 @@
+namespace rpc
+
+/// A stretch of a ledger's bytes.
+@derive(Copy, Eq, Show)
+struct Part {
+  from: u32
+  to: u32
+}
+
+fn Part.new(from: u64, to: u64) -> Part { Part { from: from.to_u32(), to: to.to_u32() } }
+
+fn Part.of(part: Part, src: [u8]) -> [u8] from { src } {
+  src[part.from.to_u64()..part.to.to_u64()]
+}
+
+/// A transaction as it was sent, with its signatures.
+@derive(Copy)
+struct Envelope {
+  all: Part
+  /// Where the signatures start.
+  signed: u32
+  /// Whether it calls or renews smart contracts.
+  is_soroban: bool
+}
+
+/// A transaction as it was applied.
+@derive(Copy)
+struct Transaction {
+  /// Where its hash starts.
+  hash: u32
+  /// Where the hash of the wrapped transaction starts, if this one wraps another.
+  inner: Option<u32>
+  is_success: bool
+  result: Part
+  meta: Part
+  /// How many operations it has with a list of events, empty or not. Metadata
+  /// of version 3 has no such lists, see `event_lists`.
+  operations: u32
+  /// The first of its events and the end of them.
+  events: Part
+}
+
+/// What an event belongs to, with the number of the operation.
+@derive(Copy, Eq)
+enum Origin {
+  BeforeAll
+  Operation(u32)
+  AfterOne
+  AfterAll
+  Diagnostic
+}
+
+/// An event in the metadata of a transaction. A part with a stage starts with it.
+@derive(Copy)
+struct Event {
+  origin: Origin
+  part: Part
+}
+
+/// Where the ContractEvent starts: the others have one number before it.
+fn Event.contract_event(event: Event) -> u32 {
+  if event.origin is .Operation(_) { event.part.from } else { event.part.from + 4 }
+}
+
+/// The bytes of a closed ledger and where everything lies in them.
+struct Ledger {
+  raw: Vec<u8>
+  sequence: u32
+  close_time: u64
+  protocol: u32
+  /// The hash, the header and four more bytes.
+  header: Part
+  /// In the order the validators agreed on.
+  envelopes: Vec<Envelope>
+  /// In the order they were applied.
+  transactions: Vec<Transaction>
+  events: Vec<Event>
+}
+
+// the year 2255, about the last time that fits a clock in nanoseconds
+const LAST_TIME: u64 = 9_000_000_000
+
+/// Reads the ledger that `raw`, a LedgerCloseMetaBatch, holds. One walk over
+/// the bytes notes where the parts are and builds no values.
+fn Ledger.read(move raw: Vec<u8>) -> Ledger fails { stellar.xdr.Error } {
+  let envelopes = Vec.new<Envelope>()
+  let transactions = Vec.new<Transaction>()
+  let events = Vec.new<Event>()
+  let at: u64 = 8
+  if raw.len() < at { fail stellar.xdr.Error.End }
+  if stellar.xdr.read_u32(raw, mut at)? != 1 { fail stellar.xdr.Error.Value }
+  let version = stellar.xdr.read_u32(raw, mut at)?
+  if version > 2 { fail stellar.xdr.Error.Value }
+  if version > 0 { stellar.xdr.LedgerCloseMetaExt.skip(raw, mut at)? }
+  let from = at
+  let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
+  let close_time = entry.header.scp_value.close_time
+  if close_time > LAST_TIME { fail stellar.xdr.Error.Value }
+  let header = Part.new(from, at)
+  if version > 0 {
+    read_set(raw, mut at, mut envelopes)?
+  } else {
+    stellar.xdr.advance(raw, mut at, 32)?
+    read_envelopes(raw, mut at, mut envelopes)?
+  }
+  for _ in 0..stellar.xdr.read_count(raw, mut at, stellar.xdr.NO_LIMIT, 64)? {
+    if version > 1 { stellar.xdr.ExtensionPoint.skip(raw, mut at)? }
+    transactions.push(read_transaction(raw, mut at, mut events)?)
+    if version > 1 { skip_changes(raw, mut at)? }
+  }
+  Ledger {
+    raw,
+    sequence: entry.header.ledger_seq,
+    close_time,
+    protocol: entry.header.ledger_version,
+    header,
+    envelopes,
+    transactions,
+    events,
+  }
+}
+
+/// Where the LedgerCloseMeta lies: the batch starts with three numbers.
+fn Ledger.meta(ledger: Ledger) -> [u8] from { ledger } { ledger.raw.view_of()[12..] }
+
+fn Ledger.hash(ledger: Ledger, at: u32) -> [u8] from { ledger } {
+  ledger.raw.view_of()[at.to_u64()..at.to_u64() + 32]
+}
+
+/// How many operations of a transaction have a list of events. In metadata of
+/// version 3 the only operation of a smart contract transaction has one.
+fn Ledger.event_lists(ledger: Ledger, transaction: Transaction, envelope: Envelope) -> u32 {
+  let version = stellar.xdr.load_i32(ledger.raw, transaction.meta.from.to_u64())
+  if version == 3 { if envelope.is_soroban { 1 } else { 0 } } else { transaction.operations }
+}
+
+fn read_set(src: [u8], mut at: u64, mut envelopes: Vec<Envelope>) fails { stellar.xdr.Error } {
+  if stellar.xdr.read_u32(src, mut at)? != 1 { fail stellar.xdr.Error.Value }
+  stellar.xdr.advance(src, mut at, 32)?
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 8)? {
+    let phase = stellar.xdr.read_u32(src, mut at)?
+    if phase > 1 { fail stellar.xdr.Error.Value }
+    if phase == 1 {
+      skip_base_fee(src, mut at)?
+      for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+        for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+          read_envelopes(src, mut at, mut envelopes)?
+        }
+      }
+    } else {
+      for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 12)? {
+        if stellar.xdr.read_u32(src, mut at)? != 0 { fail stellar.xdr.Error.Value }
+        skip_base_fee(src, mut at)?
+        read_envelopes(src, mut at, mut envelopes)?
+      }
+    }
+  }
+}
+
+fn skip_base_fee(src: [u8], mut at: u64) fails { stellar.xdr.Error } {
+  if stellar.xdr.read_bool(src, mut at)? { stellar.xdr.advance(src, mut at, 8)? }
+}
+
+fn read_envelopes(src: [u8], mut at: u64, mut envelopes: Vec<Envelope>) fails { stellar.xdr.Error } {
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 8)? {
+    let from = at
+    let is_soroban = false
+    match stellar.xdr.read_i32(src, mut at)? {
+      0 => stellar.xdr.TransactionV0.skip(src, mut at)?,
+      2 => {
+        is_soroban = skip_body(src, mut at)?
+      },
+      5 => {
+        stellar.xdr.MuxedAccount.skip(src, mut at)?
+        stellar.xdr.advance(src, mut at, 8)?
+        if stellar.xdr.read_i32(src, mut at)? != 2 { fail stellar.xdr.Error.Value }
+        is_soroban = skip_body(src, mut at)?
+        skip_signatures(src, mut at)?
+        if stellar.xdr.read_i32(src, mut at)? != 0 { fail stellar.xdr.Error.Value }
+      },
+      _ => fail stellar.xdr.Error.Value,
+    }
+    let signed = at.to_u32()
+    skip_signatures(src, mut at)?
+    envelopes.push(Envelope { all: Part.new(from, at), signed, is_soroban })
+  }
+}
+
+/// Moves past a Transaction and tells whether it has the part that names the
+/// resources of a smart contract call.
+fn skip_body(src: [u8], mut at: u64) -> bool fails { stellar.xdr.Error } {
+  stellar.xdr.MuxedAccount.skip(src, mut at)?
+  stellar.xdr.advance(src, mut at, 12)?
+  stellar.xdr.Preconditions.skip(src, mut at)?
+  stellar.xdr.Memo.skip(src, mut at)?
+  for _ in 0..stellar.xdr.read_count(src, mut at, 100, 8)? { stellar.xdr.Operation.skip(src, mut at)? }
+  let ahead = at
+  let is_soroban = stellar.xdr.read_i32(src, mut ahead)? == 1
+  stellar.xdr.TransactionExt.skip(src, mut at)?
+  is_soroban
+}
+
+fn skip_signatures(src: [u8], mut at: u64) fails { stellar.xdr.Error } {
+  for _ in 0..stellar.xdr.read_count(src, mut at, 20, 8)? { stellar.xdr.DecoratedSignature.skip(src, mut at)? }
+}
+
+fn read_transaction(src: [u8], mut at: u64, mut events: Vec<Event>) -> Transaction fails { stellar.xdr.Error } {
+  let hash = at.to_u32()
+  stellar.xdr.advance(src, mut at, 32)?
+  let result = at
+  stellar.xdr.advance(src, mut at, 8)?
+  let ahead = at
+  let code = stellar.xdr.read_i32(src, mut ahead)?
+  stellar.xdr.TransactionResultResult.skip(src, mut at)?
+  stellar.xdr.TransactionResultExt.skip(src, mut at)?
+  let result = Part.new(result, at)
+  skip_changes(src, mut at)?
+  let meta = at
+  let first = events.len()
+  let operations = read_meta(src, mut at, mut events)?
+  Transaction {
+    hash,
+    inner: if code == 1 || code == -13 { .Some(ahead.to_u32()) } else { .None },
+    is_success: code == 0 || code == 1,
+    result,
+    meta: Part.new(meta, at),
+    operations,
+    events: Part.new(first, events.len()),
+  }
+}
+
+fn skip_changes(src: [u8], mut at: u64) fails { stellar.xdr.Error } {
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 8)? {
+    stellar.xdr.LedgerEntryChange.skip(src, mut at)?
+  }
+}
+
+/// Notes the events of a TransactionMeta and counts the operations that have a
+/// list of them. Versions 0 to 2 have none.
+fn read_meta(src: [u8], mut at: u64, mut events: Vec<Event>) -> u32 fails { stellar.xdr.Error } {
+  let ahead = at
+  let version = stellar.xdr.read_i32(src, mut ahead)?
+  if version < 3 {
+    stellar.xdr.TransactionMeta.skip(src, mut at)?
+    return 0
+  }
+  if version > 4 { fail stellar.xdr.Error.Value }
+  at = ahead
+  stellar.xdr.ExtensionPoint.skip(src, mut at)?
+  skip_changes(src, mut at)?
+  let operations: u32 = 0
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 4)? {
+    if version == 3 {
+      stellar.xdr.OperationMeta.skip(src, mut at)?
+    } else {
+      stellar.xdr.ExtensionPoint.skip(src, mut at)?
+      skip_changes(src, mut at)?
+      read_events(src, mut at, .Operation(operations), mut events)?
+      operations += 1
+    }
+  }
+  skip_changes(src, mut at)?
+  let is_soroban = stellar.xdr.read_bool(src, mut at)?
+  if version == 3 {
+    if !is_soroban { return 0 }
+    stellar.xdr.SorobanTransactionMetaExt.skip(src, mut at)?
+    read_events(src, mut at, .Operation(0), mut events)?
+    stellar.xdr.ScVal.skip(src, mut at)?
+  } else {
+    if is_soroban { stellar.xdr.SorobanTransactionMetaV2.skip(src, mut at)? }
+    for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 28)? {
+      let from = at
+      let origin: Origin = match stellar.xdr.read_i32(src, mut at)? {
+        0 => .BeforeAll,
+        1 => .AfterOne,
+        2 => .AfterAll,
+        _ => fail stellar.xdr.Error.Value,
+      }
+      stellar.xdr.ContractEvent.skip(src, mut at)?
+      events.push(Event { origin, part: Part.new(from, at) })
+    }
+  }
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 28)? {
+    let from = at
+    stellar.xdr.DiagnosticEvent.skip(src, mut at)?
+    events.push(Event { origin: .Diagnostic, part: Part.new(from, at) })
+  }
+  operations
+}
+
+fn read_events(src: [u8], mut at: u64, origin: Origin, mut events: Vec<Event>) fails { stellar.xdr.Error } {
+  for _ in 0..stellar.xdr.read_count(src, mut at, stellar.xdr.NO_LIMIT, 24)? {
+    let from = at
+    stellar.xdr.ContractEvent.skip(src, mut at)?
+    events.push(Event { origin, part: Part.new(from, at) })
+  }
+}

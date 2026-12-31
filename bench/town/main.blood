@@ -1,0 +1,82 @@
+namespace town
+
+const OWN_NETWORK: str = "A town of its own ; January 2027"
+// a few rules only hold there
+const PUBLIC_NETWORK: str = "Public Global Stellar Network ; September 2015"
+
+struct Problem { text: str }
+
+fn broken(why: stellar.apply.Error) -> Problem {
+  let .Broken(text) = why
+  Problem { text: text.clone() }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { provide { stellar.host.Native, stellar.host.Hosts, stellar.host.Trials } { run(args)? } } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts, stellar.apply.Rehearsals } fails { Problem } {
+  if args.len() == 4 && args[0] == "believe" { return say("${believe(args[1], args[2], args[3])?}\n")? }
+  if args.len() < 4 { fail usage() }
+  let dir = args[0]
+  std.sys.Fs.make_dir_all(dir) catch { why => fail Problem { text: "cannot make $dir: $why" } }
+  let ledgers = number(args[2])?
+  let versions = [number(arg)? for arg in args.view_of()[3..]]
+  let files = files([
+    (.Scribe, read("bench/town/contracts/scribe.wasm")?, 1),
+    (.Worker, read("bench/town/contracts/worker.wasm")?, 4),
+    (.Counter, read("bench/town/contracts/counter.wasm")?, 3),
+    (.Lender, read("bench/town/contracts/lender.wasm")?, 1),
+  ])
+  let is_public = std.sys.Env.var("PUBLIC") is .Some(_)
+  let town = Town.new(dir, if is_public { PUBLIC_NETWORK } else { OWN_NETWORK }, number(args[1])?, files)?
+  let first = if std.sys.Env.var("START") is .Some(text) { number(text)? } else { 0 }
+  if first > 0 {
+    let damaged = if std.sys.Env.var("DAMAGED") is .Some(path) { entries_of(read(path)?)? } else { [] }
+    town.begin_at(first - first % CHECKPOINT - CHECKPOINT, damaged)?
+  }
+  if is_public { town.ledger.repairs = entries_of(unpacked(read("bench/apply/repairs.xdr.zst")?)?)? }
+  // where nothing is paid out any more it is later than anywhere else, so that a live node does
+  // not have to catch up with the time
+  if versions[0] >= 12 { town.now = 2_000_000_000 }
+  for version in versions {
+    town.wishes.push(.Version(version))
+    for _ in 0..ledgers {
+      town.close(town.day()?)?
+      town.watch_relic()
+      if first > 0 && town.archive.states == 1 {
+        // this is the state with which someone can begin who cannot begin with the first ledger
+        town.archive.hand_over(town.buckets)?
+        save("$dir/start.txt", std.bytes.of_str("${town.ledger.header.ledger_seq}\n"))?
+        first = 0
+      }
+    }
+  }
+  while town.ledger.header.ledger_seq % CHECKPOINT != CHECKPOINT - 1 { town.close(town.day()?)? }
+  town.archive.hand_over(town.buckets)?
+  save("$dir/asked.txt", town.ask()?)?
+  let out = "${town.ledger.header.ledger_seq} ledgers, ${town.transactions} transactions\n"
+  let names = [name.clone() for name in town.counts.keys_view()]
+  names.sort()
+  for name in names { out.push("${town.counts.get(name) ?? 0}\t$name\n") }
+  say(out)?
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { Problem } { std.sys.Stdio.write_out(text) catch { _ => fail Problem { text: "cannot write" } } }
+
+// With PUBLIC=1 the town carries the name of the public network. With START=N it begins so
+// far before ledger N that there is a state in between, and then DAMAGED names a file of entries
+// that are in its archive.
+fn usage() -> Problem { Problem { text: "usage:\n  town DIR SEED LEDGERS VERSION...\n  town believe DIR CORE OUT" } }
+
+fn unpacked(bytes: Vec<u8>) -> Vec<u8> fails { Problem } {
+  std.compress.zstd.decompress(bytes, 1 << 24) catch { why => fail Problem { text: "a file cannot be unpacked: $why" } }
+}
+
+fn number(text: str) -> u32 fails { Problem } { try { std.num.parse_u32(text)? } catch { _ => fail usage() } }

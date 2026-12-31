@@ -1,0 +1,95 @@
+namespace stellar.apply
+
+const DEPOSIT_OFF: u32 = 2
+const WITHDRAWAL_OFF: u32 = 4
+
+fn bad_price(a: i64, b: i64, least: stellar.xdr.Price, most: stellar.xdr.Price) -> bool {
+  a == 0 || b == 0 ||
+    times(a, least.d.to_i64()) < times(b, least.n.to_i64()) ||
+    times(a, most.d.to_i64()) > times(b, most.n.to_i64())
+}
+
+fn no_deposit(why: stellar.xdr.LiquidityPoolDepositResult) -> Stop { .Refused(.LiquidityPoolDeposit(why)) }
+
+fn no_withdrawal(why: stellar.xdr.LiquidityPoolWithdrawResult) -> Stop {
+  .Refused(.LiquidityPoolWithdraw(why))
+}
+
+pub fn Ledger.deposit(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.LiquidityPoolDepositOp,
+) -> stellar.xdr.LiquidityPoolDepositResult fails { Stop } {
+  let .Some(shares) = l.open_line(call.source, .PoolShare(op.liquidity_pool_id)) else {
+    fail no_deposit(.NoTrust)
+  }
+  let .Some(at) = l.open_pool(op.liquidity_pool_id) else { fail .Broken("a pool is gone") }
+  let pool = l.pools.rows[at].value.clone()
+  let from_a = l.open_purse(call.source, pool.a)
+  let from_b = l.open_purse(call.source, pool.b)
+  if from_a == .Missing || from_b == .Missing { fail .Broken("pool shares without a line for the asset") }
+  if !l.authorized(from_a) || !l.authorized(from_b) { fail no_deposit(.NotAuthorized) }
+  if l.freezes_line(call.source, pool.a) || l.freezes_line(call.source, pool.b) {
+    fail no_deposit(.TrustlineFrozen)
+  }
+
+  let a = op.max_amount_a
+  let b = op.max_amount_b
+  let got: i64 = 0
+  if pool.shares == 0 {
+    got = root(a, b)
+  } else {
+    let by_a = share(pool.shares, a, pool.reserve_a, false)
+    let by_b = share(pool.shares, b, pool.reserve_b, false)
+    got = std.num.min(by_a ?? MOST, by_b ?? MOST)
+    if by_a is .None && by_b is .None { fail .Broken("a deposit is worth more shares than fit") }
+    a = exact(share(got, pool.reserve_a, pool.shares, true))?
+    b = exact(share(got, pool.reserve_b, pool.shares, true))?
+  }
+  if l.free(from_a)? < a || l.free(from_b)? < b { fail no_deposit(.Underfunded) }
+  if bad_price(a, b, op.min_price, op.max_price) { fail no_deposit(.BadPrice) }
+  if l.room(.Line(shares))? < got { fail no_deposit(.LineFull) }
+  if MOST - a < pool.reserve_a || MOST - b < pool.reserve_b || MOST - got < pool.shares {
+    fail no_deposit(.PoolFull)
+  }
+  if a <= 0 || b <= 0 || got <= 0 { fail .Broken("a deposit of nothing") }
+  if !l.move_balance(from_a, - a)? || !l.move_balance(from_b, - b)? { fail .Broken("a deposit was not there") }
+  if !l.move_balance(.Line(shares), got)? { fail .Broken("pool shares do not fit") }
+  l.pools.rows[at].value.reserve_a += a
+  l.pools.rows[at].value.reserve_b += b
+  l.pools.rows[at].value.shares += got
+  .Success
+}
+
+priv fn Ledger.authorized(l: Ledger, purse: Purse) -> bool {
+  if purse is .Line(at) { l.lines.rows[at].value.authorized() } else { true }
+}
+
+pub fn Ledger.withdraw(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.LiquidityPoolWithdrawOp,
+) -> stellar.xdr.LiquidityPoolWithdrawResult fails { Stop } {
+  let .Some(shares) = l.open_line(call.source, .PoolShare(op.liquidity_pool_id)) else {
+    fail no_withdrawal(.NoTrust)
+  }
+  if l.free(.Line(shares))? < op.amount { fail no_withdrawal(.Underfunded) }
+  let .Some(at) = l.open_pool(op.liquidity_pool_id) else { fail .Broken("a pool is gone") }
+  let pool = l.pools.rows[at].value.clone()
+  if l.freezes_line(call.source, pool.a) || l.freezes_line(call.source, pool.b) {
+    fail no_withdrawal(.TrustlineFrozen)
+  }
+  let a = exact(share(op.amount, pool.reserve_a, pool.shares, false))?
+  if a < op.min_amount_a { fail no_withdrawal(.UnderMinimum) }
+  let into_a = l.open_purse(call.source, pool.a)
+  if !l.move_balance(into_a, a)? { fail no_withdrawal(.LineFull) }
+  let b = exact(share(op.amount, pool.reserve_b, pool.shares, false))?
+  if b < op.min_amount_b { fail no_withdrawal(.UnderMinimum) }
+  let into_b = l.open_purse(call.source, pool.b)
+  if !l.move_balance(into_b, b)? { fail no_withdrawal(.LineFull) }
+  if !l.move_balance(.Line(shares), - op.amount)? { fail .Broken("pool shares are gone") }
+  l.pools.rows[at].value.shares -= op.amount
+  l.pools.rows[at].value.reserve_a -= a
+  l.pools.rows[at].value.reserve_b -= b
+  .Success
+}

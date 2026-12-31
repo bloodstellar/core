@@ -1,0 +1,301 @@
+namespace town
+
+/// A few things done in one transaction that lead to where hardly anyone ends up by chance.
+struct Scene {
+  by: stellar.xdr.PublicKey
+  deeds: Vec<Deed>
+}
+
+fn Town.scene(mut t: Town) -> Option<Scene> {
+  let version = t.ledger.version()
+  if version < 12 && t.chance(25) { return .Some(if t.chance(40) { t.tie() } else { t.election() }) }
+  if version < 10 && t.chance(40) {
+    return match t.below(3) {
+      0 => t.hollow(),
+      1 => t.ban(),
+      _ => t.overreach(),
+    }
+  }
+  if t.crowded && t.chance(60) { return t.long_march() }
+  if !t.ledger.frozen_lines.is_empty() && t.chance(30) { return t.frost() }
+  match t.below(29) {
+    0 => .Some(t.crowd()),
+    1 | 2 => .Some(t.chorus()),
+    3 | 4 | 5 => t.parting(),
+    6 | 7 => t.giants(),
+    8 => t.crumbs(),
+    9 => t.ban(),
+    10 => if version >= 14 { t.adoption() } else { .None },
+    11 => if version >= 14 { t.two_payers() } else { .None },
+    12 => if version >= 17 { t.regret() } else { .None },
+    13 => if version >= 18 { t.flood() } else { .None },
+    14 => if version >= 18 { t.poor_payer() } else { .None },
+    15 => t.vow(),
+    16 => if version >= 14 { t.empty_word() } else { .None },
+    17 | 18 => if version >= 14 { t.last_minute() } else { .None },
+    19 => if version >= 18 { t.rivals() } else { .None },
+    20 => if version >= 18 { t.first_in() } else { .None },
+    21 => if version >= 14 { t.at_once() } else { .None },
+    22 | 23 | 24 => t.just_enough(),
+    25 => if version >= 18 { t.leave_pool() } else { .None },
+    26 | 27 => if version >= 18 { t.grain() } else { .None },
+    _ => .Some(Scene { by: t.resident(), deeds: [] }),
+  }
+}
+
+fn no_option() -> stellar.xdr.SetOptionsOp {
+  stellar.xdr.SetOptionsOp {
+    inflation_dest: .None,
+    clear_flags: .None,
+    set_flags: .None,
+    master_weight: .None,
+    low_threshold: .None,
+    med_threshold: .None,
+    high_threshold: .None,
+    home_domain: .None,
+    signer: .None,
+  }
+}
+
+/// Lets one more key sign for an account.
+fn trusts_key(key: stellar.xdr.SignerKey, weight: u32) -> stellar.xdr.OperationBody {
+  .SetOptions(stellar.xdr.SetOptionsOp { signer: .Some(stellar.xdr.Signer { key: key.clone(), weight }), ..no_option() })
+}
+
+/// The part of all lumens that has to be behind someone who gets new ones.
+fn Town.least_votes(t: Town) -> i64 { t.ledger.header.total_coins / 2_000 }
+
+/// Those who have most of the lumens say who gets the new ones. Some of the chosen want to buy so
+/// many lumens already that there is hardly any room for more.
+fn Town.election(mut t: Town) -> Scene {
+  let rich = t.id(0)
+  let least = t.least_votes()
+  let deeds: Vec<Deed> = []
+  for _ in 0..1 + t.below(4) {
+    let voter = if t.chance(20) { rich } else { t.resident() }
+    let n = 1 + t.below(ISSUERS)
+    let chosen = if t.chance(50) { t.id(n) } else { t.resident() }
+    let amount = [least, least, least - 1, 2 * least, 40 * least][t.below(5)] - t.balance(voter)
+    if voter != rich && amount > 0 {
+      deeds.push(Deed { by: rich, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(voter), asset: .Native, amount }) })
+    }
+    deeds.push(Deed { by: voter, body: .SetOptions(stellar.xdr.SetOptionsOp { inflation_dest: .Some(chosen), ..no_option() }) })
+    if chosen == t.id(n) && t.chance(50) {
+      let price = stellar.xdr.Price { n: std.i32.MAX, d: 1 }
+      let amount = (std.i64.MAX - t.balance(chosen)) / std.i32.MAX.to_i64() - t.below(3).to_i64()
+      deeds.push(Deed { by: chosen, body: .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: t.assets[n], buying: .Native, amount, price, offer_id: 0 }) })
+    }
+  }
+  t.pay_out(mut deeds)
+  Scene { by: rich, deeds }
+}
+
+/// Newcomers with the same number of lumens each want someone else to get the new ones, and some
+/// have just enough to be asked at all.
+fn Town.tie(mut t: Town) -> Scene {
+  let rich = t.id(0)
+  let newcomers = [n for n in 1..PEOPLE if !t.ledger.accounts.has(t.id(n))]
+  t.luck.shuffle(mut newcomers)
+  let deeds: Vec<Deed> = []
+  for n in newcomers.view_of()[..std.num.min(newcomers.len(), 3)] {
+    let who = t.id(n)
+    // whoever has less than a hundred lumens has no say
+    let starting_balance = if t.chance(70) { 2 * t.least_votes() } else { 100 * COIN - t.below(2).to_i64() }
+    deeds.push(Deed { by: rich, body: .CreateAccount(stellar.xdr.CreateAccountOp { destination: who, starting_balance }) })
+    deeds.push(Deed { by: who, body: .SetOptions(stellar.xdr.SetOptionsOp { inflation_dest: .Some(t.resident()), ..no_option() }) })
+  }
+  t.pay_out(mut deeds)
+  Scene { by: rich, deeds }
+}
+
+/// Pays the new lumens out if their time has come, and mostly waits for that.
+fn Town.pay_out(mut t: Town, mut deeds: Vec<Deed>) {
+  let due = 1_404_172_800 + t.ledger.header.inflation_seq.to_u64() * 604_800
+  if t.chance(70) { t.now = std.num.max(t.now, due) }
+  if t.now >= due && !t.is_overfull() { deeds.push(Deed { by: t.resident(), body: .Inflation }) }
+}
+
+/// Someone lets as many others sign for them as an account can hold, or one more.
+fn Town.crowd(mut t: Town) -> Scene {
+  let alone = [at for at in t.sight.accounts if t.ledger.accounts.rows[at].value.signers.is_empty() && t.ledger.accounts.rows[at].value.id != t.id(0)]
+  let by = if t.one_of(alone) is .Some(at) { t.ledger.accounts.rows[at].value.id } else { t.resident() }
+  let most: u64 = if t.chance(75) { 20 } else { 21 }
+  let others = [n for n in 1..PEOPLE if t.id(n) != by]
+  let deeds = [Deed { by, body: trusts_key(.Ed25519(t.people[n].public), 1) } for n in others.view_of()[0..most]]
+  // from then on nearly all of them have to agree to whatever this one does
+  if t.chance(80) { deeds.push(Deed { by, body: .SetOptions(stellar.xdr.SetOptionsOp { master_weight: .Some(1), med_threshold: .Some(20), ..no_option() }) }) }
+  Scene { by, deeds }
+}
+
+/// Someone for whom many have to sign does so much at once that it takes about as many checks of
+/// signatures as a transaction may ask for.
+fn Town.chorus(mut t: Town) -> Scene {
+  let led = [at for at in t.sight.accounts if t.ledger.accounts.rows[at].value.signers.len() >= 10 && t.ledger.accounts.rows[at].value.thresholds[2] >= 10]
+  let .Some(at) = t.one_of(led) else { return t.crowd() }
+  let by = t.ledger.accounts.rows[at].value.id
+  let friend = t.muxed(t.resident())
+  let count = [40u64, 48, 49, 49, 50, 51, 52, 60, 100][t.below(9)]
+  let deeds = [Deed { by, body: .Payment(stellar.xdr.PaymentOp { destination: friend, asset: .Native, amount: 1 }) } for _ in 0..count]
+  if count == 49 && t.ledger.version() >= 10 {
+    // for these a single signature is enough, so that the last check can be exactly the last one
+    for _ in 0..17 + t.below(5) { deeds.push(Deed { by, body: .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to: 0 }) }) }
+  }
+  Scene { by, deeds }
+}
+
+/// What an account has to say to trust an asset, or to stop that.
+fn trusts(asset: stellar.xdr.Asset, limit: i64) -> stellar.xdr.OperationBody {
+  let line: stellar.xdr.ChangeTrustAsset = match asset {
+    .Native => .Native,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+  }
+  .ChangeTrust(stellar.xdr.ChangeTrustOp { line, limit })
+}
+
+/// What an issuer says about someone who has their asset.
+fn allows(asset: stellar.xdr.Asset, trustor: stellar.xdr.PublicKey, authorize: u32) -> Option<stellar.xdr.OperationBody> {
+  let code: stellar.xdr.AssetCode = match asset {
+    .Native => return .None,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a.asset_code),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a.asset_code),
+  }
+  .Some(.AllowTrust(stellar.xdr.AllowTrustOp { trustor, asset: code, authorize }))
+}
+
+/// An issuer no longer lets someone have an asset for which they still have offers open, and at
+/// times someone wants to have everything that is offered like that.
+fn Town.ban(mut t: Town) -> Option<Scene> {
+  let at = t.one_of(t.sight.offers.clone())?
+  let offer = t.ledger.offers.rows[at].value.clone()
+  let asset = if offer.selling is .Native || t.chance(50) { offer.buying } else { offer.selling }
+  let issuer = issuer_of(asset)?
+  if issuer == offer.seller_id || (t.crowded && issuer == t.id(1)) { return .None }
+  let rules = stellar.xdr.SetOptionsOp { set_flags: .Some(3), ..no_option() }
+  let left = if t.chance(70) || t.ledger.version() < 13 { 0 } else { 2 }
+  let deeds: Vec<Deed> = [Deed { by: issuer, body: .SetOptions(rules) }, Deed { by: issuer, body: allows(asset, offer.seller_id, left)? }]
+  if t.chance(50) { deeds.push(Deed { by: issuer, body: allows(asset, offer.seller_id, 1)? }) }
+  let buyer = t.spring(offer.buying)
+  if t.chance(50) && buyer != offer.seller_id {
+    let destination = t.muxed(t.spring(offer.selling))
+    // others may offer the same for less
+    let dest_amount = offer.amount.saturating_mul([1i64, 2, 3, 50][t.below(4)])
+    deeds.push(Deed { by: buyer, body: .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset: offer.buying, send_max: std.i64.MAX, destination, dest_asset: offer.selling, dest_amount, path: [] }) })
+  }
+  .Some(Scene { by: issuer, deeds })
+}
+
+/// An issuer who can take back what they gave takes some of it back, from someone who has set a
+/// part of it aside for others.
+fn Town.regret(mut t: Town) -> Option<Scene> {
+  let n = 1 + t.below(ISSUERS)
+  let (issuer, asset) = (t.id(n), t.assets[n])
+  let holder = t.resident()
+  if !t.ledger.accounts.has(issuer) || holder == issuer || holder == t.id(0) { return .None }
+  let ordinary = t.below(1000 * COIN.to_u64()).to_i64() + 2
+  let claimants: Vec<stellar.xdr.Claimant> = [t.claimant()]
+  let deeds: Vec<Deed> = [
+    Deed { by: issuer, body: .SetOptions(stellar.xdr.SetOptionsOp { set_flags: .Some(10), ..no_option() }) },
+    Deed { by: holder, body: trusts(asset, std.i64.MAX) },
+    Deed { by: issuer, body: allows(asset, holder, 1)? },
+    Deed { by: issuer, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(holder), asset, amount: ordinary }) },
+    Deed { by: holder, body: .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset, amount: ordinary / 2, claimants }) },
+  ]
+  if t.chance(50) { deeds.push(Deed { by: issuer, body: .Clawback(stellar.xdr.ClawbackOp { asset, from_: t.muxed(holder), amount: t.amount(ordinary / 2) }) }) }
+  .Some(Scene { by: if t.chance(50) { issuer } else { holder }, deeds })
+}
+
+/// Two people want to pay for the same one at the same time, or someone pays for one who pays
+/// themselves.
+fn Town.two_payers(mut t: Town) -> Option<Scene> {
+  let (first, second, guest) = (t.resident(), t.resident(), t.resident())
+  if first == second || first == guest || second == guest { return .None }
+  let (payer, helped) = [(second, guest), (second, first), (guest, second)][t.below(3)]
+  .Some(Scene { by: first, deeds: [
+    Deed { by: first, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: guest }) },
+    Deed { by: payer, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: helped }) },
+  ] })
+}
+
+/// Someone who has a share of a pool, by the row of that share, and what is in the pool.
+struct Holder {
+  at: u64
+  who: stellar.xdr.PublicKey
+  pool: [u8; 32]
+  goods: [stellar.xdr.Asset; 2]
+}
+
+fn Town.holder_of_shares(mut t: Town) -> Option<Holder> {
+  let shares = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.asset is .PoolShare(_) && t.ledger.lines.rows[at].value.balance > 0]
+  let at = t.one_of(shares)?
+  let line = t.ledger.lines.rows[at].value.clone()
+  let .PoolShare(pool) = line.asset else { return .None }
+  let place = t.ledger.pools.find(stellar.apply.Name { hash: pool })?
+  let content = t.ledger.pools.rows[place].value
+  .Some(Holder { at, who: line.owner, pool, goods: [content.a, content.b] })
+}
+
+/// Someone gets as much as there can be of two assets, and wants to put all of it into a pool that
+/// already holds something.
+fn Town.flood(mut t: Town) -> Option<Scene> {
+  let holder = t.holder_of_shares()?
+  let who = holder.who
+  let shares: stellar.xdr.ChangeTrustAsset = .PoolShare(.LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolConstantProductParameters { asset_a: holder.goods[0], asset_b: holder.goods[1], fee: stellar.apply.POOL_FEE }))
+  let deeds: Vec<Deed> = [Deed { by: who, body: .ChangeTrust(stellar.xdr.ChangeTrustOp { line: shares, limit: std.i64.MAX }) }]
+  for asset in holder.goods {
+    let issuer = issuer_of(asset)?
+    if issuer == who { return .None }
+    let wanted = line_of(asset)
+    let own = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == who && t.ledger.lines.rows[at].value.asset == wanted]
+    let have = t.ledger.lines.rows[own.try_pop()?].value.balance
+    deeds.push(Deed { by: who, body: trusts(asset, std.i64.MAX) })
+    deeds.push(Deed { by: issuer, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(who), asset, amount: std.i64.MAX - have }) })
+  }
+  let all = stellar.xdr.LiquidityPoolDepositOp {
+    liquidity_pool_id: holder.pool,
+    max_amount_a: std.i64.MAX,
+    max_amount_b: std.i64.MAX,
+    min_price: stellar.xdr.Price { n: 1, d: std.i32.MAX },
+    max_price: stellar.xdr.Price { n: std.i32.MAX, d: 1 },
+  }
+  deeds.push(Deed { by: who, body: .LiquidityPoolDeposit(all) })
+  .Some(Scene { by: who, deeds })
+}
+
+/// Someone may no longer have an asset of which they have put some into a pool, while someone
+/// without a coin to spare pays for whatever they get.
+fn Town.poor_payer(mut t: Town) -> Option<Scene> {
+  let holder = t.holder_of_shares()?
+  let asset = holder.goods[1]
+  let issuer = issuer_of(asset)?
+  let guest = t.ledger.lines.rows[holder.at].sponsor ?? holder.who
+  let poor = t.resident()
+  if poor == guest || poor == issuer || poor == t.id(0) || holder.who == issuer { return .None }
+  let deeds: Vec<Deed> = []
+  let place = t.ledger.accounts.find(poor)?
+  // about as much as the fee takes at most
+  let free = (try t.ledger.spendable(t.ledger.accounts.rows[place].value)).ok()? - 30_000
+  if free > 0 && t.chance(60) { deeds.push(Deed { by: poor, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(t.id(0)), asset: .Native, amount: free }) }) }
+  deeds.push(Deed { by: poor, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id: guest }) })
+  deeds.push(Deed { by: issuer, body: .SetOptions(stellar.xdr.SetOptionsOp { set_flags: .Some(2), ..no_option() }) })
+  let body: stellar.xdr.OperationBody = if t.chance(50) { allows(asset, holder.who, 0)? } else {
+    .SetTrustLineFlags(stellar.xdr.SetTrustLineFlagsOp { trustor: holder.who, asset, clear_flags: 1, set_flags: 0 })
+  }
+  deeds.push(Deed { by: issuer, body })
+  deeds.push(Deed { by: guest, body: .EndSponsoringFutureReserves })
+  .Some(Scene { by: poor, deeds })
+}
+
+/// A key of an entry that cannot be there, or that nobody pays a reserve for.
+fn Town.odd_key(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.LedgerKey {
+  if t.asking && t.chance(25) { return t.later_key() }
+  match t.below(9) {
+    0 => .Offer(stellar.xdr.LedgerKeyOffer { seller_id: by, offer_id: 0 }),
+    1 => .Offer(stellar.xdr.LedgerKeyOffer { seller_id: by, offer_id: -1 }),
+    2 => .Data(stellar.xdr.LedgerKeyData { account_id: by, data_name: [] }),
+    3 => .Data(stellar.xdr.LedgerKeyData { account_id: by, data_name: t.odd_text() }),
+    4 => .LiquidityPool(stellar.xdr.LedgerKeyLiquidityPool { liquidity_pool_id: t.salt() }),
+    5 => .ContractCode(stellar.xdr.LedgerKeyContractCode { hash: t.salt() }),
+    _ => t.odd_line(by),
+  }
+}

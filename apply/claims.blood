@@ -1,0 +1,176 @@
+namespace stellar.apply
+
+const CLAIM_CLAWBACK: u32 = 1
+
+/// The hash that names something an operation creates.
+fn name_of(preimage: stellar.xdr.HashIdPreimage) -> [u8; 32] fails { Stop } {
+  let out: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(preimage, mut out) catch { _ => fail .Broken("a name could not be written") }
+  std.crypto.sha256(out)
+}
+
+/// Puts a claimable balance into the ledger. Its reserves are paid already.
+pub fn Ledger.add_claim(
+  mut l: Ledger,
+  hash: [u8; 32],
+  move claimants: Vec<stellar.xdr.Claimant>,
+  asset: stellar.xdr.Asset,
+  amount: i64,
+  clawback: bool,
+  sponsor: stellar.xdr.PublicKey,
+) {
+  let ext: stellar.xdr.ClaimableBalanceEntryExt = if clawback {
+    .V1(stellar.xdr.ClaimableBalanceEntryExtensionV1 { ext: .V0, flags: CLAIM_CLAWBACK })
+  } else {
+    .V0
+  }
+  let value = stellar.xdr.ClaimableBalanceEntry {
+    balance_id: .ClaimableBalanceIdTypeV0(hash),
+    claimants,
+    asset,
+    amount,
+    ext,
+  }
+  let row = Row { value, modified: l.header.ledger_seq, sponsorable: true, sponsor: .Some(sponsor) }
+  let _ = l.claims.add(Name { hash }, row)
+}
+
+pub fn Ledger.create_claimable_balance(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.CreateClaimableBalanceOp,
+) -> stellar.xdr.CreateClaimableBalanceResult fails { Stop } {
+  let .Some(source) = l.open_account(call.source) else { fail .Broken("an operation has no account") }
+  let purse = l.open_purse(call.source, op.asset)
+  if purse == .Missing { fail .Refused(.CreateClaimableBalance(.NoTrust)) }
+  if purse is .Line(at) && !l.lines.rows[at].value.authorized() {
+    fail .Refused(.CreateClaimableBalance(.NotAuthorized))
+  }
+  if purse is .Native(at) && l.spendable(l.accounts.rows[at].value)? < op.amount {
+    fail .Refused(.CreateClaimableBalance(.Underfunded))
+  }
+  if !l.move_balance(purse, - op.amount)? { fail .Refused(.CreateClaimableBalance(.Underfunded)) }
+  let clawback = l.version() >= 17 && match purse {
+    .Issuer => l.accounts.rows[source].value.flags & AUTH_CLAWBACK != 0,
+    .Line(at) => l.lines.rows[at].value.clawback(),
+    .Native(_) | .Missing => false,
+  }
+  let sponsor = l.add_claim_reserve(source, op.claimants.len().to_u32(), .CreateClaimableBalance(.LowReserve))?
+  let now = l.header.scp_value.close_time
+  let claimants: Vec<stellar.xdr.Claimant> = []
+  for claimant in op.claimants {
+    let .ClaimantTypeV0(c) = claimant
+    claimants.push(.ClaimantTypeV0(stellar.xdr.ClaimantV0 {
+      destination: c.destination,
+      predicate: fixed(c.predicate, now)?,
+    }))
+  }
+  let hash = name_of(.OpId(stellar.xdr.HashIdPreimageOperationId {
+    source_account: call.tx_source,
+    seq_num: call.sequence,
+    op_num: call.index,
+  }))?
+  l.add_claim(hash, claimants, op.asset, op.amount, clawback, sponsor)
+  .Success(.ClaimableBalanceIdTypeV0(hash))
+}
+
+/// The predicate with every relative time turned into an absolute one.
+fn fixed(p: stellar.xdr.ClaimPredicate, now: u64) -> stellar.xdr.ClaimPredicate fails { Stop } {
+  match p {
+    .Unconditional => .Unconditional,
+    .And(parts) => .And([fixed(parts[0], now)?, fixed(parts[1], now)?]),
+    .Or(parts) => .Or([fixed(parts[0], now)?, fixed(parts[1], now)?]),
+    .Not(part) => {
+      let .Some(inner) = part else { fail .Broken("a predicate has nothing to negate") }
+      .Not(.Some(Box.new(fixed(inner.get(), now)?)))
+    },
+    .BeforeAbsoluteTime(time) => .BeforeAbsoluteTime(time),
+    .BeforeRelativeTime(time) => {
+      let most = (MOST - time).to_u64()
+      .BeforeAbsoluteTime(if now > most { MOST } else { now.to_i64() + time })
+    },
+  }
+}
+
+fn holds(p: stellar.xdr.ClaimPredicate, now: u64) -> bool fails { Stop } {
+  match p {
+    .Unconditional => true,
+    .And(parts) => holds(parts[0], now)? && holds(parts[1], now)?,
+    .Or(parts) => holds(parts[0], now)? || holds(parts[1], now)?,
+    .Not(part) => {
+      let .Some(inner) = part else { fail .Broken("a predicate has nothing to negate") }
+      !holds(inner.get(), now)?
+    },
+    .BeforeAbsoluteTime(time) => time.to_u64() > now,
+    .BeforeRelativeTime(_) => fail .Broken("a claimable balance with a relative time"),
+  }
+}
+
+/// Removes a claimable balance and gives its reserves back.
+priv fn Ledger.close_claim(mut l: Ledger, at: u64) fails { Stop } {
+  let units = l.claims.rows[at].value.claimants.len().to_u32()
+  let .Some(sponsor) = l.claims.rows[at].sponsor else { fail .Broken("a claimable balance has no sponsor") }
+  l.drop_claim_reserve(sponsor, units)?
+  l.claims.remove(at)
+}
+
+pub fn Ledger.claim_claimable_balance(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.ClaimClaimableBalanceOp,
+) -> stellar.xdr.ClaimClaimableBalanceResult fails { Stop } {
+  let .Some(at) = l.open_claim(op.balance_id) else { fail .Refused(.ClaimClaimableBalance(.DoesNotExist)) }
+  let now = l.header.scp_value.close_time
+  let allowed = false
+  for claimant in l.claims.rows[at].value.claimants {
+    let .ClaimantTypeV0(c) = claimant
+    if c.destination == call.source {
+      allowed = holds(c.predicate, now)?
+      break
+    }
+  }
+  if !allowed { fail .Refused(.ClaimClaimableBalance(.CannotClaim)) }
+  let asset = l.claims.rows[at].value.asset
+  let amount = l.claims.rows[at].value.amount
+  if l.freezes(call.source, asset) { fail .Refused(.ClaimClaimableBalance(.TrustlineFrozen)) }
+  let purse = l.open_purse(call.source, asset)
+  if purse == .Missing { fail .Refused(.ClaimClaimableBalance(.NoTrust)) }
+  if purse is .Line(line) && !l.lines.rows[line].value.authorized() {
+    fail .Refused(.ClaimClaimableBalance(.NotAuthorized))
+  }
+  if !l.move_balance(purse, amount)? { fail .Refused(.ClaimClaimableBalance(.LineFull)) }
+  let _ = l.open_account(call.source)
+  l.close_claim(at)?
+  .Success
+}
+
+pub fn Ledger.clawback(
+  mut l: Ledger,
+  op: stellar.xdr.ClawbackOp,
+) -> stellar.xdr.ClawbackResult fails { Stop } {
+  let .Some(at) = l.open_line(account_id(op.from_), line_asset(op.asset)) else {
+    fail .Refused(.Clawback(.NoTrust))
+  }
+  if !l.lines.rows[at].value.clawback() { fail .Refused(.Clawback(.NotClawbackEnabled)) }
+  if !l.move_line(at, - op.amount) { fail .Refused(.Clawback(.Underfunded)) }
+  .Success
+}
+
+pub fn Ledger.clawback_claimable_balance(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.ClawbackClaimableBalanceOp,
+) -> stellar.xdr.ClawbackClaimableBalanceResult fails { Stop } {
+  let .Some(at) = l.open_claim(op.balance_id) else {
+    fail .Refused(.ClawbackClaimableBalance(.DoesNotExist))
+  }
+  if issuer(l.claims.rows[at].value.asset) != .Some(call.source) {
+    fail .Refused(.ClawbackClaimableBalance(.NotIssuer))
+  }
+  if l.claims.rows[at].value.ext is .V1(ext) && ext.flags & CLAIM_CLAWBACK != 0 {
+    let _ = l.open_account(call.source)
+    l.close_claim(at)?
+    return .Success
+  }
+  fail .Refused(.ClawbackClaimableBalance(.NotClawbackEnabled))
+}

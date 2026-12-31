@@ -1,0 +1,103 @@
+namespace stellar.archive
+
+/// What a header promises about the other files of its ledger.
+struct Expect {
+  tx_set_hash: [u8; 32]
+  tx_result_hash: [u8; 32]
+  bucket_list_hash: [u8; 32]
+}
+
+/// What came out of checking a run of ledger headers and the files beside them.
+pub struct Chain {
+  pub ledgers: u64
+  pub first_seq: u32
+  pub last_seq: u32
+  // the stored hash equals sha256 of the header
+  pub hash_ok: u64
+  pub hash_bad: u64
+  // the header links to the hash of the ledger before it
+  pub linked: u64
+  pub breaks: u64
+  // the sequence numbers run without a gap
+  pub gaps: u64
+  // the transaction set hashes to what the header names
+  pub tx_ok: u64
+  pub tx_bad: u64
+  // the results hash to what the header names
+  pub res_ok: u64
+  pub res_bad: u64
+  // a transaction or result entry had no matching header
+  pub orphans: u64
+  // the bucket list of a checkpoint hashes to what the header names
+  pub buckets_ok: u64
+  pub buckets_bad: u64
+  pub last_hash: [u8; 32]
+  pub note: str
+  // what each ledger's header promised, by ledger sequence
+  expect: Map<u32, Expect>
+}
+
+pub fn Chain.new() -> Chain {
+  Chain {
+    ledgers: 0, first_seq: 0, last_seq: 0,
+    hash_ok: 0, hash_bad: 0, linked: 0, breaks: 0, gaps: 0,
+    tx_ok: 0, tx_bad: 0, res_ok: 0, res_bad: 0, orphans: 0, buckets_ok: 0, buckets_bad: 0,
+    last_hash: [0; 32], note: "", expect: Map.new(),
+  }
+}
+
+pub fn Chain.is_sound(chain: Chain) -> bool {
+  chain.hash_bad == 0 && chain.breaks == 0 && chain.gaps == 0
+    && chain.tx_bad == 0 && chain.res_bad == 0 && chain.orphans == 0 && chain.buckets_bad == 0
+}
+
+/// Reads a stream of record-marked LedgerHeaderHistoryEntry and checks the
+/// ledger hash chain: every stored hash is the sha256 of its own header (so the
+/// codec gives back the exact bytes), every header names the hash of the ledger
+/// before it, and the sequence numbers run without a gap. It also notes what
+/// each header promises about its transaction set, results and bucket list, for
+/// `check_transactions`, `check_results` and `check_buckets`. Call it on the
+/// files of a run in order; `chain` carries across files.
+pub fn check_headers(raw: [u8], mut chain: Chain) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    let _marker = stellar.xdr.read_u32(raw, mut at)?
+    let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
+    let bytes = Vec.new<u8>()
+    stellar.xdr.LedgerHeader.write(entry.header, mut bytes)?
+    if std.crypto.sha256(bytes) == entry.hash {
+      chain.hash_ok += 1
+    } else {
+      chain.hash_bad += 1
+      note(mut chain, "ledger ${entry.header.ledger_seq}: the stored hash is not sha256 of the header")
+    }
+    if chain.ledgers == 0 {
+      chain.first_seq = entry.header.ledger_seq
+    } else {
+      if entry.header.previous_ledger_hash == chain.last_hash {
+        chain.linked += 1
+      } else {
+        chain.breaks += 1
+        note(mut chain, "ledger ${entry.header.ledger_seq}: does not link to the ledger before it")
+      }
+      if entry.header.ledger_seq != chain.last_seq + 1 {
+        chain.gaps += 1
+        note(mut chain, "ledger ${entry.header.ledger_seq}: the sequence jumps from ${chain.last_seq}")
+      }
+    }
+    chain.expect.insert(entry.header.ledger_seq, Expect {
+      tx_set_hash: entry.header.scp_value.tx_set_hash,
+      tx_result_hash: entry.header.tx_set_result_hash,
+      bucket_list_hash: entry.header.bucket_list_hash,
+    })
+    chain.last_hash = entry.hash
+    chain.last_seq = entry.header.ledger_seq
+    chain.ledgers += 1
+  }
+}
+
+fn note(mut chain: Chain, move text: str) {
+  if chain.note.len() == 0 { chain.note = text }
+}
+
+fn promised(chain: Chain, seq: u32) -> Option<view Expect> { chain.expect.get_view(seq) }

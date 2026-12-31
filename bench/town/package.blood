@@ -1,0 +1,13 @@
+Package {
+  name: "town"
+  entry: "town.main"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.state" },
+    Dep { name: "stellar.apply" },
+    Dep { name: "stellar.host", allow_ffi: true },
+    Dep { name: "stellar.buckets" },
+    Dep { name: "stellar.tx" },
+    Dep { name: "stellar.archive" },
+  ]
+}

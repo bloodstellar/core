@@ -1,0 +1,215 @@
+namespace stellar.apply
+
+const PASSIVE: u32 = 1
+
+/// An offer to sell sheep for wheat, the way both kinds of offers are applied.
+struct Plan {
+  sheep: stellar.xdr.Asset
+  wheat: stellar.xdr.Asset
+  /// How much wheat one unit of sheep costs.
+  price: stellar.xdr.Price
+  /// The offer to change, or zero for a new one.
+  id: i64
+  /// How much is for sale, or how much is wanted if `buys`. Zero ends the offer.
+  amount: i64
+  buys: bool = false
+  passive: bool = false
+}
+
+/// What an operation wants to trade, if it makes or changes an offer.
+fn plan_of(body: stellar.xdr.OperationBody) -> Option<Plan> {
+  let plan = match body {
+    .ManageSellOffer(op) => Plan { sheep: op.selling, wheat: op.buying, price: op.price, id: op.offer_id, amount: op.amount },
+    .CreatePassiveSellOffer(op) => Plan { sheep: op.selling, wheat: op.buying, price: op.price, id: 0, amount: op.amount, passive: true },
+    .ManageBuyOffer(op) => Plan { sheep: op.selling, wheat: op.buying, price: inverse(op.price), id: op.offer_id, amount: op.buy_amount, buys: true },
+    _ => return .None,
+  }
+  .Some(plan)
+}
+
+fn inverse(price: stellar.xdr.Price) -> stellar.xdr.Price { stellar.xdr.Price { n: price.d, d: price.n } }
+
+/// An answer in the words of the operation. A passive offer is answered as if it was a plain one.
+fn Plan.result(plan: Plan, why: stellar.xdr.ManageSellOfferResult) -> stellar.xdr.OperationResultTr {
+  if !plan.buys { return .ManageSellOffer(why.clone()) }
+  .ManageBuyOffer(match why {
+    .Success(done) => .Success(done.clone()),
+    .Malformed => .Malformed,
+    .SellNoTrust => .SellNoTrust,
+    .BuyNoTrust => .BuyNoTrust,
+    .SellNotAuthorized => .SellNotAuthorized,
+    .BuyNotAuthorized => .BuyNotAuthorized,
+    .LineFull => .LineFull,
+    .Underfunded => .Underfunded,
+    .CrossSelf => .CrossSelf,
+    .SellNoIssuer => .SellNoIssuer,
+    .BuyNoIssuer => .BuyNoIssuer,
+    .NotFound => .NotFound,
+    .LowReserve => .LowReserve,
+  })
+}
+
+fn Plan.no(plan: Plan, why: stellar.xdr.ManageSellOfferResult) -> Stop { .Refused(plan.result(why)) }
+
+/// What the whole offer could trade.
+fn Plan.worth(plan: Plan, version: u32) -> Trade fails { Stop } {
+  let bounds = if plan.buys { Bounds { sheep_receive: plan.amount } } else { Bounds { wheat_send: plan.amount } }
+  raw_trade(version, plan.price, bounds, .Normal)?
+}
+
+/// Checks that the seller may hold both assets and has some of the one for sale.
+priv fn Ledger.check_offer(mut l: Ledger, call: Call, plan: Plan) fails { Stop } {
+  let version = l.version()
+  if issuer(plan.sheep) is .Some(by) {
+    let purse = l.find_purse(call.source, plan.sheep)
+    if version < 13 && l.accounts.find(by) is .None { fail plan.no(.SellNoIssuer) }
+    if purse == .Missing { fail plan.no(.SellNoTrust) }
+    if purse is .Line(at) {
+      if l.lines.rows[at].value.balance == 0 { fail plan.no(.Underfunded) }
+      if !l.lines.rows[at].value.authorized() { fail plan.no(.SellNotAuthorized) }
+    }
+  }
+  if issuer(plan.wheat) is .Some(by) {
+    let purse = l.find_purse(call.source, plan.wheat)
+    if version < 13 && l.accounts.find(by) is .None { fail plan.no(.BuyNoIssuer) }
+    if purse == .Missing { fail plan.no(.BuyNoTrust) }
+    if purse is .Line(at) && !l.lines.rows[at].value.authorized() { fail plan.no(.BuyNotAuthorized) }
+  }
+}
+
+/// How much sheep the seller can part with and how much wheat fits.
+priv fn Ledger.offer_limits(
+  mut l: Ledger,
+  call: Call,
+  plan: Plan,
+  creating: bool,
+) -> (i64, i64) fails { Stop } {
+  let version = l.version()
+  if version >= 14 { return l.measure(call, plan)? }
+  let level = l.enter()
+  let .Some(at) = l.open_source(call) else { fail .Broken("an offer has no account") }
+  if creating && (version >= 10 || (version == 9 && plan.sheep is .Native)) {
+    let _ = l.add_subentry(at, 1, plan.result(.LowReserve))?
+  }
+  let limits = l.measure(call, plan)?
+  l.undo(level)
+  limits
+}
+
+priv fn Ledger.measure(mut l: Ledger, call: Call, plan: Plan) -> (i64, i64) fails { Stop } {
+  let version = l.version()
+  let from = l.find_purse(call.source, plan.sheep)
+  let into = l.find_purse(call.source, plan.wheat)
+  let wheat = l.can_take(into)?
+  let sheep = l.can_give(from)?
+  if version < 10 {
+    let worth = share(wheat, plan.price.d.to_i64(), plan.price.n.to_i64(), false) ?? MOST
+    return (std.num.min(sheep, std.num.min(worth, plan.amount)), wheat)
+  }
+  let worth = plan.worth(version)?
+  if l.room(into)? < worth.sheep { fail plan.no(.LineFull) }
+  if l.free(from)? < worth.wheat { fail plan.no(.Underfunded) }
+  if plan.buys { (sheep, std.num.min(plan.amount, wheat)) } else { (std.num.min(plan.amount, sheep), wheat) }
+}
+
+fn Ledger.manage(
+  mut l: Ledger,
+  call: Call,
+  plan: Plan,
+) -> stellar.xdr.ManageOfferSuccessResult fails { Stop } {
+  let version = l.version()
+  if plan.amount != 0 { l.check_offer(call, plan)? }
+  let creating = plan.id == 0
+  let flags: u32 = if plan.passive { PASSIVE } else { 0 }
+  let sponsorable = false
+  let sponsor: Option<stellar.xdr.PublicKey> = .None
+  if !creating {
+    let .Some(at) = l.open_offer(call.source, plan.id) else { fail plan.no(.NotFound) }
+    if version >= 10 { l.hold(at, -1)? }
+    flags = l.offers.rows[at].value.flags
+    sponsorable = l.offers.rows[at].sponsorable
+    sponsor = l.offers.rows[at].sponsor
+    l.remove_offer(at)
+  } else if version >= 14 {
+    let .Some(owner) = l.open_account(call.source) else { fail .Broken("an offer has no account") }
+    sponsor = l.add_subentry(owner, 1, plan.result(.LowReserve))?
+    sponsorable = sponsor is .Some(_)
+  }
+
+  let amount: i64 = 0
+  let offers_claimed: Vec<stellar.xdr.ClaimAtom> = []
+  if plan.amount != 0 {
+    let (sheep_send, wheat_receive) = l.offer_limits(call, plan, creating)?
+    if wheat_receive == 0 { fail plan.no(.LineFull) }
+    let wish = Wish {
+      trader: call.source,
+      sheep: plan.sheep,
+      wheat: plan.wheat,
+      sheep_send,
+      wheat_receive,
+      rounding: .Normal,
+      price: .Some(inverse(plan.price)),
+      passive: flags & PASSIVE != 0,
+    }
+    let most = l.most_offers()
+    let deal = l.trade(wish, mut most)?
+    let stays = match deal.outcome {
+      .Done => false,
+      .Partial | .BadPrice => true,
+      .CrossSelf => fail plan.no(.CrossSelf),
+      .TooMany => fail .WorkLimit,
+    }
+    if deal.wheat > 0 {
+      if !l.move_source(call, plan.wheat, deal.wheat)? { fail .Broken("an offer bought too much") }
+      if !l.move_source(call, plan.sheep, - deal.sheep)? { fail .Broken("an offer sold too much") }
+    }
+    if version < 10 {
+      amount = sheep_send - deal.sheep
+    } else if stays {
+      let from = l.find_purse(call.source, plan.sheep)
+      let into = l.find_purse(call.source, plan.wheat)
+      let give = l.can_give(from)?
+      let take = l.can_take(into)?
+      if plan.buys {
+        take = std.num.min(plan.amount - deal.wheat, take)
+      } else {
+        give = std.num.min(plan.amount - deal.sheep, give)
+      }
+      amount = adjusted(version, plan.price, give, take)?
+    }
+    offers_claimed = deal.trail
+  }
+
+  if amount <= 0 {
+    if !creating || version >= 14 {
+      let .Some(at) = l.open_source(call) else { fail .Broken("an offer has no account") }
+      l.drop_subentry(at, 1, sponsor)?
+      l.keep_source(call, at)
+    }
+    return stellar.xdr.ManageOfferSuccessResult { offers_claimed, offer: .Deleted }
+  }
+  let offer = stellar.xdr.OfferEntry {
+    seller_id: call.source,
+    offer_id: plan.id,
+    selling: plan.sheep,
+    buying: plan.wheat,
+    amount,
+    price: plan.price,
+    flags,
+    ext: .V0,
+  }
+  if creating {
+    if version < 14 {
+      let .Some(at) = l.open_source(call) else { fail .Broken("an offer has no account") }
+      let _ = l.add_subentry(at, 1, plan.result(.LowReserve))?
+      l.keep_source(call, at)
+    }
+    l.header.id_pool += 1
+    offer.offer_id = l.header.id_pool.to_i64()
+  }
+  let modified = l.header.ledger_seq
+  let at = l.add_offer(Row { value: offer.clone(), modified, sponsorable, sponsor })
+  if version >= 10 { l.hold(at, 1)? }
+  let offer: stellar.xdr.ManageOfferSuccessResultOffer = if creating { .Created(offer) } else { .Updated(offer) }
+  stellar.xdr.ManageOfferSuccessResult { offers_claimed, offer }
+}

@@ -1,0 +1,165 @@
+namespace rpc
+
+/// Which events a request wants. An empty list allows everything.
+struct Filter {
+  /// One bit for each type.
+  kinds: u32
+  contracts: Vec<Vec<u8>>
+  topics: Vec<TopicFilter>
+}
+
+struct TopicFilter {
+  /// What each topic has to be. Nothing stands for any topic.
+  segments: Vec<Option<Vec<u8>>>
+  /// Whether more topics may follow.
+  is_open: bool
+}
+
+// filters of a request, and contracts or topics of a filter
+const MOST_CHOICES: u64 = 5
+const MOST_SEGMENTS: u64 = 4
+
+fn invalid(what: str) -> Refusal { Refusal { code: INVALID_PARAMS, message: what.clone() } }
+
+/// The parameter `filters`.
+fn read_filters(params: std.json.DocNode) -> Vec<Filter> fails { Refusal } {
+  let filters = Vec.new<Filter>()
+  let .Some(list) = params.get("filters") else { return filters }
+  if !list.is_array() && !list.is_null() { fail unusable("filters must be a list") }
+  if list.len() > MOST_CHOICES { fail invalid("maximum $MOST_CHOICES filters per request") }
+  let items = list.elems()
+  while items.next(list) is .Some(item) {
+    filters.push(Filter.read(item, "filter ${filters.len() + 1} invalid")?)
+  }
+  filters
+}
+
+/// `what` starts the text of a refusal.
+fn Filter.read(object: std.json.DocNode, what: str) -> Filter fails { Refusal } {
+  if !object.is_object() && !object.is_null() { fail unusable("a filter must be an object") }
+  let kinds: u32 = 0
+  let types = text_of(object, "type")? ?? ""
+  if types != "" {
+    for name in types.split(",") {
+      match name {
+        "system" => kinds |= 1,
+        "contract" => kinds |= 2,
+        _ => fail invalid("$what: filter type invalid: if set, type must be either 'system' or 'contract'"),
+      }
+    }
+  }
+  let contracts = Vec.new<Vec<u8>>()
+  if object.get("contractIds") is .Some(list) && !list.is_null() {
+    if !list.is_array() { fail unusable("contractIds must be a list") }
+    if list.len() > MOST_CHOICES { fail invalid("$what: maximum $MOST_CHOICES contract IDs per filter") }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+      let address = item.as_str() ?? fail unusable("a contract ID must be a text")
+      let id = stellar.strkey.contract_id(address) ?? fail invalid("$what: contract ID ${contracts.len() + 1} invalid")
+      contracts.push(id)
+    }
+  }
+  let topics = Vec.new<TopicFilter>()
+  if object.get("topics") is .Some(list) && !list.is_null() {
+    if !list.is_array() { fail unusable("topics must be a list") }
+    if list.len() > MOST_CHOICES { fail invalid("$what: maximum $MOST_CHOICES topics per filter") }
+    let items = list.elems()
+    while items.next(list) is .Some(item) {
+      topics.push(TopicFilter.read(item, "$what: topic ${topics.len() + 1} invalid")?)
+    }
+  }
+  Filter { kinds, contracts, topics }
+}
+
+fn TopicFilter.read(list: std.json.DocNode, what: str) -> TopicFilter fails { Refusal } {
+  if !list.is_array() { fail unusable("a topic filter must be a list") }
+  if list.len() == 0 { fail invalid("$what: topic must have at least 1 segment") }
+  let segments = Vec.new<Option<Vec<u8>>>()
+  let is_open = false
+  let items = list.elems()
+  while items.next(list) is .Some(item) {
+    let number = segments.len() + 1
+    if is_open { fail invalid("$what: segment $number invalid: wildcard '**' is only allowed as the last segment") }
+    match item.as_str() ?? fail unusable("a segment must be a text") {
+      "**" => {
+        is_open = true
+      },
+      "*" => segments.push(.None),
+      text => {
+        let value = std.enc.base64_decode_vec(text, .Standard) ?? fail unusable("a segment must be '*', '**' or base64")
+        try { stellar.xdr.ScVal.decode(value)? } catch {
+          _ => fail unusable("a segment must hold one ScVal"),
+        }
+        segments.push(.Some(value))
+      },
+    }
+  }
+  if segments.len() > MOST_SEGMENTS { fail invalid("$what: topic cannot have more than $MOST_SEGMENTS segments") }
+  TopicFilter { segments, is_open }
+}
+
+fn Filter.allows(filter: Filter, raw: [u8], content: Content, topics: Vec<Part>) -> bool {
+  if filter.kinds != 0 && filter.kinds >> content.kind & 1 == 0 { return false }
+  if !filter.contracts.is_empty() {
+    let .Some(id) = content.contract else { return false }
+    if !filter.contracts.any({ contract => id.eq(contract) }) { return false }
+  }
+  filter.topics.is_empty() || filter.topics.any({ topic => topic.allows(raw, topics) })
+}
+
+fn TopicFilter.allows(filter: TopicFilter, raw: [u8], topics: Vec<Part>) -> bool {
+  let count = filter.segments.len()
+  if topics.len() < count || topics.len() > count && !filter.is_open { return false }
+  for i in 0..count {
+    if filter.segments[i] is .Some(wanted) && !topics[i].of(raw).eq(wanted) { return false }
+  }
+  true
+}
+
+/// What the first topic has to be, or nothing if it may be any.
+fn TopicFilter.first(filter: TopicFilter) -> Option<[u8]> from { filter } {
+  if filter.segments.is_empty() { return .None }
+  if filter.segments[0] is .Some(wanted) { .Some(wanted.view_of()) } else { .None }
+}
+
+/// The ledgers from `from` up to but not including `to` that can hold an event
+/// that one of the filters allows.
+fn Index.search(index: Index, filters: Vec<Filter>, from: u32, to: u32) -> Marks {
+  let all = Marks.new(from, to, filters.is_empty())
+  for filter in filters {
+    let found = Marks.new(from, to, true)
+    if !filter.contracts.is_empty() {
+      let named = Marks.new(from, to, false)
+      for id in filter.contracts { named.add(index.find(contract_name(id), from, to)) }
+      found.keep(named)
+    }
+    if !filter.topics.is_empty() {
+      let named = Marks.new(from, to, false)
+      for topic in filter.topics { named.join(index.search_topics(topic, from, to)) }
+      found.keep(named)
+    }
+    if !filter.contracts.is_empty() && !filter.topics.is_empty() && filter.topics.all({ topic => topic.first() is .Some(_) }) {
+      let named = Marks.new(from, to, false)
+      for id in filter.contracts {
+        for topic in filter.topics {
+          if topic.first() is .Some(first) { named.add(index.find(pair_name(id, first), from, to)) }
+        }
+      }
+      found.keep(named)
+    }
+    all.join(found)
+  }
+  all
+}
+
+fn Index.search_topics(index: Index, filter: TopicFilter, from: u32, to: u32) -> Marks {
+  let found = Marks.new(from, to, true)
+  for i in 0..filter.segments.len() {
+    if filter.segments[i] is .Some(wanted) {
+      let named = Marks.new(from, to, false)
+      named.add(index.find(topic_name(i, wanted), from, to))
+      found.keep(named)
+    }
+  }
+  found
+}

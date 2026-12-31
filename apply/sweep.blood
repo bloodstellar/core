@@ -1,0 +1,147 @@
+namespace stellar.apply
+
+/// The first versions that put persistent entries away, and that always put the
+/// newest form of them away.
+const TWO_LISTS: u32 = 23
+const PUTS_NEWEST: u32 = 24
+
+/// Something that nobody pays for, and where the search goes on behind it.
+priv struct Left {
+  name: Name
+  /// What it was in the bucket where it was found.
+  form: Row<Piece>
+  then: stellar.xdr.EvictionIterator
+}
+
+/// A search for pieces that nobody pays for.
+priv struct Search {
+  at: stellar.xdr.EvictionIterator
+  /// How many more bytes this ledger looks at.
+  budget: u64
+  found: Vec<Left> = []
+  names: Set<Name>
+}
+
+/// Goes on searching the buckets for pieces that nobody pays for, and takes them
+/// out of the ledger. What is worth it goes to the archive. `version` is the one
+/// that the ledger began with.
+fn Ledger.sweep(
+  mut l: Ledger,
+  live: stellar.buckets.BucketList,
+  version: u32,
+) needs { Contracts } fails { Error } {
+  let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
+  let .EvictionIterator(at) = l.setting(.EvictionIterator)? else { fail odd_setting() }
+  let first = archival.starting_eviction_scan_level
+  if at.bucket_list_level < first {
+    at = stellar.xdr.EvictionIterator { bucket_list_level: first, is_curr_bucket: true, bucket_file_offset: 0 }
+  }
+  // a bucket that has changed since has to be searched from its start
+  let from_ = if at.is_curr_bucket { at.bucket_list_level - 1 } else { at.bucket_list_level }
+  if stellar.buckets.spills(l.header.ledger_seq - 1, from_.to_u64()) { at.bucket_file_offset = 0 }
+  let start = at
+  let search = Search { at, budget: archival.eviction_scan_size.to_u64(), names: Set.new() }
+  while true {
+    let level = live.levels[search.at.bucket_list_level.to_u64()]
+    let done = if search.at.is_curr_bucket {
+      search.go_through(l, level.curr, version)?
+    } else {
+      search.go_through(l, level.snap, version)?
+    }
+    if done { break }
+    let next = next_bucket(search.at, first)
+    search.at = next
+    if next.bucket_list_level == start.bucket_list_level && next.is_curr_bucket == start.is_curr_bucket { break }
+  }
+  let room = archival.max_entries_to_archive
+  let end = search.at
+  for left in search.found {
+    if room == 0 { break }
+    l.put_away(left, version)?
+    room -= 1
+    if room == 0 { end = left.then }
+  }
+  l.set(.EvictionIterator(end))
+}
+
+priv fn next_bucket(at: stellar.xdr.EvictionIterator, first: u32) -> stellar.xdr.EvictionIterator {
+  let last = stellar.buckets.LEVELS.to_u32() - 1
+  let (level, curr) = if at.is_curr_bucket && at.bucket_list_level < last {
+    (at.bucket_list_level, false)
+  } else if at.bucket_list_level == last {
+    (first, true)
+  } else {
+    (at.bucket_list_level + 1, true)
+  }
+  stellar.xdr.EvictionIterator { bucket_list_level: level, is_curr_bucket: curr, bucket_file_offset: 0 }
+}
+
+/// Searches one bucket, and tells if that is enough for this ledger.
+priv fn Search.go_through(
+  mut s: Search,
+  l: Ledger,
+  bucket: stellar.buckets.Bucket,
+  version: u32,
+) -> bool fails { Error } {
+  if bucket.bytes.is_empty() || bucket.version() < CONTRACTS { return false }
+  if s.budget == 0 { return true }
+  try {
+    while s.at.bucket_file_offset < bucket.bytes.len() {
+      let offset = s.at.bucket_file_offset
+      let entry = bucket.entry(mut offset)?
+      let size = offset - s.at.bucket_file_offset
+      s.at.bucket_file_offset = offset
+      if stale_piece(entry, version)? is .Some(form) {
+        let name = Name { hash: std.crypto.sha256(form.value.key) }
+        if l.is_unpaid(name) && s.names.insert(name) { s.found.push(Left { name, form, then: s.at }) }
+      }
+      if size >= s.budget {
+        s.budget = 0
+        return true
+      }
+      s.budget -= size
+    }
+  } catch { why => fail unreadable(why) }
+  false
+}
+
+/// The piece that an entry of a bucket holds, if it is of a kind that can be
+/// taken out of the ledger.
+priv fn stale_piece(entry: [u8], version: u32) -> Option<Row<Piece>> fails { stellar.xdr.Error } {
+  let change = stellar.xdr.load_i32(entry, 0)
+  if change != stellar.buckets.LIVE && change != stellar.buckets.INIT { return .None }
+  let kind = stellar.xdr.load_i32(entry, 8)
+  if kind != DATA && (kind != CODE || version < TWO_LISTS) { return .None }
+  let data = entry[8..entry.len() - 4]
+  let piece = Piece { key: piece_key(data)?, data: data.to_vec() }
+  if version < TWO_LISTS && !piece.is_temporary() { return .None }
+  .Some(Row { value: piece, modified: stellar.xdr.load_u32(entry, 4) })
+}
+
+/// If nobody paid for a piece, and nobody has touched it in this ledger.
+priv fn Ledger.is_unpaid(l: Ledger, name: Name) -> bool {
+  let .Some(at) = l.lives.row_of(name) else { return false }
+  l.lives.rows[at].live && !l.lives.is_touched(at) &&
+    l.lives.rows[at].value.live_until_ledger_seq < l.header.ledger_seq
+}
+
+/// Takes a piece out of the ledger.
+priv fn Ledger.put_away(mut l: Ledger, left: Left, version: u32) needs { Contracts } fails { Error } {
+  let (life, at) = match (l.lives.row_of(left.name), l.pieces.row_of(left.name)) {
+    (.Some(life), .Some(at)) => (life, at),
+    _ => fail .Broken("a piece is gone but its lifetime is not"),
+  }
+  if !left.form.value.is_temporary() {
+    // version 23 put away whatever form it came across
+    let form = if version >= PUTS_NEWEST { l.pieces.rows[at].clone() } else { left.form.clone() }
+    let _ = l.archived.add(left.name, form)
+    if left.form.value.is_code() { Contracts.forget(l.room, left.form.value.code_name()) }
+  }
+  if l.watched {
+    let key = stellar.xdr.LedgerKey.decode(left.form.value.key) catch { why => fail unreadable(why) }
+    l.evicted.push(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: left.name.hash }))
+    l.evicted.push(key)
+  }
+  l.pieces.remove(at)
+  l.lives.remove(life)
+}

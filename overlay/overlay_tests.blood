@@ -1,0 +1,102 @@
+namespace stellar.overlay
+
+fn pubkey(secret: [u8; 32]) -> [u8; 32] { std.crypto.x25519_public(secret) }
+
+test "both sides of a handshake derive mirrored keys" {
+  let a_secret: [u8; 32] = [1; 32]
+  let b_secret: [u8; 32] = [2; 32]
+  let a_nonce: [u8; 32] = [3; 32]
+  let b_nonce: [u8; 32] = [4; 32]
+  let a = Session.new(.Caller, a_secret, pubkey(a_secret), a_nonce, pubkey(b_secret), b_nonce)
+  let b = Session.new(.Callee, b_secret, pubkey(b_secret), b_nonce, pubkey(a_secret), a_nonce)
+  assert a.send_key == b.recv_key
+  assert a.recv_key == b.send_key
+  assert a.send_key != a.recv_key
+}
+
+test "a sealed message opens on the other side and the counter advances" {
+  let a_secret: [u8; 32] = [1; 32]
+  let b_secret: [u8; 32] = [2; 32]
+  let a = Session.new(.Caller, a_secret, pubkey(a_secret), [3; 32], pubkey(b_secret), [4; 32])
+  let b = Session.new(.Callee, b_secret, pubkey(b_secret), [4; 32], pubkey(a_secret), [3; 32])
+
+  for i in 0u32..3 {
+    let message: stellar.xdr.StellarMessage = .SendMore(stellar.xdr.SendMore { num_messages: i })
+    let sealed = a.seal(message)?
+    assert a.send_seq == (i + 1).to_u64()
+    let opened = b.open(sealed)?
+    let .Ok(got) = opened else { assert false; return }
+    let .SendMore(more) = got else { assert false; return }
+    assert more.num_messages == i
+  }
+  assert b.recv_seq == 3
+}
+
+test "a tampered code or a wrong counter is rejected" {
+  let a_secret: [u8; 32] = [1; 32]
+  let b_secret: [u8; 32] = [2; 32]
+  let a = Session.new(.Caller, a_secret, pubkey(a_secret), [3; 32], pubkey(b_secret), [4; 32])
+  let b = Session.new(.Callee, b_secret, pubkey(b_secret), [4; 32], pubkey(a_secret), [3; 32])
+
+  let sealed = a.seal(.SendMore(stellar.xdr.SendMore { num_messages: 7 }))?
+  let .V0(body) = sealed.clone()
+  let broken = body
+  broken.mac.mac[0] = broken.mac.mac[0] ^ 1
+  let bad = b.open(.V0(broken))?
+  assert bad is .Err(.Mac)
+
+  // the counter did not advance on a rejected message, so the good one still fits
+  let good = b.open(sealed)?
+  assert good is .Ok(_)
+
+  let ahead = a.seal(.SendMore(stellar.xdr.SendMore { num_messages: 8 }))?
+  let .V0(skip) = ahead
+  let jumped = skip
+  jumped.sequence = 5
+  let out = b.open(.V0(jumped))?
+  assert out is .Err(.Sequence)
+}
+
+test "a hello passes without a counter or a code" {
+  let a_secret: [u8; 32] = [1; 32]
+  let a = Session.new(.Caller, a_secret, pubkey(a_secret), [3; 32], pubkey([2; 32]), [4; 32])
+  let hello: stellar.xdr.StellarMessage = .Hello(stellar.xdr.Hello {
+    ledger_version: 23, overlay_version: 37, overlay_min_version: 35,
+    network_id: [9; 32], version_str: b"watcher".to_vec(), listening_port: 0,
+    peer_id: .PublicKeyTypeEd25519([5; 32]),
+    cert: stellar.xdr.AuthCert { pubkey: stellar.xdr.Curve25519Public { key: [6; 32] }, expiration: 0, sig: [] },
+    nonce: [3; 32],
+  })
+  let sealed = a.seal(hello)?
+  assert a.send_seq == 0
+  let .V0(body) = sealed
+  assert body.sequence == 0
+}
+
+test "a certificate verifies only for its signer, network and time" {
+  let network: [u8; 32] = [7; 32]
+  let seed: [u8; 32] = [8; 32]
+  let node_id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(std.crypto.ed25519_public(seed))
+  let ecdh = pubkey([1; 32])
+  let cert = make_cert(network, ecdh, 2000, seed)
+
+  assert verify_cert(network, node_id, cert, 1000)
+  assert !verify_cert(network, node_id, cert, 3000)
+  assert !verify_cert([0; 32], node_id, cert, 1000)
+  assert !verify_cert(network, .PublicKeyTypeEd25519([0; 32]), cert, 1000)
+}
+
+test "a framed message reads back whole" {
+  let a_secret: [u8; 32] = [1; 32]
+  let a = Session.new(.Caller, a_secret, pubkey(a_secret), [3; 32], pubkey([2; 32]), [4; 32])
+  let sealed = a.seal(.SendMore(stellar.xdr.SendMore { num_messages: 42 }))?
+  let wire = Vec.new<u8>()
+  frame(sealed, mut wire)?
+  // not all there yet
+  assert framed_len(wire.view_of()[0..4], 0, true)? is .None
+  let pos: u64 = 0
+  let .Some(again) = read_framed(wire.view_of(), mut pos, true)? else { assert false; return }
+  let .V0(body) = again
+  let .SendMore(more) = body.message else { assert false; return }
+  assert more.num_messages == 42
+}

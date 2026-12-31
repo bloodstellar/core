@@ -1,0 +1,282 @@
+namespace stellar.apply
+
+/// Where an operation runs.
+pub struct Call {
+  pub source: stellar.xdr.PublicKey
+  pub tx_source: stellar.xdr.PublicKey
+  /// The sequence number of the transaction, and the place of the operation in
+  /// it. New claimable balances are named after them.
+  pub sequence: i64
+  pub index: u32
+}
+
+pub fn account_id(account: stellar.xdr.MuxedAccount) -> stellar.xdr.PublicKey {
+  match account {
+    .Ed25519(key) => .PublicKeyTypeEd25519(key),
+    .MuxedEd25519(muxed) => .PublicKeyTypeEd25519(muxed.ed25519),
+  }
+}
+
+/// The three operations that pay someone fail in the same ways, each in its own
+/// words.
+@derive(Copy, Eq)
+priv enum Kind {
+  Plain
+  Receive
+  Send
+}
+
+@derive(Copy)
+priv enum Trouble {
+  Malformed
+  Underfunded
+  SourceNoTrust
+  SourceNotAuthorized
+  NoDestination
+  NoTrust
+  NotAuthorized
+  LineFull
+  NoIssuer(stellar.xdr.Asset)
+  TooFewOffers
+  CrossSelf
+  /// The payment costs more or brings less than its sender allows.
+  Limit
+}
+
+fn Kind.no(kind: Kind, trouble: Trouble) -> Stop {
+  match kind {
+    .Plain => {
+      let result: stellar.xdr.PaymentResult = match trouble {
+        .Underfunded => .Underfunded,
+        .SourceNoTrust => .SrcNoTrust,
+        .SourceNotAuthorized => .SrcNotAuthorized,
+        .NoDestination => .NoDestination,
+        .NoTrust => .NoTrust,
+        .NotAuthorized => .NotAuthorized,
+        .LineFull => .LineFull,
+        .NoIssuer(_) => .NoIssuer,
+        .Malformed | .TooFewOffers | .CrossSelf | .Limit => return .Broken("a payment failed like a path payment"),
+      }
+      .Refused(.Payment(result))
+    },
+    .Receive => .Refused(.PathPaymentStrictReceive(match trouble {
+      .Malformed => .Malformed,
+      .Underfunded => .Underfunded,
+      .SourceNoTrust => .SrcNoTrust,
+      .SourceNotAuthorized => .SrcNotAuthorized,
+      .NoDestination => .NoDestination,
+      .NoTrust => .NoTrust,
+      .NotAuthorized => .NotAuthorized,
+      .LineFull => .LineFull,
+      .NoIssuer(asset) => .NoIssuer(asset),
+      .TooFewOffers => .TooFewOffers,
+      .CrossSelf => .OfferCrossSelf,
+      .Limit => .OverSendmax,
+    })),
+    .Send => .Refused(.PathPaymentStrictSend(match trouble {
+      .Malformed => .Malformed,
+      .Underfunded => .Underfunded,
+      .SourceNoTrust => .SrcNoTrust,
+      .SourceNotAuthorized => .SrcNotAuthorized,
+      .NoDestination => .NoDestination,
+      .NoTrust => .NoTrust,
+      .NotAuthorized => .NotAuthorized,
+      .LineFull => .LineFull,
+      .NoIssuer(asset) => .NoIssuer(asset),
+      .TooFewOffers => .TooFewOffers,
+      .CrossSelf => .OfferCrossSelf,
+      .Limit => .UnderDestmin,
+    })),
+  }
+}
+
+/// How many offers one operation may cross.
+pub fn Ledger.most_offers(l: Ledger) -> i64 { if l.version() < 11 { MOST } else { 1000 } }
+
+/// Before version 13 the issuer of an asset had to exist.
+priv fn Ledger.need_issuer(mut l: Ledger, asset: stellar.xdr.Asset, kind: Kind) fails { Stop } {
+  let .Some(by) = issuer(asset) else { return }
+  if l.version() < 13 && l.accounts.find(by) is .None { fail kind.no(.NoIssuer(asset)) }
+}
+
+/// If money goes back to the issuer of its asset, which then need not exist.
+fn returns_home(
+  path: Vec<stellar.xdr.Asset>,
+  from: stellar.xdr.Asset,
+  to: stellar.xdr.Asset,
+  destination: stellar.xdr.PublicKey,
+) -> bool {
+  path.is_empty() && from == to && issuer(to) == .Some(destination)
+}
+
+priv fn Ledger.take(
+  mut l: Ledger,
+  call: Call,
+  asset: stellar.xdr.Asset,
+  amount: i64,
+  home: bool,
+  existed: bool,
+  kind: Kind,
+) fails { Stop } {
+  if asset is .Native {
+    let found = if l.version() < 8 { l.open_source(call) } else { l.open_account(call.source) }
+    let .Some(at) = found else { fail kind.no(.Malformed) }
+    if amount > l.spendable(l.accounts.rows[at].value)? { fail kind.no(.Underfunded) }
+    if !existed { fail .Broken("a payment came from an account that does not exist") }
+    if !l.move_balance(.Native(at), - amount)? { fail .Broken("an account could not pay what it has") }
+    l.keep_source(call, at)
+    return
+  }
+  if !home { l.need_issuer(asset, kind)? }
+  let purse = l.open_purse(call.source, asset)
+  if purse == .Missing { fail kind.no(.SourceNoTrust) }
+  if purse is .Line(at) && !l.lines.rows[at].value.authorized() { fail kind.no(.SourceNotAuthorized) }
+  if !l.move_balance(purse, - amount)? { fail kind.no(.Underfunded) }
+}
+
+priv fn Ledger.give(
+  mut l: Ledger,
+  destination: stellar.xdr.PublicKey,
+  asset: stellar.xdr.Asset,
+  amount: i64,
+  home: bool,
+  kind: Kind,
+) fails { Stop } {
+  let native = asset is .Native
+  if !native && !home { l.need_issuer(asset, kind)? }
+  let purse = l.open_purse(destination, asset)
+  if purse == .Missing { fail kind.no(.NoTrust) }
+  if purse is .Line(at) && !l.lines.rows[at].value.authorized() { fail kind.no(.NotAuthorized) }
+  if l.move_balance(purse, amount)? { return }
+  if native && l.version() < 11 { fail kind.no(.Malformed) }
+  fail kind.no(.LineFull)
+}
+
+/// Trades one asset of a path for the next.
+priv fn Ledger.hop(mut l: Ledger, wish: Wish, mut most: i64, kind: Kind) -> Deal fails { Stop } {
+  let deal = l.trade(wish, mut most)?
+  match deal.outcome {
+    .Done => {
+      let whole = if wish.rounding == .StrictSend {
+        deal.sheep == wish.sheep_send
+      } else {
+        deal.wheat == wish.wheat_receive
+      }
+      if !whole { fail kind.no(.TooFewOffers) }
+      deal
+    },
+    .Partial => fail kind.no(.TooFewOffers),
+    .CrossSelf => fail kind.no(.CrossSelf),
+    .TooMany => fail .WorkLimit,
+    .BadPrice => fail .Broken("a payment has no price to refuse"),
+  }
+}
+
+pub fn Ledger.payment(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.PaymentOp,
+) -> stellar.xdr.PaymentResult fails { Stop } {
+  let same = account_id(op.destination) == call.source
+  if same && (l.version() < 3 || op.asset is .Native) { return .Success }
+  let whole = stellar.xdr.PathPaymentStrictReceiveOp {
+    send_asset: op.asset,
+    send_max: op.amount,
+    destination: op.destination,
+    dest_asset: op.asset,
+    dest_amount: op.amount,
+    path: [],
+  }
+  let _ = l.receive(call, whole, .Plain)?
+  .Success
+}
+
+pub fn Ledger.path_receive(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.PathPaymentStrictReceiveOp,
+) -> stellar.xdr.PathPaymentStrictReceiveResult fails { Stop } {
+  .Success(l.receive(call, op, .Receive)?)
+}
+
+/// Pays an exact amount. The path is walked from its end, so that each trade
+/// says how much the one before it has to bring.
+priv fn Ledger.receive(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.PathPaymentStrictReceiveOp,
+  kind: Kind,
+) -> stellar.xdr.PathPaymentStrictReceiveResultSuccess fails { Stop } {
+  let existed = l.version() >= 8 || l.accounts.find(call.source) is .Some(_)
+  let destination = account_id(op.destination)
+  let home = returns_home(op.path, op.send_asset, op.dest_asset, destination)
+  if !home && l.accounts.find(destination) is .None { fail kind.no(.NoDestination) }
+  l.give(destination, op.dest_asset, op.dest_amount, home, kind)?
+
+  let most = l.most_offers()
+  let trails: Vec<Vec<stellar.xdr.ClaimAtom>> = []
+  let wheat = op.dest_asset
+  let amount = op.dest_amount
+  for step in 0 .. op.path.len() + 1 {
+    let sheep = if step < op.path.len() { op.path[op.path.len() - 1 - step] } else { op.send_asset }
+    if sheep == wheat { continue }
+    l.need_issuer(sheep, kind)?
+    let wish = Wish {
+      trader: call.source,
+      sheep,
+      wheat,
+      sheep_send: MOST,
+      wheat_receive: amount,
+      rounding: .StrictReceive,
+    }
+    let deal = l.hop(wish, mut most, kind)?
+    amount = deal.sheep
+    wheat = sheep
+    trails.push(deal.trail)
+  }
+  if amount > op.send_max { fail kind.no(.Limit) }
+  l.take(call, op.send_asset, amount, home, existed, kind)?
+
+  let offers: Vec<stellar.xdr.ClaimAtom> = []
+  while trails.try_pop() is .Some(trail) { offers.append_move(move trail) }
+  let last = stellar.xdr.SimplePaymentResult { destination, asset: op.dest_asset, amount: op.dest_amount }
+  stellar.xdr.PathPaymentStrictReceiveResultSuccess { offers, last }
+}
+
+pub fn Ledger.path_send(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.PathPaymentStrictSendOp,
+) -> stellar.xdr.PathPaymentStrictSendResult fails { Stop } {
+  let kind: Kind = .Send
+  let destination = account_id(op.destination)
+  let home = returns_home(op.path, op.send_asset, op.dest_asset, destination)
+  if !home && l.accounts.find(destination) is .None { fail kind.no(.NoDestination) }
+  l.take(call, op.send_asset, op.send_amount, home, true, kind)?
+
+  let most = l.most_offers()
+  let offers: Vec<stellar.xdr.ClaimAtom> = []
+  let sheep = op.send_asset
+  let amount = op.send_amount
+  for step in 0 .. op.path.len() + 1 {
+    let wheat = if step < op.path.len() { op.path[step] } else { op.dest_asset }
+    if wheat == sheep { continue }
+    l.need_issuer(wheat, kind)?
+    let wish = Wish {
+      trader: call.source,
+      sheep,
+      wheat,
+      sheep_send: amount,
+      wheat_receive: MOST,
+      rounding: .StrictSend,
+    }
+    let deal = l.hop(wish, mut most, kind)?
+    amount = deal.wheat
+    sheep = wheat
+    offers.append_move(move deal.trail)
+  }
+  if amount < op.dest_min { fail kind.no(.Limit) }
+  l.give(destination, op.dest_asset, amount, home, kind)?
+  let last = stellar.xdr.SimplePaymentResult { destination, asset: op.dest_asset, amount }
+  .Success(stellar.xdr.PathPaymentStrictSendResultSuccess { offers, last })
+}

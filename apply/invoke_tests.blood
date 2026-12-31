@@ -1,0 +1,37 @@
+namespace stellar.apply
+
+/// A machine on which every call fails after so much work.
+layer Weary(instructions: u64, memory: u64): Contracts {
+  fn room() -> u64 { 1 }
+  fn start(_room: u64, _version: u32) {}
+  fn learn(_room: u64, _code: [u8]) {}
+  fn forget(_room: u64, _name: Name) {}
+  fn call(_room: u64, _terms: Terms, _header: stellar.xdr.LedgerHeader, _tx: Tx, _scene: Scene) -> Ran {
+    Ran { end: .Failed("it is tired"), instructions, memory }
+  }
+}
+
+/// What account 1 is told about a call that may do a thousand instructions, and fails after so much
+/// work. `more` is how much memory it used beyond the limit.
+fn told_after(instructions: u64, more: u64) -> stellar.xdr.InvokeHostFunctionResult fails { Error } {
+  let t = Town.with_two(30)?
+  let .Some(terms) = t.l.terms()? else { fail .Broken("no contracts here") }
+  let memory = terms.settings.compute.tx_memory_limit.to_u64() + more
+  let .Tx(e) = t.bare(1, 0, [(1, .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .UploadContractWasm([]), auth: [] }))])? else {
+    fail .Broken("an envelope of an old form")
+  }
+  let resources = stellar.xdr.SorobanResources { footprint: stellar.xdr.LedgerFootprint { read_only: [], read_write: [] }, instructions: 1_000, disk_read_bytes: 0, write_bytes: 0 }
+  let data = stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 1_000_000 }
+  let tx = stellar.xdr.Transaction { fee: 1_000_100, ext: .V1(data), ..e.tx.clone() }
+  let call = read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [1])?)?
+  let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: t.l.header.scp_value.close_time + 5, upgrades: [], ext: .Basic }
+  let results = provide { Weary(instructions, memory) } { t.l.close(mut t.buckets, value, [call])? }
+  if results[0].result.result is .TxFailed(ops) && ops[0] is .OpInner(answer) && answer is .InvokeHostFunction(said) { return said }
+  fail .Broken("the call did not fail by itself")
+}
+
+test "a call that fails is over its limits only if it did more than it may" {
+  assert told_after(1_000, 0)? is .Trapped
+  assert told_after(1_001, 0)? is .ResourceLimitExceeded
+  assert told_after(1_000, 1)? is .ResourceLimitExceeded
+}

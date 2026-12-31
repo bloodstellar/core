@@ -1,0 +1,43 @@
+namespace stellar.tx
+
+/// The key of an account, with which it signs. Whoever has it owns the account.
+@derive(Copy)
+pub struct Key { pub secret: [u8; 32] }
+
+/// The key that `text`, which starts with S, stands for.
+pub fn Key.read(text: str) -> Option<Key> {
+  if stellar.strkey.read(text) is .Some(known) && known is .Seed(secret) { .Some(Key { secret }) } else { .None }
+}
+
+/// The text of the secret key. Never show it to anyone.
+pub fn Key.reveal(k: Key) -> str { stellar.strkey.show(.Seed(k.secret)) }
+
+pub fn Key.public(k: Key) -> [u8; 32] { std.crypto.ed25519_public(k.secret) }
+
+pub fn Key.id(k: Key) -> stellar.xdr.PublicKey { .PublicKeyTypeEd25519(k.public()) }
+
+pub fn Key.address(k: Key) -> stellar.xdr.ScAddress { .Account(k.id()) }
+
+/// Signs what a transaction is known by.
+pub fn Key.sign(k: Key, hash: [u8; 32]) -> stellar.xdr.DecoratedSignature {
+  let public = k.public()
+  stellar.xdr.DecoratedSignature {
+    hint: [public[28], public[29], public[30], public[31]],
+    signature: std.crypto.ed25519_sign_bytes(k.secret, hash).to_vec(),
+  }
+}
+
+/// The transaction in its envelope, signed with one key.
+pub fn Key.seal(k: Key, network: [u8; 32], tx: stellar.xdr.Transaction) -> stellar.xdr.TransactionEnvelope fails { stellar.xdr.Error } {
+  let bare = hash(network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] }))?
+  .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [k.sign(bare)] })
+}
+
+/// The signature in the form in which accounts give their permission to contracts.
+pub fn Key.vouch(k: Key, hash: [u8; 32]) -> stellar.xdr.ScVal {
+  let fields: Vec<stellar.xdr.ScMapEntry> = [
+    stellar.xdr.ScMapEntry { key: .Symbol(b"public_key".to_vec()), val: .Bytes(k.public().to_vec()) },
+    stellar.xdr.ScMapEntry { key: .Symbol(b"signature".to_vec()), val: .Bytes(std.crypto.ed25519_sign_bytes(k.secret, hash).to_vec()) },
+  ]
+  .Vec(.Some([.Map(.Some(fields))]))
+}

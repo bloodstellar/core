@@ -1,0 +1,536 @@
+namespace town
+
+/// Something that someone does.
+struct Deed {
+  by: stellar.xdr.PublicKey
+  body: stellar.xdr.OperationBody
+}
+
+/// How often people do what, by the number that an operation has on the wire.
+const HABITS: [u64; 24] = [5, 16, 9, 13, 4, 8, 14, 5, 1, 1, 5, 2, 9, 9, 8, 8, 1, 1, 5, 4, 3, 5, 9, 5]
+const PRICES: [i32; 14] = [1, 1, 2, 3, 3, 4, 5, 7, 10, 20, 99, 100, 101, 1000]
+
+/// What there is to act on in the ledger, by the rows of its tables.
+struct Sight {
+  accounts: Vec<u64> = []
+  lines: Vec<u64> = []
+  offers: Vec<u64> = []
+  data: Vec<u64> = []
+  claims: Vec<u64> = []
+  pools: Vec<u64> = []
+  codes: Vec<[u8; 32]> = []
+  shops: Vec<Shop> = []
+  loans: Vec<Loan> = []
+  /// All that contracts keep, and what of that is in the archive.
+  kept: Vec<stellar.xdr.LedgerKey> = []
+}
+
+fn alive<V>(rows: Vec<stellar.apply.Row<V>>) -> Vec<u64> { [i for i in 0..rows.len() if rows[i].live] }
+
+fn Town.look_around(mut t: Town) {
+  let l = t.ledger
+  t.sight = Sight {
+    accounts: alive(l.accounts.rows),
+    lines: alive(l.lines.rows),
+    offers: alive(l.offers.rows),
+    data: alive(l.data.rows),
+    claims: alive(l.claims.rows),
+    pools: alive(l.pools.rows),
+  }
+}
+
+fn Town.one_of(mut t: Town, rows: Vec<u64>) -> Option<u64> { if rows.is_empty() { .None } else { .Some(rows[t.below(rows.len())]) } }
+
+/// Someone who has an account.
+fn Town.resident(mut t: Town) -> stellar.xdr.PublicKey {
+  let .Some(at) = t.one_of(t.sight.accounts.clone()) else { return t.anyone() }
+  t.ledger.accounts.rows[at].value.id
+}
+
+/// If there are more lumens than the ledger knows of. Those who have them could then get more new
+/// ones than there are, after which no node goes on.
+fn Town.is_overfull(t: Town) -> bool {
+  let sum: i64 = 0
+  for at in t.sight.accounts { sum = sum.saturating_add(t.ledger.accounts.rows[at].value.balance) }
+  sum > t.ledger.header.total_coins
+}
+
+fn Town.balance(mut t: Town, who: stellar.xdr.PublicKey) -> i64 {
+  if t.ledger.accounts.find(who) is .Some(at) { t.ledger.accounts.rows[at].value.balance } else { 0 }
+}
+
+/// An amount for someone who has `have`: mostly a part of it, at times all or more, or nonsense.
+fn Town.amount(mut t: Town, have: i64) -> i64 {
+  let roll = t.below(100)
+  if roll < 72 { return 1 + t.below(have.to_u64() / 20).to_i64() }
+  if roll < 84 { return 1 + t.below(have.to_u64()).to_i64() }
+  if roll < 88 { return have }
+  if roll < 90 { return have.saturating_add(1) }
+  if roll < 94 { return 1 + t.below(20).to_i64() }
+  if roll < 97 { return 1 + t.below(1_000_000 * COIN.to_u64()).to_i64() }
+  if roll == 97 { return 0 }
+  if roll == 98 { return -1 }
+  std.i64.MAX
+}
+
+/// Something that `who` has, and how much of it.
+fn Town.possession(mut t: Town, who: stellar.xdr.PublicKey) -> (stellar.xdr.Asset, i64) {
+  let lines = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.owner == who && !(t.ledger.lines.rows[at].value.asset is .PoolShare(_))]
+  if t.chance(30) || lines.is_empty() { return (.Native, t.balance(who)) }
+  let .Some(at) = t.one_of(lines) else { return (.Native, 0) }
+  let line = t.ledger.lines.rows[at].value
+  (plain(line.asset), line.balance)
+}
+
+fn plain(asset: stellar.xdr.TrustLineAsset) -> stellar.xdr.Asset {
+  match asset {
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+    .Native | .PoolShare(_) => .Native,
+  }
+}
+
+fn issuer_of(asset: stellar.xdr.Asset) -> Option<stellar.xdr.PublicKey> {
+  match asset {
+    .Native => .None,
+    .CreditAlphanum4(a) => .Some(a.issuer),
+    .CreditAlphanum12(a) => .Some(a.issuer),
+  }
+}
+
+fn line_of(asset: stellar.xdr.Asset) -> stellar.xdr.TrustLineAsset {
+  match asset {
+    .Native => .Native,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+  }
+}
+
+fn Town.asset(mut t: Town) -> stellar.xdr.Asset {
+  let n = t.below(t.assets.len())
+  t.assets[n]
+}
+
+/// What `who` gives away: something they have, or give out themselves, or now and then neither.
+fn Town.goods(mut t: Town, who: stellar.xdr.PublicKey) -> (stellar.xdr.Asset, i64) {
+  if t.chance(8) { return (t.asset(), 1000 * COIN) }
+  let own = [asset for asset in t.assets if issuer_of(asset) == .Some(who)]
+  if !own.is_empty() && t.chance(80) { return (own[0], 100_000 * COIN) }
+  t.possession(who)
+}
+
+/// Someone who can take an asset.
+fn Town.taker(mut t: Town, asset: stellar.xdr.Asset) -> stellar.xdr.PublicKey {
+  let wanted = line_of(asset)
+  let lines = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.asset == wanted]
+  if asset is .Native || lines.is_empty() || t.chance(8) { return t.resident() }
+  if t.chance(10) && issuer_of(asset) is .Some(issuer) { return issuer }
+  let .Some(at) = t.one_of(lines) else { return t.resident() }
+  t.ledger.lines.rows[at].value.owner
+}
+
+fn Town.price(mut t: Town) -> stellar.xdr.Price {
+  let roll = t.below(200)
+  if roll == 0 { return stellar.xdr.Price { n: 0, d: 1 } }
+  if roll == 1 { return stellar.xdr.Price { n: 1, d: -1 } }
+  if roll == 2 { return stellar.xdr.Price { n: std.i32.MAX, d: 1 } }
+  if roll == 3 { return stellar.xdr.Price { n: 1, d: std.i32.MAX } }
+  if roll == 4 { return stellar.xdr.Price { n: std.i32.MAX, d: std.i32.MAX - 1 } }
+  if roll < 20 { return stellar.xdr.Price { n: 1 + t.below(1_000_000).to_i32(), d: 1 + t.below(1_000_000).to_i32() } }
+  let (n, d) = (t.below(14), t.below(14))
+  stellar.xdr.Price { n: PRICES[n], d: PRICES[d] }
+}
+
+fn Town.path(mut t: Town) -> Vec<stellar.xdr.Asset> {
+  let steps = if t.chance(50) { 0 } else { t.below(6) }
+  [t.asset() for _ in 0..steps]
+}
+
+/// One thing that `by` does, or that someone does whom it needs for that. Most of what cannot
+/// work is not even tried.
+fn Town.deed(mut t: Town, by: stellar.xdr.PublicKey) -> Deed {
+  if by == t.id(0) { return t.gift() }
+  if by == t.publisher() { return t.publish() }
+  let hopeless = t.chance(15)
+  loop {
+    let deed = t.some_deed(by)
+    // whoever has all the lumens is not to lose them
+    let risky = deed.by == t.id(0) && (deed.body is .SetOptions(_) || deed.body is .AccountMerge(_) || deed.body is .BumpSequence(_))
+    if (deed.body is .BumpSequence(_) || deed.body is .AccountMerge(_)) && t.outcasts.contains(deed.by) { risky = true }
+    if deed.body is .Inflation && t.is_overfull() { risky = true }
+    if t.crowded && deed.by == t.id(1) && (deed.body is .SetOptions(_) || deed.body is .AccountMerge(_)) { risky = true }
+    // the official node cannot replay this one, which no validator would let through either
+    let absurd = deed.body is .SetTrustLineFlags(op) && op.asset is .Native
+    if risky || absurd { continue }
+    // what a version does not know yet is worth a try now and then
+    if !t.ledger.supports(deed.body) && !t.chance(4) { continue }
+    if hopeless || t.chance(4) || t.works(deed) { return deed }
+  }
+}
+
+/// If the ledger would let someone do this right now.
+fn Town.works(mut t: Town, deed: Deed) -> bool {
+  let .Some(at) = t.ledger.accounts.find(deed.by) else { return false }
+  let .PublicKeyTypeEd25519(ed25519) = deed.by
+  let body = stellar.xdr.Transaction {
+    source_account: .Ed25519(ed25519),
+    fee: t.ledger.header.base_fee,
+    seq_num: t.ledger.accounts.rows[at].value.sequence.saturating_add(1),
+    cond: .None,
+    memo: .None,
+    operations: [stellar.xdr.Operation { source_account: .None, body: deed.body.clone() }],
+    ext: .V0,
+  }
+  let hash: [u8; 32] = [0; 32]
+  let signatures = t.sign_well(hash, needs_of(body), [])
+  let tx = stellar.apply.Tx { body, hash, signed: hash, signatures, ancient: t.ledger.version() < 13 }
+  let level = t.ledger.enter()
+  t.ledger.header.ledger_seq += 1
+  let answer = (try t.ledger.apply(tx, 0, mut stellar.apply.Effects { wanted: false })).ok()
+  t.ledger.header.ledger_seq -= 1
+  t.ledger.undo(level)
+  answer is .Some(result) && result.result is .TxSuccess(_)
+}
+
+/// The one who has everything makes new accounts, and helps those who have little.
+fn Town.gift(mut t: Town) -> Deed {
+  let by = t.id(0)
+  if t.chance(50) { return t.begin_account(by) }
+  let poorest = t.resident()
+  for _ in 0..3 {
+    let other = t.resident()
+    if t.balance(other) < t.balance(poorest) { poorest = other }
+  }
+  let amount = (1 + t.below(2000).to_i64()) * COIN
+  Deed { by, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(poorest), asset: .Native, amount }) }
+}
+
+fn Town.some_deed(mut t: Town, by: stellar.xdr.PublicKey) -> Deed {
+  let total: u64 = 0
+  for habit in HABITS { total += habit }
+  let roll = t.below(total)
+  let kind: u64 = 0
+  while roll >= HABITS[kind] {
+    roll -= HABITS[kind]
+    kind += 1
+  }
+  match kind {
+    0 => t.begin_account(by),
+    1 => {
+      let (asset, have) = t.goods(by)
+      let destination = t.taker(asset)
+      Deed { by, body: .Payment(stellar.xdr.PaymentOp { destination: t.muxed(destination), asset, amount: t.amount(have) }) }
+    },
+    2 => {
+      let (send_asset, have) = t.goods(by)
+      let dest_asset = t.asset()
+      let destination = t.taker(dest_asset)
+      let dest_amount = 1 + t.below(if t.chance(80) { 100 * COIN.to_u64() } else { 1000 }).to_i64()
+      let send_max = if t.chance(80) { std.num.max(have, 1) } else { t.amount(have) }
+      Deed { by, body: .PathPaymentStrictReceive(stellar.xdr.PathPaymentStrictReceiveOp { send_asset, send_max, destination: t.muxed(destination), dest_asset, dest_amount, path: t.path() }) }
+    },
+    3 => {
+      let plan = t.trade(by)
+      Deed { by, body: .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: plan.selling, buying: plan.buying, amount: plan.amount, price: plan.price, offer_id: plan.id }) }
+    },
+    4 => {
+      let plan = t.trade(by)
+      Deed { by, body: .CreatePassiveSellOffer(stellar.xdr.CreatePassiveSellOfferOp { selling: plan.selling, buying: plan.buying, amount: plan.amount, price: plan.price }) }
+    },
+    5 => Deed { by, body: .SetOptions(t.options(by)) },
+    6 => t.trust(by),
+    7 => {
+      let .Some(at) = t.one_of(t.sight.lines.clone()) else { return t.begin_account(by) }
+      let line = t.ledger.lines.rows[at].value.clone()
+      let asset: stellar.xdr.AssetCode = match line.asset {
+        .CreditAlphanum4(a) => .CreditAlphanum4(a.asset_code),
+        .CreditAlphanum12(a) => .CreditAlphanum12(a.asset_code),
+        _ => return t.begin_account(by),
+      }
+      let issuer = issuer_of(plain(line.asset)) ?? by
+      let authorize: u32 = if t.chance(70) { 1 } else { t.below(4).to_u32() }
+      let trustor = if t.chance(94) { line.owner } else { issuer }
+      Deed { by: if t.chance(95) { issuer } else { by }, body: .AllowTrust(stellar.xdr.AllowTrustOp { trustor, asset, authorize }) }
+    },
+    8 => {
+      let heir = t.resident()
+      Deed { by, body: .AccountMerge(t.muxed(heir)) }
+    },
+    9 => Deed { by, body: .Inflation },
+    10 => {
+      let data_name = std.bytes.of_str(["a", "bee", "the name of something that is written down, as long as it can be", ""][if t.chance(98) { t.below(3) } else { 3 }])
+      let length = if t.chance(80) { 1 + t.below(20) } else { t.below(65) }
+      let data_value: Option<Vec<u8>> = if t.chance(25) { .None } else { .Some([t.below(256).to_u8() for _ in 0..length]) }
+      Deed { by, body: .ManageData(stellar.xdr.ManageDataOp { data_name, data_value }) }
+    },
+    11 => {
+      let now = if t.ledger.accounts.find(by) is .Some(at) { t.ledger.accounts.rows[at].value.sequence } else { 0 }
+      let roll = t.below(100)
+      let bump_to = if roll < 60 { now.saturating_add(t.below(5).to_i64()) } else if roll < 80 { now.saturating_add(t.below(10 << 32).to_i64()) } else if roll < 97 { now - 1 } else if roll < 99 { -1 } else { std.i64.MAX }
+      Deed { by, body: .BumpSequence(stellar.xdr.BumpSequenceOp { bump_to }) }
+    },
+    12 => {
+      let plan = t.trade(by)
+      Deed { by, body: .ManageBuyOffer(stellar.xdr.ManageBuyOfferOp { selling: plan.selling, buying: plan.buying, buy_amount: plan.amount, price: plan.price, offer_id: plan.id }) }
+    },
+    13 => {
+      let (send_asset, have) = t.goods(by)
+      let dest_asset = t.asset()
+      let destination = t.taker(dest_asset)
+      let dest_min = if t.chance(80) { 1 } else { t.amount(100 * COIN) }
+      Deed { by, body: .PathPaymentStrictSend(stellar.xdr.PathPaymentStrictSendOp { send_asset, send_amount: t.amount(have), destination: t.muxed(destination), dest_asset, dest_min, path: t.path() }) }
+    },
+    14 => {
+      let (asset, have) = t.goods(by)
+      let claimants = [t.claimant() for _ in 0..1 + t.below(if t.chance(90) { 3 } else { 10 })]
+      Deed { by, body: .CreateClaimableBalance(stellar.xdr.CreateClaimableBalanceOp { asset, amount: t.amount(have), claimants }) }
+    },
+    15 => {
+      let .Some(at) = t.one_of(t.sight.claims.clone()) else { return t.begin_account(by) }
+      let claim = t.ledger.claims.rows[at].value.clone()
+      let n = t.below(claim.claimants.len())
+      let .ClaimantTypeV0(claimant) = claim.claimants[n]
+      let balance_id: stellar.xdr.ClaimableBalanceId = if t.chance(97) { claim.balance_id } else { .ClaimableBalanceIdTypeV0([7; 32]) }
+      Deed { by: if t.chance(90) { claimant.destination } else { by }, body: .ClaimClaimableBalance(stellar.xdr.ClaimClaimableBalanceOp { balance_id }) }
+    },
+    16 => {
+      let sponsored_id = t.resident()
+      Deed { by, body: .BeginSponsoringFutureReserves(stellar.xdr.BeginSponsoringFutureReservesOp { sponsored_id }) }
+    },
+    17 => Deed { by, body: .EndSponsoringFutureReserves },
+    18 => t.revoke(by),
+    19 => {
+      let .Some(at) = t.one_of(t.sight.lines.clone()) else { return t.begin_account(by) }
+      let line = t.ledger.lines.rows[at].value.clone()
+      let asset = plain(line.asset)
+      let issuer = issuer_of(asset) ?? by
+      Deed { by: if t.chance(95) { issuer } else { by }, body: .Clawback(stellar.xdr.ClawbackOp { asset, from_: t.muxed(line.owner), amount: t.amount(line.balance) }) }
+    },
+    20 => {
+      let .Some(at) = t.one_of(t.sight.claims.clone()) else { return t.begin_account(by) }
+      let claim = t.ledger.claims.rows[at].value.clone()
+      let issuer = issuer_of(claim.asset) ?? by
+      Deed { by: if t.chance(95) { issuer } else { by }, body: .ClawbackClaimableBalance(stellar.xdr.ClawbackClaimableBalanceOp { balance_id: claim.balance_id }) }
+    },
+    21 => {
+      let .Some(at) = t.one_of(t.sight.lines.clone()) else { return t.begin_account(by) }
+      let line = t.ledger.lines.rows[at].value.clone()
+      let asset = plain(line.asset)
+      let issuer = issuer_of(asset) ?? by
+      let (set_flags, clear_flags) = (if t.chance(60) { 1 } else { t.below(5).to_u32() }, if t.chance(60) { 0 } else { t.below(9).to_u32() })
+      let op = stellar.xdr.SetTrustLineFlagsOp { trustor: line.owner, asset, clear_flags, set_flags }
+      Deed { by: if t.chance(95) { issuer } else { by }, body: .SetTrustLineFlags(op) }
+    },
+    22 | _ => t.pool_deed(by, kind == 22),
+  }
+}
+
+fn Town.begin_account(mut t: Town, by: stellar.xdr.PublicKey) -> Deed {
+  let newcomers = [n for n in 0..PEOPLE if !t.ledger.accounts.has(t.id(n))]
+  let destination = if t.chance(90) && t.one_of(newcomers) is .Some(n) { t.id(n) } else { t.anyone() }
+  let reserve = t.ledger.header.base_reserve.to_i64()
+  let roll = t.below(100)
+  let starting_balance = if roll < 10 { 2 * reserve } else if roll < 15 { 2 * reserve - 1 } else if roll < 20 { 0 } else if roll < 60 { reserve * (3 + t.below(20).to_i64()) } else { t.amount(10_000 * COIN) }
+  Deed { by, body: .CreateAccount(stellar.xdr.CreateAccountOp { destination, starting_balance }) }
+}
+
+/// What someone wants to have for something else.
+struct Trade {
+  selling: stellar.xdr.Asset
+  buying: stellar.xdr.Asset
+  amount: i64
+  price: stellar.xdr.Price
+  id: i64
+}
+
+fn Town.trade(mut t: Town, by: stellar.xdr.PublicKey) -> Trade {
+  let own = [at for at in t.sight.offers if t.ledger.offers.rows[at].value.seller_id == by]
+  if t.chance(25) && t.one_of(own) is .Some(at) {
+    let offer = t.ledger.offers.rows[at].value.clone()
+    let amount = if t.chance(40) { 0 } else { t.amount(offer.amount.saturating_mul(2)) }
+    let buying = if t.chance(90) { offer.buying } else { t.asset() }
+    return Trade { selling: offer.selling, buying, amount, price: t.price(), id: offer.offer_id }
+  }
+  let (selling, have) = t.goods(by)
+  if t.asking && t.chance(50) {
+    // rounding could let the last of these go for nothing, so a live node may not want them
+    let price = stellar.xdr.Price { n: 1 + t.below(60).to_i32(), d: 1 + t.below(60).to_i32() }
+    let amount = if t.chance(70) { 1 + t.below(110).to_i64() } else { 99 + t.below(4).to_i64() }
+    return Trade { selling, buying: t.asset(), amount, price, id: 0 }
+  }
+  if t.chance(6) {
+    // as much as there is room for, or one more
+    let (buying, held) = t.possession(by)
+    if t.ledger.lines.find(stellar.apply.LineKey { owner: by, asset: line_of(buying) }) is .Some(at) {
+      let line = t.ledger.lines.rows[at].value
+      let room = line.limit - held - line.buying
+      return Trade { selling, buying, amount: room.saturating_add(t.below(2).to_i64()), price: stellar.xdr.Price { n: 1, d: 1 }, id: 0 }
+    }
+  }
+  let buying = if t.chance(70) {
+    let (other, _) = t.possession(by)
+    other
+  } else { t.asset() }
+  let id = if t.chance(96) { 0 } else if t.chance(25) { -1 } else if t.one_of(t.sight.offers.clone()) is .Some(at) { t.ledger.offers.rows[at].value.offer_id } else { 77 }
+  Trade { selling, buying, amount: t.amount(have), price: t.price(), id }
+}
+
+/// Flags of an account, those that nobody can take back or that do not exist only rarely.
+fn Town.some_flags(mut t: Town) -> u32 {
+  let flags: [u32; 8] = [1, 2, 3, 8, 10, 11, 4, 16]
+  let most: u64 = if t.ledger.version() >= 17 || t.chance(4) { 6 } else { 3 }
+  let n = if t.chance(94) { t.below(most) } else { 6 + t.below(2) }
+  flags[n]
+}
+
+fn Town.weight(mut t: Town) -> u32 {
+  if t.chance(90) { return t.below(6).to_u32() }
+  if t.chance(70) { return t.below(300).to_u32() }
+  [255u32, 256, 2_147_483_647, 2_147_483_648, std.u32.MAX][t.below(5)]
+}
+
+fn Town.options(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.SetOptionsOp {
+  let own: [u8; 4] = if t.ledger.accounts.find(by) is .Some(at) { t.ledger.accounts.rows[at].value.thresholds } else { [1, 0, 0, 0] }
+  // hardly anyone wants to lock themselves out
+  let careless = t.chance(1)
+  let most = std.num.max(std.num.max(own[1], own[2]), own[3]).to_u64()
+  let highest = if careless { 300 } else { own[0].to_u64() }
+  let signer: Option<stellar.xdr.Signer> = if t.chance(35) { .Some(stellar.xdr.Signer { key: t.signer_key(by), weight: if t.chance(30) { 0 } else { t.weight() } }) } else { .None }
+  stellar.xdr.SetOptionsOp {
+    inflation_dest: if t.chance(20) { .Some(t.anyone()) } else { .None },
+    clear_flags: if t.chance(10) { .Some(t.some_flags()) } else { .None },
+    set_flags: if t.chance(20) { .Some(t.some_flags()) } else { .None },
+    master_weight: if t.chance(15) { .Some(if careless { t.weight() } else { (std.num.max(most, 1) + t.below(4)).to_u32() }) } else { .None },
+    low_threshold: if t.chance(10) { .Some(t.below(highest + 1).to_u32()) } else { .None },
+    med_threshold: if t.chance(10) { .Some(t.below(highest + 1).to_u32()) } else { .None },
+    high_threshold: if t.chance(10) { .Some(t.below(highest + 1).to_u32()) } else { .None },
+    home_domain: if t.chance(15) { .Some(std.bytes.of_str(["", "example.com", "a domain with thirty-two letters", "a\u{1}b"][if t.chance(97) { t.below(3) } else { 3 }])) } else { .None },
+    signer,
+  }
+}
+
+/// Someone who may sign for `by` from now on, or no longer.
+fn Town.signer_key(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.SignerKey {
+  let known = if t.ledger.accounts.find(by) is .Some(at) { t.ledger.accounts.rows[at].value.signers.clone() } else { [] }
+  if !known.is_empty() && t.chance(40) { return known[t.below(known.len())].key.clone() }
+  let n = t.below(PEOPLE)
+  let ed25519 = t.people[n].public
+  let roll = t.below(100)
+  if roll < 65 { return .Ed25519(ed25519) }
+  if roll < 80 { return .HashX(std.crypto.sha256(riddle(t.below(RIDDLES)))) }
+  if roll < 90 { return .PreAuthTx([t.below(256).to_u8(); 32]) }
+  let length = if t.chance(90) { 1 + t.below(8) } else { t.below(65) }
+  .Ed25519SignedPayload(stellar.xdr.SignerKeyEd25519SignedPayload { ed25519, payload: [t.below(256).to_u8() for _ in 0..length] })
+}
+
+fn Town.trust(mut t: Town, by: stellar.xdr.PublicKey) -> Deed {
+  let roll = t.below(20)
+  let limit = if roll < 4 { 0 } else if roll < 12 { std.i64.MAX } else if roll < 18 { 1 + t.below(5000 * COIN.to_u64()).to_i64() } else if roll == 18 { 1 } else { t.amount(1000 * COIN) }
+  let line: stellar.xdr.ChangeTrustAsset = if t.chance(if t.ledger.version() >= 18 { 25 } else { 1 }) {
+    let (a, b) = (t.asset(), t.asset())
+    let in_order = t.chance(97)
+    let (asset_a, asset_b) = if (a < b) == in_order { (a, b) } else { (b, a) }
+    .PoolShare(.LiquidityPoolConstantProduct(stellar.xdr.LiquidityPoolConstantProductParameters { asset_a, asset_b, fee: if t.chance(98) { 30 } else { 31 } }))
+  } else {
+    match t.asset() {
+      .Native => if t.chance(10) { .Native } else { return t.trust(by) },
+      .CreditAlphanum4(a) => .CreditAlphanum4(a),
+      .CreditAlphanum12(a) => .CreditAlphanum12(a),
+    }
+  }
+  Deed { by, body: .ChangeTrust(stellar.xdr.ChangeTrustOp { line, limit }) }
+}
+
+fn Town.claimant(mut t: Town) -> stellar.xdr.Claimant {
+  let destination = if t.chance(90) { t.resident() } else { t.anyone() }
+  let predicate: stellar.xdr.ClaimPredicate = if t.chance(50) { .Unconditional } else { t.predicate(0) }
+  .ClaimantTypeV0(stellar.xdr.ClaimantV0 { destination, predicate })
+}
+
+fn Town.predicate(mut t: Town, depth: u32) -> stellar.xdr.ClaimPredicate {
+  let deep = depth < 3 || (depth < 5 && t.chance(20))
+  match t.below(if deep { 8 } else { 4 }) {
+    0 => .Unconditional,
+    1 => .BeforeAbsoluteTime(if t.chance(98) { t.now.to_i64() - 10 + t.below(1000).to_i64() } else { -1 }),
+    2 | 3 => .BeforeRelativeTime(if t.chance(90) { t.below(1000).to_i64() } else if t.chance(80) { std.i64.MAX } else { -5 }),
+    4 => .And([t.predicate(depth + 1), t.predicate(depth + 1)]),
+    5 => .Or([t.predicate(depth + 1), t.predicate(depth + 1)]),
+    _ => if t.chance(97) { .Not(.Some(std.Box.new(t.predicate(depth + 1)))) } else { .Not(.None) },
+  }
+}
+
+fn row_of(rows: Vec<u64>, n: u64) -> Option<u64> { if rows.is_empty() { .None } else { .Some(rows[n % rows.len()]) } }
+
+/// Someone no longer wants to pay for the reserve of someone else.
+fn Town.revoke(mut t: Town, by: stellar.xdr.PublicKey) -> Deed {
+  if t.chance(8) { return Deed { by, body: .RevokeSponsorship(.LedgerEntry(t.odd_key(by))) } }
+  let l = t.ledger
+  let n = t.luck.next()
+  let careful = t.luck.below(100) < 90
+  let (accounts, lines, offers) = (row_of(t.sight.accounts, n), row_of(t.sight.lines, n), row_of(t.sight.offers, n))
+  let (data, claims) = (row_of(t.sight.data, n), row_of(t.sight.claims, n))
+  let found: Option<(Option<stellar.xdr.PublicKey>, stellar.xdr.PublicKey, stellar.xdr.RevokeSponsorshipOp)> = match t.luck.below(6) {
+    0 => if accounts is .Some(at) {
+      let row = l.accounts.rows[at]
+      .Some((row.sponsor, row.value.id, .LedgerEntry(.Account(stellar.xdr.LedgerKeyAccount { account_id: row.value.id }))))
+    } else { .None },
+    1 => if lines is .Some(at) {
+      let row = l.lines.rows[at]
+      .Some((row.sponsor, row.value.owner, .LedgerEntry(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: row.value.owner, asset: row.value.asset }))))
+    } else { .None },
+    2 => if offers is .Some(at) {
+      let row = l.offers.rows[at]
+      .Some((row.sponsor, row.value.seller_id, .LedgerEntry(.Offer(stellar.xdr.LedgerKeyOffer { seller_id: row.value.seller_id, offer_id: row.value.offer_id }))))
+    } else { .None },
+    3 => if data is .Some(at) {
+      let row = l.data.rows[at]
+      .Some((row.sponsor, row.value.account_id, .LedgerEntry(.Data(stellar.xdr.LedgerKeyData { account_id: row.value.account_id, data_name: row.value.data_name.clone() }))))
+    } else { .None },
+    4 => if claims is .Some(at) {
+      let row = l.claims.rows[at]
+      .Some((row.sponsor, by, .LedgerEntry(.ClaimableBalance(stellar.xdr.LedgerKeyClaimableBalance { balance_id: row.value.balance_id }))))
+    } else { .None },
+    _ => if accounts is .Some(at) && !l.accounts.rows[at].value.signers.is_empty() {
+      let account = l.accounts.rows[at].value
+      let slot = n % account.signers.len()
+      let payer: Option<stellar.xdr.PublicKey> = if slot < account.signer_sponsors.len() { account.signer_sponsors[slot] } else { .None }
+      .Some((payer, account.id, .Signer(stellar.xdr.RevokeSponsorshipOpSigner { account_id: account.id, signer_key: account.signers[slot].key.clone() })))
+    } else { .None },
+  }
+  let .Some((payer, owner, op)) = found else { return Deed { by, body: .EndSponsoringFutureReserves } }
+  Deed { by: if careful { payer ?? owner } else { by }, body: .RevokeSponsorship(op) }
+}
+
+fn Town.pool_deed(mut t: Town, by: stellar.xdr.PublicKey, puts_in: bool) -> Deed {
+  let shares = [at for at in t.sight.lines if t.ledger.lines.rows[at].value.asset is .PoolShare(_)]
+  if shares.is_empty() && t.chance(50) {
+    let one = stellar.xdr.Price { n: 1, d: 1 }
+    let nowhere = stellar.apply.pool_id(t.asset(), t.asset())
+    return Deed { by, body: if puts_in {
+      .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { liquidity_pool_id: nowhere, max_amount_a: 1, max_amount_b: 1, min_price: one, max_price: one })
+    } else {
+      .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { liquidity_pool_id: nowhere, amount: 1, min_amount_a: 0, min_amount_b: 0 })
+    } }
+  }
+  let .Some(at) = t.one_of(shares) else { return t.trust(by) }
+  let line = t.ledger.lines.rows[at].value.clone()
+  let .PoolShare(liquidity_pool_id) = line.asset else { return t.trust(by) }
+  let who = if t.chance(95) { line.owner } else { by }
+  if puts_in {
+    let (max_amount_a, max_amount_b) = (t.amount(2000 * COIN), t.amount(2000 * COIN))
+    let wide = t.chance(70)
+    let min_price = if wide { stellar.xdr.Price { n: 1, d: 1000 } } else { t.price() }
+    let max_price = if wide { stellar.xdr.Price { n: 1000, d: 1 } } else { t.price() }
+    return Deed { by: who, body: .LiquidityPoolDeposit(stellar.xdr.LiquidityPoolDepositOp { liquidity_pool_id, max_amount_a, max_amount_b, min_price, max_price }) }
+  }
+  let amount = t.amount(line.balance)
+  let (min_amount_a, min_amount_b) = if t.chance(70) { (0i64, 0i64) } else { (t.amount(100 * COIN), t.amount(100 * COIN)) }
+  if t.chance(20) && t.ledger.pools.find(stellar.apply.Name { hash: liquidity_pool_id }) is .Some(at) {
+    // what they get, or one more than that
+    let pool = t.ledger.pools.rows[at].value.clone()
+    let (off_a, off_b) = [(0i64, 0i64), (1, 0), (0, 1)][t.below(3)]
+    min_amount_a = (stellar.apply.share(std.num.max(amount, 0), pool.reserve_a, std.num.max(pool.shares, 1), false) ?? 0).saturating_add(off_a)
+    min_amount_b = (stellar.apply.share(std.num.max(amount, 0), pool.reserve_b, std.num.max(pool.shares, 1), false) ?? 0).saturating_add(off_b)
+  }
+  Deed { by: who, body: .LiquidityPoolWithdraw(stellar.xdr.LiquidityPoolWithdrawOp { liquidity_pool_id, amount, min_amount_a, min_amount_b }) }
+}

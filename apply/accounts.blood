@@ -1,0 +1,224 @@
+namespace stellar.apply
+
+const AUTH_REQUIRED: u32 = 1
+const AUTH_REVOCABLE: u32 = 2
+const AUTH_IMMUTABLE: u32 = 4
+const AUTH_CLAWBACK: u32 = 8
+const AUTH_FLAGS: u32 = 15
+const MOST_SIGNERS: u64 = 20
+
+/// The sequence numbers of a new account start here, so that a merged account
+/// that comes back can never run an old transaction again.
+pub fn Ledger.first_sequence(l: Ledger) -> i64 { l.header.ledger_seq.to_i64() << 32 }
+
+pub fn Ledger.create_account(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.CreateAccountOp,
+) -> stellar.xdr.CreateAccountResult fails { Stop } {
+  let version = l.version()
+  if l.accounts.find(op.destination) is .Some(_) { fail .Refused(.CreateAccount(.AlreadyExist)) }
+  let account = Account {
+    id: op.destination,
+    balance: op.starting_balance,
+    sequence: l.first_sequence(),
+    thresholds: [1, 0, 0, 0],
+  }
+  let existed = version >= 8 || l.accounts.find(call.source) is .Some(_)
+  let sponsor = l.add_account_reserve(mut account, .CreateAccount(.LowReserve))?
+  let .Some(at) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  if l.spendable(l.accounts.rows[at].value)? < op.starting_balance {
+    fail .Refused(.CreateAccount(.Underfunded))
+  }
+  if !existed { fail .Broken("a payment came from an account that does not exist") }
+  if !l.move_balance(.Native(at), - op.starting_balance)? {
+    fail .Broken("an account could not pay what it has")
+  }
+  l.keep_source(call, at)
+  let row = Row { value: account, modified: l.header.ledger_seq, sponsorable: sponsor is .Some(_), sponsor }
+  let _ = l.accounts.add(op.destination, row)
+  .Success
+}
+
+pub fn Ledger.set_options(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.SetOptionsOp,
+) -> stellar.xdr.SetOptionsResult fails { Stop } {
+  let .Some(at) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  l.apply_options(at, op) catch {
+    stop => {
+      l.keep_source(call, at)
+      // the copy kept the signer that its account could not pay for
+      let own = call.source == call.tx_source && stop is .Refused(.SetOptions(.LowReserve))
+      if own && op.signer is .Some(signer) && l.stale is .Some(copy) {
+        let kept = copy.clone()
+        let (slot, _) = kept.signer_slot(signer.key)
+        kept.signers.insert(slot, signer.clone()) catch { std.NotFound => fail no_slot() }
+        l.stale = .Some(kept)
+      }
+      fail stop
+    },
+  }
+  l.keep_source(call, at)
+  .Success
+}
+
+fn no_option(why: stellar.xdr.SetOptionsResult) -> Stop { .Refused(.SetOptions(why)) }
+
+priv fn Ledger.apply_options(mut l: Ledger, at: u64, op: stellar.xdr.SetOptionsOp) fails { Stop } {
+  if op.inflation_dest is .Some(id) {
+    if id != l.accounts.rows[at].value.id && l.accounts.find(id) is .None { fail no_option(.InvalidInflation) }
+    l.accounts.rows[at].value.inflation_dest = .Some(id)
+  }
+  let cleared = op.clear_flags ?? 0
+  let added = op.set_flags ?? 0
+  if op.clear_flags is .Some(_) {
+    if cleared & AUTH_FLAGS != 0 && l.accounts.rows[at].value.immutable() { fail no_option(.CantChange) }
+    l.accounts.rows[at].value.flags &= ~cleared
+  }
+  if op.set_flags is .Some(_) {
+    if added & AUTH_FLAGS != 0 && l.accounts.rows[at].value.immutable() { fail no_option(.CantChange) }
+    l.accounts.rows[at].value.flags |= added
+  }
+  if op.clear_flags is .Some(_) || op.set_flags is .Some(_) {
+    let flags = l.accounts.rows[at].value.flags
+    if l.version() >= 17 && flags & AUTH_CLAWBACK != 0 && flags & AUTH_REVOCABLE == 0 {
+      fail no_option(.AuthRevocableRequired)
+    }
+  }
+  if op.home_domain is .Some(name) { l.accounts.rows[at].value.home_domain = name.clone() }
+  if op.master_weight is .Some(weight) { l.accounts.rows[at].value.thresholds[0] = weight.to_u8() }
+  if op.low_threshold is .Some(weight) { l.accounts.rows[at].value.thresholds[1] = weight.to_u8() }
+  if op.med_threshold is .Some(weight) { l.accounts.rows[at].value.thresholds[2] = weight.to_u8() }
+  if op.high_threshold is .Some(weight) { l.accounts.rows[at].value.thresholds[3] = weight.to_u8() }
+  if op.signer is .Some(signer) { l.set_signer(at, signer)? }
+}
+
+pub fn Account.immutable(a: Account) -> bool { a.flags & AUTH_IMMUTABLE != 0 }
+
+/// The slot of a signer, or the slot it would get.
+pub fn Account.signer_slot(a: Account, key: stellar.xdr.SignerKey) -> (u64, bool) {
+  for slot in 0 .. a.signers.len() {
+    if a.signers[slot].key == key { return (slot, true) }
+    if a.signers[slot].key > key { return (slot, false) }
+  }
+  (a.signers.len(), false)
+}
+
+priv fn Ledger.set_signer(mut l: Ledger, at: u64, signer: stellar.xdr.Signer) fails { Stop } {
+  let (slot, found) = l.accounts.rows[at].value.signer_slot(signer.key)
+  if signer.weight == 0 {
+    if found { l.remove_signer(at, slot)? }
+    return
+  }
+  if found {
+    l.accounts.rows[at].value.signers[slot].weight = signer.weight
+    return
+  }
+  if l.accounts.rows[at].value.signers.len() == MOST_SIGNERS { fail no_option(.TooManySigners) }
+  l.add_signer(at, slot, signer, .SetOptions(.LowReserve))?
+}
+
+pub fn Ledger.manage_data(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.ManageDataOp,
+) -> stellar.xdr.ManageDataResult fails { Stop } {
+  if l.version() == 3 { fail .Broken("version 3 has no data entries") }
+  let modified = l.header.ledger_seq
+  let key = DataKey { owner: call.source, name: op.data_name.clone() }
+  let found = l.data.open(key, modified)
+  let .Some(value) = op.data_value else {
+    let .Some(at) = found else { fail .Refused(.ManageData(.NameNotFound)) }
+    let .Some(owner) = l.open_source(call) else { fail .Broken("an operation has no account") }
+    l.drop_subentry(owner, 1, l.data.rows[at].sponsor)?
+    l.keep_source(call, owner)
+    l.data.remove(at)
+    return .Success
+  }
+  if found is .Some(at) {
+    l.data.rows[at].value.data_value = value.clone()
+    return .Success
+  }
+  let .Some(owner) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  let sponsor = l.add_subentry(owner, 1, .ManageData(.LowReserve))?
+  l.keep_source(call, owner)
+  let entry = stellar.xdr.DataEntry {
+    account_id: call.source,
+    data_name: op.data_name.clone(),
+    data_value: value.clone(),
+    ext: .V0,
+  }
+  let _ = l.data.add(key, Row { value: entry, modified, sponsorable: sponsor is .Some(_), sponsor })
+  .Success
+}
+
+pub fn Ledger.bump_sequence(
+  mut l: Ledger,
+  call: Call,
+  op: stellar.xdr.BumpSequenceOp,
+) -> stellar.xdr.BumpSequenceResult fails { Stop } {
+  let .Some(at) = l.accounts.find(call.source) else { fail .Broken("an operation has no account") }
+  let higher = op.bump_to > l.accounts.rows[at].value.sequence
+  if !higher && l.version() < 19 { return .Success }
+  let _ = l.open_account(call.source)
+  l.note_sequence_use(at)
+  if higher { l.accounts.rows[at].value.sequence = op.bump_to }
+  .Success
+}
+
+/// Writes down when the sequence number of an account last moved.
+pub fn Ledger.note_sequence_use(mut l: Ledger, at: u64) {
+  if l.version() < 19 { return }
+  l.accounts.rows[at].value.extend(3)
+  l.accounts.rows[at].value.sequence_ledger = l.header.ledger_seq
+  l.accounts.rows[at].value.sequence_time = l.header.scp_value.close_time
+}
+
+fn no_merge(why: stellar.xdr.AccountMergeResult) -> Stop { .Refused(.AccountMerge(why)) }
+
+pub fn Ledger.merge(
+  mut l: Ledger,
+  call: Call,
+  into: stellar.xdr.MuxedAccount,
+) -> stellar.xdr.AccountMergeResult fails { Stop } {
+  let version = l.version()
+  let .Some(other) = l.open_account(account_id(into)) else { fail no_merge(.NoAccount) }
+  let real: i64 = 0
+  if version >= 5 && version < 8 {
+    let .Some(at) = l.accounts.find(call.source) else { fail no_merge(.NoAccount) }
+    real = l.accounts.rows[at].value.balance
+  }
+  let .Some(at) = l.open_source(call) else { fail .Broken("an operation has no account") }
+  let balance = if version == 6 || version == 7 { real } else { l.accounts.rows[at].value.balance }
+  let account = l.accounts.rows[at].value
+  if account.immutable() { fail no_merge(.ImmutableSet) }
+  if account.subentries.to_u64() != account.signers.len() { fail no_merge(.HasSubEntries) }
+  if version >= 10 {
+    let highest = if version < 19 { 0 } else { l.highest_sequence.get(call.source) ?? 0 }
+    if std.num.max(highest, account.sequence) >= l.first_sequence() { fail no_merge(.SeqnumTooFar) }
+  }
+  for promise in l.promises {
+    if promise.sponsor == call.source { fail no_merge(.IsSponsor) }
+  }
+  if account.sponsoring > 0 { fail no_merge(.IsSponsor) }
+  if version == 14 || version == 15 { l.check_merge(at, account_id(into))? }
+  if version >= 14 {
+    while l.accounts.rows[at].value.signers.len() > 0 {
+      l.remove_signer(at, l.accounts.rows[at].value.signers.len() - 1)?
+    }
+  }
+  if !l.move_balance(.Native(other), balance)? { fail no_merge(.DestFull) }
+  if l.accounts.rows[at].sponsor is .Some(id) { l.release(at, id, 2)? }
+  l.accounts.remove(at)
+  .Success(balance)
+}
+
+/// In versions 14 and 15 an account could not be merged into one that sponsors
+/// it or one of its signers.
+priv fn Ledger.check_merge(l: Ledger, at: u64, into: stellar.xdr.PublicKey) fails { Stop } {
+  let sponsored = l.accounts.rows[at].sponsor == .Some(into) ||
+    l.accounts.rows[at].value.signer_sponsors.contains(.Some(into))
+  if sponsored { fail .Broken("an account was merged into its sponsor") }
+}

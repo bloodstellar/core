@@ -1,0 +1,54 @@
+namespace stellar.tx
+
+/// The transaction whose operations run, in its present form. The oldest
+/// envelopes had one of their own.
+pub fn transaction(envelope: stellar.xdr.TransactionEnvelope) -> stellar.xdr.Transaction {
+  match envelope {
+    .Tx(e) => e.tx.clone(),
+    .TxFeeBump(e) => {
+      let .Tx(inner) = e.tx.inner_tx
+      inner.tx.clone()
+    },
+    .TxV0(e) => stellar.xdr.Transaction {
+      source_account: .Ed25519(e.tx.source_account_ed25519),
+      fee: e.tx.fee,
+      seq_num: e.tx.seq_num,
+      cond: match e.tx.time_bounds {
+        .Some(bounds) => .Time(bounds),
+        .None => .None,
+      },
+      memo: e.tx.memo.clone(),
+      operations: e.tx.operations.clone(),
+      ext: .V0,
+    },
+  }
+}
+
+/// The envelope as the network keeps it since version 13. It takes the oldest form too, and
+/// turns it into the present one. Neither the hash nor the signatures change by that.
+pub fn modern(envelope: stellar.xdr.TransactionEnvelope) -> stellar.xdr.TransactionEnvelope {
+  let .TxV0(e) = envelope else { return envelope.clone() }
+  .Tx(stellar.xdr.TransactionV1Envelope { tx: transaction(envelope), signatures: e.signatures.clone() })
+}
+
+/// The address that the contract of an asset has on a network, or will have.
+pub fn asset_contract(network: [u8; 32], asset: stellar.xdr.Asset) -> stellar.xdr.ScAddress fails { stellar.xdr.Error } {
+  let bytes: Vec<u8> = []
+  stellar.xdr.HashIdPreimage.write(.ContractId(stellar.xdr.HashIdPreimageContractId { network_id: network, contract_id_preimage: .Asset(asset) }), mut bytes)?
+  .Contract(std.crypto.sha256(bytes))
+}
+
+/// What a transaction is known by, and what its signers sign. `network` is the hash of the
+/// name of the network.
+pub fn hash(network: [u8; 32], envelope: stellar.xdr.TransactionEnvelope) -> [u8; 32] fails { stellar.xdr.Error } {
+  let tagged: stellar.xdr.TransactionSignaturePayloadTaggedTransaction = match envelope {
+    .TxFeeBump(e) => .TxFeeBump(e.tx.clone()),
+    .Tx(_) | .TxV0(_) => .Tx(transaction(envelope)),
+  }
+  let payload: Vec<u8> = []
+  stellar.xdr.TransactionSignaturePayload.write(
+    stellar.xdr.TransactionSignaturePayload { network_id: network, tagged_transaction: tagged },
+    mut payload,
+  )?
+  std.crypto.sha256(payload)
+}

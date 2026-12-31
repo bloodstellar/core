@@ -1,0 +1,306 @@
+namespace stellar.apply
+
+const FIRST_COINS: i64 = 1_000_000_000_000_000_000
+
+/// The first ledger of a network. One account owns everything, and the name of
+/// the network is its secret key.
+pub fn genesis(network: [u8; 32]) -> (Ledger, stellar.buckets.Buckets) needs { Contracts } fails { Error } {
+  let zero: [u8; 32] = [0; 32]
+  let header = stellar.xdr.LedgerHeader {
+    ledger_version: 0,
+    previous_ledger_hash: zero,
+    scp_value: stellar.xdr.StellarValue { tx_set_hash: zero, close_time: 0, upgrades: [], ext: .Basic },
+    tx_set_result_hash: zero,
+    bucket_list_hash: zero,
+    ledger_seq: 1,
+    total_coins: FIRST_COINS,
+    fee_pool: 0,
+    inflation_seq: 0,
+    id_pool: 0,
+    base_fee: 100,
+    base_reserve: 100_000_000,
+    max_tx_set_size: 100,
+    skip_list: [zero; 4],
+    ext: .V0,
+  }
+  let l = Ledger.new(network, header)
+  let id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(std.crypto.ed25519_public(network))
+  let whole = l.enter()
+  let root = Account { id, balance: FIRST_COINS, sequence: 0, thresholds: [1, 0, 0, 0] }
+  let _ = l.accounts.add(id, Row { value: root, modified: 1 })
+  let buckets = stellar.buckets.Buckets.new()
+  l.seal(whole, 0, mut buckets)?
+  (l, buckets)
+}
+
+/// Works out what a state that comes from somewhere else does not say itself.
+pub fn Ledger.wake(mut l: Ledger) needs { Contracts } fails { Error } {
+  if l.version() >= TWO_LISTS { l.size = l.size_before()? }
+  l.learn_all()?
+}
+
+/// Closes the next ledger: everyone pays, everything runs, the validators have
+/// their upgrades, and what is left is hashed. Gives the results in the order
+/// in which the transactions ran.
+pub fn Ledger.close(
+  mut l: Ledger,
+  mut buckets: stellar.buckets.Buckets,
+  move value: stellar.xdr.StellarValue,
+  order: Vec<Tx>,
+) -> Vec<stellar.xdr.TransactionResultPair> needs { Contracts } fails { Error } {
+  l.header.previous_ledger_hash = header_hash(l.header)?
+  l.header.ledger_seq += 1
+  let began = l.version()
+  l.began = began
+  let upgrades = value.upgrades.clone()
+  l.header.scp_value = value
+  l.stored = buckets.live.stored()
+  l.troubles = []
+  l.reasons = []
+  l.effects = []
+  l.upgraded = []
+  l.evicted = []
+  l.load_frozen()?
+  let terms = if order.any({ tx => tx.runs_contract() }) { l.terms()? } else { Option<Terms>.None }
+  let whole = l.enter()
+  let effects = [Effects { wanted: l.watched } for _ in order]
+  let fees: Vec<i64> = []
+  for i in 0..order.len() {
+    let level = l.enter()
+    fees.push(l.take_fee(order[i])?)
+    effects[i].paid = fees[i]
+    if l.watched { effects[i].fee = l.changes()? }
+    l.leave(level)
+  }
+  l.note_highest(order)
+  let results: Vec<stellar.xdr.TransactionResultPair> = []
+  for i in 0..order.len() {
+    let result = if !order[i].runs_contract() {
+      l.apply(order[i], fees[i], mut effects[i])?
+    } else {
+      if began >= TWO_LISTS {
+        l.run_stages(terms, order, fees, i, mut results, mut effects)?
+        break
+      }
+      l.run_alone(terms, order[i], fees[i], i, mut effects[i])?
+    }
+    results.push(stellar.xdr.TransactionResultPair { transaction_hash: order[i].hash, result })
+  }
+  if l.watched { l.effects = effects }
+  l.header.tx_set_result_hash = results_hash(results)?
+  for raw in upgrades { l.consider(raw)? }
+  l.seal(whole, began, mut buckets)?
+  results
+}
+
+/// What the random numbers of a contract come from. `index` is the place of its
+/// transaction in the whole ledger.
+pub fn Ledger.seed(l: Ledger, index: u64) -> [u8; 32] {
+  let own = part_seed(l.header.scp_value.tx_set_hash, index)
+  if l.version() < TWO_LISTS { part_seed(own, 0) } else { own }
+}
+
+priv fn part_seed(seed: [u8; 32], n: u64) -> [u8; 32] {
+  let bytes: Vec<u8> = []
+  bytes.push_bytes(seed)
+  bytes.push_u64_be(n)
+  std.crypto.sha256(bytes)
+}
+
+/// Runs one contract from start to end, as versions before 23 did.
+priv fn Ledger.run_alone(
+  mut l: Ledger,
+  terms: Option<Terms>,
+  tx: Tx,
+  fee: i64,
+  index: u64,
+  mut effects: Effects,
+) -> stellar.xdr.TransactionResult needs { Contracts } fails { Error } {
+  let .Some(own) = terms else { fail .Broken("a contract before there were any") }
+  effects.charged = .Some(own.least_charge(tx, l.version()))
+  let nothing: i64 = 0
+  let (verdict, used) = match move l.prepare(tx, terms, mut effects)? {
+    .Refused(why) => (why, nothing),
+    .Ready(_) => if l.unfit(tx, terms) is .Some(why) {
+      (why, nothing)
+    } else {
+      l.run_contract(own, tx, l.seed(index), mut Map.new(), mut effects)?
+    },
+  }
+  let result = tx.answer(verdict, fee, l.version())
+  let level = l.enter()
+  l.give_back(tx, tx.resource_fee() - own.fixed_fee(tx, l.version()) - used, mut result)?
+  if effects.wanted { effects.after = l.changes()? }
+  l.leave(level)
+  result
+}
+
+/// Runs the contracts of a ledger, which are all that is left in its order.
+/// First all of them are looked at, then all have had their turn, then they run
+/// in stages, and at the end all get back what they did not use.
+priv fn Ledger.run_stages(
+  mut l: Ledger,
+  terms: Option<Terms>,
+  order: Vec<Tx>,
+  fees: Vec<i64>,
+  first: u64,
+  mut results: Vec<stellar.xdr.TransactionResultPair>,
+  mut effects: Vec<Effects>,
+) needs { Contracts } fails { Error } {
+  let .Some(own) = terms else { fail .Broken("a contract before there were any") }
+  let version = l.version()
+  let refusals = [l.inspect(order[i], terms)? for i in first..order.len()]
+  for i in first..order.len() {
+    effects[i].charged = .Some(own.least_charge(order[i], version))
+    l.use_turn(order[i], refusals[i - first], mut effects[i])?
+  }
+  let later: Map<Name, u32> = Map.new()
+  let nothing: i64 = 0
+  let rest: Vec<i64> = []
+  for i in first..order.len() {
+    let tx = order[i]
+    if i > first && tx.stage != order[i - 1].stage { l.raise_all(mut later) }
+    let (verdict, used) = match refusals[i - first] {
+      .Some(why) => (why.clone(), nothing),
+      .None => l.run_contract(own, tx, l.seed(i), mut later, mut effects[i])?,
+    }
+    rest.push(tx.resource_fee() - own.fixed_fee(tx, version) - used)
+    let result = tx.answer(verdict, fees[i], version)
+    results.push(stellar.xdr.TransactionResultPair { transaction_hash: tx.hash, result })
+  }
+  l.raise_all(mut later)
+  for i in first..order.len() {
+    let level = l.enter()
+    l.give_back(order[i], rest[i - first], mut results[i].result)?
+    if l.watched { effects[i].refund = l.changes()? }
+    l.leave(level)
+  }
+}
+
+/// Writes down what a stage paid for that it only read.
+pub fn Ledger.raise_all(mut l: Ledger, mut later: Map<Name, u32>) {
+  for (name, until) in later.entries() { l.raise(name, until) }
+  later.clear()
+}
+
+/// Takes an upgrade if it can be taken. One that cannot be carried through, such as a reserve
+/// that leaves a seller unable to keep to an offer, changes nothing.
+priv fn Ledger.consider(mut l: Ledger, raw: [u8]) fails { Error } {
+  let .Some(upgrade) = (try stellar.xdr.LedgerUpgrade.decode(raw)).ok() else { return }
+  if !l.accepts(upgrade) { return }
+  let header = l.header.clone()
+  let level = l.enter()
+  l.upgrade(upgrade) catch {
+    Error.Broken(why) => {
+      l.undo(level)
+      l.header = header
+      l.troubles.push("an upgrade was passed over: $why")
+      return
+    },
+  }
+  if l.watched { l.upgraded.push(stellar.xdr.UpgradeEntryMeta { upgrade, changes: l.changes()? }) }
+  l.leave(level)
+}
+
+/// Ends a ledger that began with version `began`: takes out what nobody pays
+/// for, hands the changes to the buckets and writes down their hash.
+priv fn Ledger.seal(
+  mut l: Ledger,
+  whole: Level,
+  began: u32,
+  mut buckets: stellar.buckets.Buckets,
+) needs { Contracts } fails { Error } {
+  let version = l.version()
+  if !is_sound(l.header) { fail .Broken("no node would keep this header") }
+  if began >= CONTRACTS {
+    l.sweep(buckets.live, began)?
+    if began == TWO_LISTS && version > began && l.network == MAINNET { l.repair()? }
+    l.sample_size()?
+  }
+  if version >= TWO_LISTS { l.follow_size()? }
+  if version == began { l.learn_new()? } else { l.learn_all()? }
+  let batch = l.batch()?
+  let archived = l.archive_batch()?
+  l.leave(whole)
+  l.settle()
+  try {
+    buckets.live.add(l.header.ledger_seq, version, batch)?
+    if began >= TWO_LISTS { buckets.archive.add(l.header.ledger_seq, version, archived)? }
+  } catch { _ => fail .Broken("the buckets do not fit together") }
+  l.header.bucket_list_hash = buckets.hash(version)
+  keep_old_state(mut l.header)
+}
+
+/// If the numbers of a header are ones that a node writes down. In the versions 5 to 7 lumens could
+/// come out of nothing, and inflation could then pay out more than there was to give.
+priv fn is_sound(header: stellar.xdr.LedgerHeader) -> bool {
+  let value = header.scp_value
+  let is_exact = match value.ext {
+    .SignedMs(own) => own.close_time_ms / 1000 == value.close_time,
+    .EmptyTxSetMs(own) => own.close_time_ms / 1000 == value.close_time,
+    _ => true,
+  }
+  is_exact && header.fee_pool >= 0 && header.ledger_seq <= std.i32.MAX.to_u32() &&
+    value.close_time <= std.i64.MAX.to_u64() && header.id_pool <= std.i64.MAX.to_u64()
+}
+
+/// Puts right what version 23 damaged on its way into the archive of mainnet, as
+/// far as it is still there.
+fn Ledger.repair(mut l: Ledger) fails { Error } {
+  if l.repairs.is_empty() { fail .Broken("mainnet repaired its archive in this ledger, and it is not known how") }
+  for entry in l.repairs.clone() {
+    try {
+      if l.archived.has(piece_name(stellar.state.key_of(entry))?) { l.archive(entry)? }
+    } catch { why => fail unreadable(why) }
+  }
+}
+
+/// Gets the contracts ready that this ledger brought.
+pub fn Ledger.learn_new(l: Ledger) needs { Contracts } fails { Error } {
+  for (at, _) in l.pieces.touched() {
+    if l.pieces.rows[at].live && l.pieces.rows[at].value.is_code() { l.learn(l.pieces.rows[at].value)? }
+  }
+}
+
+/// Gets all contracts ready for the version that comes next.
+priv fn Ledger.learn_all(mut l: Ledger) needs { Contracts } fails { Error } {
+  if l.room == 0 { l.room = Contracts.room() }
+  Contracts.start(l.room, l.version())
+  for row in l.pieces.rows { if row.live && row.value.is_code() { l.learn(row.value)? } }
+}
+
+priv fn Ledger.learn(l: Ledger, piece: Piece) needs { Contracts } fails { Error } {
+  Contracts.learn(l.room, piece.code() catch { why => fail unreadable(why) })
+}
+
+/// A header remembers four older states of the ledger, each much older than the
+/// one before.
+priv fn keep_old_state(mut header: stellar.xdr.LedgerHeader) {
+  let seq = header.ledger_seq
+  if seq % 50 != 0 { return }
+  if is_step(seq, 50, 5_000) {
+    if is_step(seq, 5_050, 50_000) {
+      if is_step(seq, 55_050, 500_000) { header.skip_list[3] = header.skip_list[2] }
+      header.skip_list[2] = header.skip_list[1]
+    }
+    header.skip_list[1] = header.skip_list[0]
+  }
+  header.skip_list[0] = header.bucket_list_hash
+}
+
+priv fn is_step(seq: u32, after: u32, every: u32) -> bool { seq > after && (seq - after) % every == 0 }
+
+pub fn header_hash(header: stellar.xdr.LedgerHeader) -> [u8; 32] fails { Error } {
+  let bytes: Vec<u8> = []
+  try { stellar.xdr.LedgerHeader.write(header, mut bytes)? } catch { _ => fail .Broken("a header cannot be written") }
+  std.crypto.sha256(bytes)
+}
+
+pub fn results_hash(results: Vec<stellar.xdr.TransactionResultPair>) -> [u8; 32] fails { Error } {
+  let bytes: Vec<u8> = []
+  stellar.xdr.put_u32(mut bytes, results.len().to_u32())
+  for pair in results {
+    try { stellar.xdr.TransactionResultPair.write(pair, mut bytes)? } catch { _ => fail .Broken("a result cannot be written") }
+  }
+  std.crypto.sha256(bytes)
+}

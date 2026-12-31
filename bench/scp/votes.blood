@@ -1,0 +1,52 @@
+namespace scp_bench
+
+// envelope type for an SCP statement, as the signed preimage begins
+const ENVELOPE_TYPE_SCP: u32 = 1
+
+struct Votes {
+  ledgers: u64
+  envelopes: u64
+  verified: u64
+  failed: u64
+  nodes: Map<stellar.xdr.PublicKey, ()>
+}
+
+/// Reads an SCP history archive (records of a 4-byte length with the top bit
+/// set, then an SCPHistoryEntry) and checks the ed25519 signature of every vote
+/// against the mainnet network id, the same preimage stellar-core signs.
+fn votes(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+  let raw = try { std.sys.Fs.read(path)? } catch { _ => fail Problem { text: "cannot read $path" } }
+  let network = std.crypto.sha256(b"Public Global Stellar Network ; September 2015")
+  let v = Votes { ledgers: 0, envelopes: 0, verified: 0, failed: 0, nodes: Map.new() }
+  try { read_votes(raw, network, mut v)? } catch { e => fail Problem { text: "$path is no SCP archive: $e" } }
+  let out = "ledgers ${v.ledgers}, votes ${v.envelopes}, signatures ok ${v.verified}, bad ${v.failed}, nodes ${v.nodes.len()}\n"
+  try { std.sys.Stdio.write_out(out)? } catch { _ => fail Problem { text: "cannot write" } }
+  if v.failed > 0 { fail Problem { text: "${v.failed} signatures did not verify" } }
+}
+
+fn read_votes(raw: [u8], network: [u8; 32], mut v: Votes) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  while at < raw.len() {
+    let marker = stellar.xdr.read_u32(raw, mut at)?
+    let end = at + (marker & 0x7fff_ffff).to_u64()
+    let _version = stellar.xdr.read_u32(raw, mut at)?
+    for _ in 0..stellar.xdr.read_u32(raw, mut at)? { stellar.xdr.ScpQuorumSet.skip(raw, mut at)? }
+    let messages = stellar.xdr.LedgerScpMessages.read(raw, mut at)?
+    v.ledgers += 1
+    for envelope in messages.messages { check_vote(envelope, network, mut v)? }
+    at = end
+  }
+}
+
+fn check_vote(envelope: stellar.xdr.ScpEnvelope, network: [u8; 32], mut v: Votes) fails { stellar.xdr.Error } {
+  v.envelopes += 1
+  let _ = v.nodes.ensure(envelope.statement.node_id, ())
+  let preimage = Vec.new<u8>()
+  preimage.push_bytes(network)
+  preimage.push_u32_be(ENVELOPE_TYPE_SCP)
+  stellar.xdr.ScpStatement.write(envelope.statement, mut preimage)?
+  let .PublicKeyTypeEd25519(key) = envelope.statement.node_id
+  let ok = envelope.signature.len() == 64
+    && std.crypto.ed25519_verify_bytes(key, preimage.view_of(), envelope.signature.view_of()) is .Valid
+  if ok { v.verified += 1 } else { v.failed += 1 }
+}

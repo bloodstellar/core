@@ -1,0 +1,168 @@
+namespace stellar.apply
+
+/// What the validators agreed on for one ledger.
+pub enum TxSet {
+  Old(stellar.xdr.TransactionSet)
+  General(stellar.xdr.GeneralizedTransactionSet)
+}
+
+/// The transactions in the order in which they run in the ledger after `header`.
+pub fn TxSet.plan(set: TxSet, network: [u8; 32], header: stellar.xdr.LedgerHeader) -> Vec<Tx> fails { stellar.xdr.Error } {
+  match set {
+    .Old(old) => plan_old(network, header, old)?,
+    .General(new) => plan(network, new)?,
+  }
+}
+
+/// What the last ledger did, in the form that the network writes for those who follow it. The
+/// ledger has to have been `watched`.
+pub fn Ledger.record(
+  l: Ledger,
+  set: TxSet,
+  order: Vec<Tx>,
+  results: Vec<stellar.xdr.TransactionResultPair>,
+) -> stellar.xdr.LedgerCloseMeta fails { Error } {
+  if l.effects.len() != order.len() { fail .Broken("nobody watched this ledger") }
+  let header = l.header.clone()
+  let ledger_header = stellar.xdr.LedgerHeaderHistoryEntry { hash: header_hash(header)?, header, ext: .V0 }
+  let upgrades_processing = l.upgraded.clone()
+  if l.began >= TWO_LISTS {
+    let .General(tx_set) = set else { fail .Broken("a set of an old form") }
+    let (size, price) = l.costs()?
+    return .V2(stellar.xdr.LedgerCloseMetaV2 {
+      ext: .V1(stellar.xdr.LedgerCloseMetaExtV1 { ext: .V0, soroban_fee_write1_kb: price }),
+      ledger_header,
+      tx_set: tx_set.clone(),
+      tx_processing: [
+        stellar.xdr.TransactionResultMetaV1 {
+          ext: .V0,
+          result: results[i].clone(),
+          fee_processing: l.effects[i].fee.clone(),
+          tx_apply_processing: l.told(order[i], l.effects[i], results[i].result)?,
+          post_tx_apply_fee_processing: l.effects[i].refund.clone(),
+        } for i in 0..order.len()
+      ],
+      upgrades_processing,
+      scp_info: [],
+      total_byte_size_of_live_soroban_state: size,
+      evicted_keys: l.evicted.clone(),
+    })
+  }
+  let tx_processing = [
+    stellar.xdr.TransactionResultMeta {
+      result: results[i].clone(),
+      fee_processing: l.effects[i].fee.clone(),
+      tx_apply_processing: l.told(order[i], l.effects[i], results[i].result)?,
+    } for i in 0..order.len()
+  ]
+  if l.began < CONTRACTS {
+    let .Old(tx_set) = set else { fail .Broken("a set of a form that is still to come") }
+    return .V0(stellar.xdr.LedgerCloseMetaV0 { ledger_header, tx_set: tx_set.clone(), tx_processing, upgrades_processing, scp_info: [] })
+  }
+  let .General(tx_set) = set else { fail .Broken("a set of an old form") }
+  let (size, price) = l.costs()?
+  .V1(stellar.xdr.LedgerCloseMetaV1 {
+    ext: .V1(stellar.xdr.LedgerCloseMetaExtV1 { ext: .V0, soroban_fee_write1_kb: price }),
+    ledger_header,
+    tx_set: tx_set.clone(),
+    tx_processing,
+    upgrades_processing,
+    scp_info: [],
+    total_byte_size_of_live_soroban_state: size,
+    evicted_keys: l.evicted.clone(),
+    unused: [],
+  })
+}
+
+/// The size that the prices of the next ledger go by, and what it will cost to keep a kilobyte.
+priv fn Ledger.costs(l: Ledger) -> (u64, i64) fails { Error } {
+  let .Some(terms) = l.terms()? else { fail .Broken("contracts are gone") }
+  (terms.settings.average(), terms.keep)
+}
+
+/// What a transaction did, in the form of the version that it ran by.
+priv fn Ledger.told(
+  l: Ledger,
+  tx: Tx,
+  e: Effects,
+  result: stellar.xdr.TransactionResult,
+) -> stellar.xdr.TransactionMeta fails { Error } {
+  if l.began < CONTRACTS {
+    return .V2(stellar.xdr.TransactionMetaV2 {
+      tx_changes_before: e.before.clone(),
+      operations: plain_operations(e),
+      tx_changes_after: e.after.clone(),
+    })
+  }
+  let value: Option<stellar.xdr.ScVal> = if e.value is .Some(bytes) {
+    .Some(stellar.xdr.ScVal.decode(bytes) catch { why => fail unreadable(why) })
+  } else { .None }
+  let events = [stellar.xdr.ContractEvent.decode(event) catch { why => fail unreadable(why) } for event in e.events]
+  let ext: Option<stellar.xdr.SorobanTransactionMetaExt> = if e.charged is .Some(charged) { .Some(.V1(charged)) } else { .None }
+  if l.began < TWO_LISTS {
+    let about: Option<stellar.xdr.SorobanTransactionMeta> = if ext is .Some(prices) {
+      // a value has to be there in this form, and the first of all values is that of no answer
+      .Some(stellar.xdr.SorobanTransactionMeta { ext: prices, events, return_value: value ?? .Bool(false), diagnostic_events: [] })
+    } else { .None }
+    return .V3(stellar.xdr.TransactionMetaV3 {
+      ext: .V0,
+      tx_changes_before: e.before.clone(),
+      operations: plain_operations(e),
+      tx_changes_after: e.after.clone(),
+      soroban_meta: about,
+    })
+  }
+  let answers = answers_of(result)
+  if answers.len() < e.operations.len() { fail .Broken("operations without an answer") }
+  .V4(stellar.xdr.TransactionMetaV4 {
+    ext: .V0,
+    tx_changes_before: e.before.clone(),
+    operations: [
+      stellar.xdr.OperationMetaV2 {
+        ext: .V0,
+        changes: e.operations[i].clone(),
+        // a call is the only operation of its transaction
+        events: if tx.runs_contract() { events.clone() } else { tx.moves(l.network, l.began, i, answers[i], e.operations[i])? },
+      } for i in 0..e.operations.len()
+    ],
+    tx_changes_after: e.after.clone(),
+    soroban_meta: if ext is .Some(prices) { .Some(stellar.xdr.SorobanTransactionMetaV2 { ext: prices, return_value: value }) } else { .None },
+    events: l.fees_told(tx, e.paid, e.paid - result.fee_charged)?,
+    diagnostic_events: [],
+  })
+}
+
+priv fn plain_operations(e: Effects) -> Vec<stellar.xdr.OperationMeta> {
+  [stellar.xdr.OperationMeta { changes: changes.clone() } for changes in e.operations]
+}
+
+/// What was paid before all transactions of the ledger, and what came back after them.
+priv fn Ledger.fees_told(l: Ledger, tx: Tx, paid: i64, back: i64) -> Vec<stellar.xdr.TransactionEvent> fails { Error } {
+  let out: Vec<stellar.xdr.TransactionEvent> = []
+  if paid != 0 { out.push(l.fee_event(tx, .BeforeAllTxs, paid)?) }
+  if back != 0 { out.push(l.fee_event(tx, .AfterAllTxs, -back)?) }
+  out
+}
+
+priv fn Ledger.fee_event(
+  l: Ledger,
+  tx: Tx,
+  stage: stellar.xdr.TransactionEventStage,
+  stroops: i64,
+) -> stellar.xdr.TransactionEvent fails { Error } {
+  let lumens = stellar.tx.asset_contract(l.network, .Native) catch { why => fail unreadable(why) }
+  let topics: Vec<stellar.xdr.ScVal> = [.Symbol(std.bytes.of_str("fee")), .Address(.Account(tx.payer()))]
+  stellar.xdr.TransactionEvent { stage, event: event(lumens, topics, number(stroops))? }
+}
+
+/// What each operation of a transaction answered, if all of them went through.
+priv fn answers_of(result: stellar.xdr.TransactionResult) -> Vec<stellar.xdr.OperationResultTr> {
+  let results = match result.result {
+    .TxSuccess(results) => results.clone(),
+    .TxFeeBumpInnerSuccess(pair) => if pair.result.result is .TxSuccess(results) { results.clone() } else { [] },
+    _ => [],
+  }
+  let out: Vec<stellar.xdr.OperationResultTr> = []
+  for one in results { if one is .OpInner(answer) { out.push(answer.clone()) } }
+  out
+}

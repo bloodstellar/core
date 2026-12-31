@@ -1,0 +1,5 @@
+Package {
+  name: "stellar.buckets"
+  deps: [Dep { name: "stellar.xdr" }]
+  caps: []
+}

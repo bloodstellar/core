@@ -1,0 +1,225 @@
+namespace town
+
+/// What a file is that people upload.
+@derive(Copy, Eq)
+enum Craft { Scribe, Worker, Counter, Lender }
+
+struct File {
+  kind: Craft
+  code: Vec<u8>
+  hash: [u8; 32]
+}
+
+/// A contract that is in the ledger.
+struct Shop {
+  address: stellar.xdr.ScAddress
+  id: [u8; 32]
+  /// Nothing for the contract of an asset, which has no file.
+  code: Option<[u8; 32]>
+  kind: Option<Craft>
+}
+
+/// A program that a contract keeps for others, who run it as long as it is there.
+struct Loan {
+  owner: [u8; 32]
+  tag: Vec<u8>
+  code: [u8; 32]
+}
+
+/// A function that someone calls.
+struct Visit {
+  contract: stellar.xdr.ScAddress
+  name: str
+  args: Vec<stellar.xdr.ScVal>
+}
+
+/// The files that people upload. Some differ only in a section that means nothing.
+fn files(kinds: Vec<(Craft, Vec<u8>, u64)>) -> Vec<File> {
+  let files: Vec<File> = []
+  for (kind, code, copies) in kinds {
+    for n in 0..copies {
+      let own = code.clone()
+      if n > 0 { own.push_bytes([0, 3, 1, 'n', n.to_u8()]) }
+      let hash = std.crypto.sha256(own)
+      files.push(File { kind, code: own, hash })
+    }
+  }
+  files
+}
+
+fn Town.file_of(t: Town, hash: [u8; 32]) -> Option<Craft> {
+  for file in t.files { if file.hash == hash { return .Some(file.kind) } }
+  .None
+}
+
+/// Finds out what contracts there are, and what they keep, in the archive too.
+fn Town.look_at_contracts(mut t: Town) fails { Problem } {
+  let codes: Vec<[u8; 32]> = []
+  let shops: Vec<Shop> = []
+  let kept: Vec<stellar.xdr.LedgerKey> = []
+  let loans: Vec<Loan> = []
+  let borrowers: Vec<(u64, stellar.xdr.ContractExecutableExternalRef)> = []
+  try {
+    for rows in [t.ledger.pieces.rows.view_of(), t.ledger.archived.rows.view_of()] {
+      for row in rows {
+        if !row.live { continue }
+        // core does not go to version 24 if the damaged entries are not as they were in the public network
+        if row.modified < t.began && t.ledger.version() < 24 { continue }
+        let key = stellar.xdr.LedgerKey.decode(row.value.key)?
+        kept.push(key.clone())
+        if key is .ContractCode(k) { codes.push(k.hash) }
+        if key is .ContractData(k) && k.key is .LedgerKeyContractInstance && k.contract is .Contract(id) {
+          let code: Option<[u8; 32]> = .None
+          if stellar.xdr.LedgerEntryData.decode(row.value.data)? is .ContractData(d) && d.val is .ContractInstance(made) {
+            if made.executable is .Wasm(hash) { code = .Some(hash) }
+            if made.executable is .ExternalRef(from) { borrowers.push((shops.len(), from.clone())) }
+          }
+          let kind = if code is .Some(hash) { t.file_of(hash) } else { Option<Craft>.None }
+          shops.push(Shop { address: k.contract, id, code, kind })
+        }
+        if key is .ContractData(k) && k.key is .ExecutableTag(tag) && k.contract is .Contract(owner) {
+          if stellar.xdr.LedgerEntryData.decode(row.value.data)? is .ContractData(d) && d.val is .Bytes(hash) && hash.len() == 32 {
+            loans.push(Loan { owner, tag: tag.clone(), code: stellar.xdr.load_array32(hash, 0) })
+          }
+        }
+      }
+    }
+  } catch { why => fail unwritable(why) }
+  for (n, from) in borrowers {
+    for loan in loans {
+      if from.executable_owner is .Contract(id) && id == loan.owner && loan.tag == from.tag {
+        shops[n].code = .Some(loan.code)
+        shops[n].kind = t.file_of(loan.code)
+      }
+    }
+  }
+  t.sight.codes = codes
+  t.sight.shops = shops
+  t.sight.loans = loans
+  t.sight.kept = kept
+}
+
+fn Town.shop(mut t: Town, kind: Craft) -> Option<Shop> {
+  let own = [shop.clone() for shop in t.sight.shops if shop.kind == .Some(kind)]
+  if own.is_empty() { .None } else { .Some(own[t.below(own.len())].clone()) }
+}
+
+fn number_of(n: u64) -> stellar.xdr.ScVal { .U32(n.to_u32()) }
+
+fn name_of(text: str) -> stellar.xdr.ScVal { .Symbol(std.bytes.of_str(text)) }
+
+fn amount_of(n: i64) -> stellar.xdr.ScVal { .I128(stellar.xdr.Int128Parts { hi: if n < 0 { -1 } else { 0 }, lo: n.to_u64() }) }
+
+/// Some person, whether they have an account or not, or a contract.
+fn Town.address(mut t: Town) -> stellar.xdr.ScAddress {
+  let roll = t.below(100)
+  if roll < 60 { return .Account(t.resident()) }
+  if roll < 70 || t.sight.shops.is_empty() { return .Account(t.anyone()) }
+  t.sight.shops[t.below(t.sight.shops.len())].address
+}
+
+/// How large something can be that a contract keeps, and all that it tells at once.
+fn Town.room(t: Town) -> (u64, u64) {
+  let .Some(s) = (try t.ledger.all_settings()).ok() else { return (2_000, 200) }
+  (s.entry_size.to_u64(), s.events.tx_max_contract_events_size_bytes.to_u64())
+}
+
+/// How long something is to be paid for, in ledgers.
+fn Town.while_long(mut t: Town) -> u64 {
+  let roll = t.below(100)
+  if roll < 80 { 1 + t.below(150) } else if roll < 96 { 100 + t.below(5_000) } else if roll < 98 { 0 } else { 1_054_079 + t.below(3) }
+}
+
+/// Something that a contract can do for `by`, or for another contract.
+fn Town.visit_worker(mut t: Town, by: stellar.xdr.PublicKey, shop: Shop, depth: u32) -> Visit {
+  let contract = shop.address
+  let kind = t.below(3)
+  let key = t.below(if kind == 2 { 5 } else { 30 })
+  let roll = t.below(100)
+  let (entries, events) = t.room()
+  if roll < 22 {
+    let size = t.below([200u64, 2_000, 20_000, 70_000][if t.chance(65) { 0 } else if t.chance(85) { 1 } else if t.chance(80) { 2 } else { 3 }])
+    // just as much as fits under one number, or a little more
+    if t.chance(8) { size = entries - 72 + 4 * t.below(2) }
+    return Visit { contract, name: "keep", args: [number_of(kind), number_of(key), number_of(size)] }
+  }
+  if roll < 28 { return Visit { contract, name: "drop", args: [number_of(kind), number_of(key)] } }
+  if roll < 33 { return Visit { contract, name: "look", args: [number_of(kind), number_of(key)] } }
+  if roll < 41 {
+    let to = t.while_long()
+    let low = if t.chance(70) { to } else { t.below(to + 2) }
+    return Visit { contract, name: "prolong", args: [number_of(kind), number_of(key), number_of(low), number_of(to)] }
+  }
+  if roll < 46 {
+    let to = t.while_long()
+    let other = t.sight.shops[t.below(t.sight.shops.len())].address
+    return Visit { contract, name: "prolong_contract", args: [.Address(other), number_of(to), number_of(to)] }
+  }
+  if roll < 52 {
+    let (count, size) = if t.chance(80) { (t.below(6), t.below(300)) } else { (1u64, events - 84 + 4 * t.below(2)) }
+    return Visit { contract, name: "tell", args: [number_of(count), number_of(size)] }
+  }
+  if roll < 57 { return Visit { contract, name: "toil", args: [number_of(t.below(if t.chance(90) { 200 } else { 100_000 }))] } }
+  if roll < 60 { return Visit { contract, name: "refuse", args: [number_of(t.below(2))] } }
+  if roll < 62 { return Visit { contract, name: "crash", args: [] } }
+  if roll < 67 { return Visit { contract, name: "chance", args: [number_of(key)] } }
+  if roll < 71 { return Visit { contract, name: "moment", args: [number_of(key)] } }
+  if roll < 80 || depth > 2 {
+    let a: stellar.xdr.ScAddress = .Account(if t.chance(50) { by } else { t.resident() })
+    let b: stellar.xdr.ScAddress = if t.chance(50) { .Account(by) } else { t.address() }
+    return Visit { contract, name: "agree", args: [.Address(a), .Address(b), number_of(key)] }
+  }
+  if roll < 94 {
+    let inner = if t.chance(55) && t.shop(.Worker) is .Some(other) { t.visit_worker(by, other, depth + 1) } else { t.visit_asset(by, .Some(contract)) }
+    let name = if roll < 88 { "pass_on" } else { "pass_on_anyway" }
+    return Visit { contract, name, args: [.Address(inner.contract), name_of(inner.name), .Vec(.Some(inner.args))] }
+  }
+  let hash = if t.sight.codes.is_empty() { shop.id } else { t.sight.codes[t.below(t.sight.codes.len())] }
+  if roll < 98 { return Visit { contract, name: "hire", args: [.Bytes(hash.to_vec()), .Bytes([t.below(256).to_u8() for _ in 0..32])] } }
+  Visit { contract, name: "change", args: [.Bytes(hash.to_vec())] }
+}
+
+/// Something that the contract of an asset can do for `by`, or for a contract that asks for it.
+fn Town.visit_asset(mut t: Town, by: stellar.xdr.PublicKey, asking: Option<stellar.xdr.ScAddress>) -> Visit {
+  let n = t.below(t.assets.len())
+  let asset = t.assets[n]
+  let contract = t.asset_contracts[n]
+  let me: stellar.xdr.ScAddress = asking ?? .Account(by)
+  let from = if t.chance(80) { me } else { t.address() }
+  let to = t.address()
+  let have = if from is .Account(id) { t.holding(id, asset) } else { 100 * COIN }
+  let amount = amount_of(t.amount(have))
+  let giver: stellar.xdr.ScAddress = if issuer_of(asset) is .Some(issuer) && t.chance(90) { .Account(issuer) } else { me }
+  let roll = t.below(100)
+  if roll < 38 {
+    let target: stellar.xdr.ScAddress = if t.ledger.version() >= 23 && t.chance(15) && to is .Account(id) && id is .PublicKeyTypeEd25519(ed25519) {
+      .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: t.below(1000), ed25519 })
+    } else if t.ledger.version() >= 28 && t.chance(15) && to is .Contract(contract_id) {
+      .MuxedContract(stellar.xdr.MuxedContract { id: t.below(1000), contract_id })
+    } else { to }
+    return Visit { contract, name: "transfer", args: [.Address(from), .Address(target), amount] }
+  }
+  if roll < 44 { return Visit { contract, name: "balance", args: [.Address(to)] } }
+  if roll < 58 {
+    let gift = amount_of(t.amount(10_000 * COIN))
+    return Visit { contract, name: "mint", args: [.Address(to), gift] }
+  }
+  if roll < 64 { return Visit { contract, name: "burn", args: [.Address(from), amount] } }
+  if roll < 70 { return Visit { contract, name: "clawback", args: [.Address(to), amount] } }
+  if roll < 78 { return Visit { contract, name: "set_authorized", args: [.Address(to), .Bool(t.chance(70))] } }
+  if roll < 86 {
+    let until = t.ledger.header.ledger_seq.to_u64() + t.while_long()
+    return Visit { contract, name: "approve", args: [.Address(from), .Address(t.address()), amount, number_of(until)] }
+  }
+  if roll < 92 { return Visit { contract, name: "transfer_from", args: [.Address(me), .Address(t.address()), .Address(to), amount] } }
+  if roll < 94 { return Visit { contract, name: "allowance", args: [.Address(from), .Address(to)] } }
+  if roll < 98 && t.ledger.version() >= 26 { return Visit { contract, name: "trust", args: [.Address(from)] } }
+  if roll < 99 { return Visit { contract, name: "authorized", args: [.Address(to)] } }
+  Visit { contract, name: "set_admin", args: [.Address(giver)] }
+}
+
+fn Town.holding(mut t: Town, who: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> i64 {
+  if asset is .Native { return t.balance(who) }
+  let key = stellar.apply.LineKey { owner: who, asset: line_of(asset) }
+  if t.ledger.lines.find(key) is .Some(at) { t.ledger.lines.rows[at].value.balance } else { 100 * COIN }
+}

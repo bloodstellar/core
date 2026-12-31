@@ -1,0 +1,95 @@
+namespace rpc
+
+const PASSPHRASE: str = "Public Global Stellar Network ; September 2015"
+
+// how old the latest ledger may be, in seconds
+const HEALTHY_AGE: i64 = 30
+
+/// The ledgers that a server has, for the answers that write times as text.
+fn put_window(mut out: std.bytes.Bytes, window: Window) {
+  put_number(mut out, "latestLedger", window.latest.sequence.to_u64())
+  put_quoted_number(mut out, "latestLedgerCloseTime", window.latest.close_time)
+  put_number(mut out, "oldestLedger", window.oldest.sequence.to_u64())
+  put_quoted_number(mut out, "oldestLedgerCloseTime", window.oldest.close_time)
+}
+
+fn get_health(window: Window, now: std.time.Timestamp, mut out: std.bytes.Bytes) fails { Refusal } {
+  let age = now.ns - window.latest.close_time.to_i64() * 1_000_000_000
+  if age > HEALTHY_AGE * 1_000_000_000 {
+    let seconds = (age + 500_000_000) / 1_000_000_000
+    // the official server repeats the code in this message
+    let text = "latency (${span_of(seconds)}) since last known ledger closed is too high (>${span_of(HEALTHY_AGE)})"
+    fail Refusal { code: INTERNAL_ERROR, message: "[$INTERNAL_ERROR] $text" }
+  }
+  put_text(mut out, "status", "healthy")
+  put_window(mut out, window)
+  put_number(mut out, "ledgerRetentionWindow", (window.latest.sequence - window.oldest.sequence + 1).to_u64())
+}
+
+/// A time span such as 1h2m3s.
+fn span_of(seconds: i64) -> str {
+  let minutes = seconds / 60
+  let hours = minutes / 60
+  if hours > 0 { return "${hours}h${minutes % 60}m${seconds % 60}s" }
+  if minutes > 0 { return "${minutes}m${seconds % 60}s" }
+  "${seconds}s"
+}
+
+fn get_network(window: Window, mut out: std.bytes.Bytes) {
+  put_text(mut out, "passphrase", PASSPHRASE)
+  put_number(mut out, "protocolVersion", window.protocol.to_u64())
+}
+
+fn get_latest_ledger(mut desk: Desk, window: Window, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let ledger = desk.open(window.latest.sequence)?
+  // the hash comes before the header, and four bytes after it
+  let header = Part { from: ledger.header.from + 32, to: ledger.header.to - 4 }
+  put_hex(mut out, "id", ledger.hash(ledger.header.from))
+  put_number(mut out, "protocolVersion", ledger.protocol.to_u64())
+  put_number(mut out, "sequence", ledger.sequence.to_u64())
+  put_quoted_number(mut out, "closeTime", ledger.close_time)
+  put_base64(mut out, "headerXdr", header.of(ledger.raw))
+  put_base64(mut out, "metadataXdr", ledger.meta())
+}
+
+fn get_ledgers(mut desk: Desk, window: Window, params: std.json.DocNode, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Refusal } {
+  let request = ListRequest.read(params, window)?
+  let oldest = window.oldest.sequence
+  let next = request.start.to_u64()
+  if request.cursor is .Some(text) {
+    let cursor = std.text.parse_u64(text) ?? std.u64.MAX
+    if cursor > std.u32.MAX.to_u64() || text.starts_with("+") {
+      fail Refusal { code: INVALID_PARAMS, message: "cursor ('$text') is not a ledger" }
+    }
+    next = cursor + 1
+    if next < oldest.to_u64() {
+      fail Refusal {
+        code: INVALID_PARAMS,
+        message: "cursor ('$text') must be at or above the oldest ledger: $oldest for this rpc instance",
+      }
+    }
+  }
+  let end = std.num.min(next + request.limit, window.latest.sequence.to_u64() + 1)
+  let budget = Budget {}
+  put_name(mut out, "ledgers")
+  out.push_byte('[')
+  while next < end {
+    let ledger = desk.open(next.to_u32())?
+    let header = ledger.header.of(ledger.raw)
+    if !budget.fits(base64_length(header) + base64_length(ledger.meta())) { break }
+    out.push_byte('{')
+    put_hex(mut out, "hash", ledger.hash(ledger.header.from))
+    put_number(mut out, "sequence", ledger.sequence.to_u64())
+    put_quoted_number(mut out, "ledgerCloseTime", ledger.close_time)
+    put_base64(mut out, "headerXdr", header)
+    put_base64(mut out, "metadataXdr", ledger.meta())
+    close(mut out, "}")
+    next += 1
+  }
+  close(mut out, "]")
+  put_number(mut out, "latestLedger", window.latest.sequence.to_u64())
+  put_number(mut out, "latestLedgerCloseTime", window.latest.close_time)
+  put_number(mut out, "oldestLedger", window.oldest.sequence.to_u64())
+  put_number(mut out, "oldestLedgerCloseTime", window.oldest.close_time)
+  put_text(mut out, "cursor", "${next - 1}")
+}

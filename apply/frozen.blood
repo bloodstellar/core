@@ -1,0 +1,51 @@
+namespace stellar.apply
+
+priv fn Ledger.freezes_account(l: Ledger, id: stellar.xdr.MuxedAccount) -> bool {
+  l.frozen_accounts.contains(account_id(id))
+}
+
+/// If the network has frozen what a contract may use.
+fn Ledger.freezes_key(l: Ledger, key: stellar.xdr.LedgerKey) -> bool {
+  match key {
+    .Account(k) => l.frozen_accounts.contains(k.account_id),
+    .Trustline(k) => l.frozen_lines.contains(LineKey { owner: k.account_id, asset: k.asset }),
+    _ => (try piece_name(key)).ok() is .Some(name) && l.frozen_pieces.contains(name),
+  }
+}
+
+/// If the operation wants something that the network has frozen. Offers of
+/// others are not looked at here, they are passed over when they are found.
+fn Ledger.meets_frozen(l: Ledger, source: stellar.xdr.PublicKey, body: stellar.xdr.OperationBody) -> bool {
+  match body {
+    .CreateAccount(op) => l.frozen_accounts.contains(op.destination),
+    .AccountMerge(into) => l.freezes_account(into),
+    .Payment(op) => {
+      l.freezes_line(source, op.asset) || l.freezes(account_id(op.destination), op.asset)
+    },
+    .PathPaymentStrictReceive(op) => {
+      l.freezes_line(source, op.send_asset) || l.freezes(account_id(op.destination), op.dest_asset)
+    },
+    .PathPaymentStrictSend(op) => {
+      l.freezes_line(source, op.send_asset) || l.freezes(account_id(op.destination), op.dest_asset)
+    },
+    .ManageSellOffer(op) => l.freezes_line(source, op.selling) || l.freezes_line(source, op.buying),
+    .ManageBuyOffer(op) => l.freezes_line(source, op.selling) || l.freezes_line(source, op.buying),
+    .CreatePassiveSellOffer(op) => l.freezes_line(source, op.selling) || l.freezes_line(source, op.buying),
+    .ChangeTrust(op) => match op.line {
+      .CreditAlphanum4(a) => l.freezes_line(source, .CreditAlphanum4(a)),
+      .CreditAlphanum12(a) => l.freezes_line(source, .CreditAlphanum12(a)),
+      .Native | .PoolShare(_) => false,
+    },
+    .AllowTrust(op) => l.freezes_line(op.trustor, issued_by(source, op.asset)),
+    // these two are looked at before anyone asks if the asset is one that can be taken back
+    .SetTrustLineFlags(op) => l.frozen_lines.contains(LineKey { owner: op.trustor, asset: line_asset(op.asset) }),
+    .Clawback(op) => l.frozen_lines.contains(LineKey { owner: account_id(op.from_), asset: line_asset(op.asset) }),
+    .CreateClaimableBalance(op) => l.freezes_line(source, op.asset),
+    .RevokeSponsorship(.LedgerEntry(.Account(key))) => l.frozen_accounts.contains(key.account_id),
+    .RevokeSponsorship(.LedgerEntry(.Trustline(key))) => {
+      l.frozen_lines.contains(LineKey { owner: key.account_id, asset: key.asset })
+    },
+    .RevokeSponsorship(.Signer(op)) => l.frozen_accounts.contains(op.account_id),
+    _ => false,
+  }
+}

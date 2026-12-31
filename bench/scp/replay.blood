@@ -1,0 +1,276 @@
+namespace scp_bench
+
+/// What came out of comparing recordings with the Blood code.
+struct Report {
+  runs: u64
+  steps: u64
+  sets: u64
+  stopped: u64
+  decided: u64
+  // the official code calls a node late here although it is done
+  late_by_mistake: u64
+  differences: u64
+  first: str
+}
+
+fn Report.new() -> Report {
+  Report { runs: 0, steps: 0, sets: 0, stopped: 0, decided: 0, late_by_mistake: 0, differences: 0, first: "" }
+}
+
+fn Report.text(r: Report) -> str {
+  "runs ${r.runs}\nsteps ${r.steps}\nquorum sets ${r.sets}\nstopped ${r.stopped}\ndecided ${r.decided}\nlate by mistake ${r.late_by_mistake}\ndiffering steps ${r.differences}\n${r.first}"
+}
+
+fn Report.note(mut r: Report, what: str) {
+  r.differences += 1
+  if r.differences <= 5 { r.first.push("run ${r.runs} step ${r.steps}: $what\n") }
+}
+
+/// Gives every recorded step to the Blood code and compares what it does and in
+/// which state it ends.
+fn replay(src: [u8], mut report: Report) fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  // empty once the node stopped
+  let running: Vec<stellar.scp.Node> = []
+  let tape = Tape.new()
+  while at < src.len() {
+    match stellar.xdr.read_u32(src, mut at)? {
+      1 => {
+        report.runs += 1
+        tape = Tape.new()
+        running.clear()
+        if start(src, mut at, mut report)? is .Some(node) { running.push(node) }
+      },
+      2 => {
+        let hash = named(stellar.xdr.read_array32(src, mut at)?)
+        if stellar.xdr.read_bool(src, mut at)? {
+          tape.sets.insert(hash, stellar.xdr.ScpQuorumSet.read(src, mut at)?)
+        } else {
+          tape.sets.remove(hash)
+        }
+      },
+      3 => {
+        let about = SlotValue { slot: stellar.xdr.read_u64(src, mut at)?, value: read_value(src, mut at)? }
+        tape.values.insert(about, Answer {
+          nominated: validity(stellar.xdr.read_u32(src, mut at)?)?,
+          balloted: validity(stellar.xdr.read_u32(src, mut at)?)?,
+          repaired: read_optional(src, mut at)?,
+          given_up: read_optional(src, mut at)?,
+          plain: read_optional(src, mut at)?,
+        })
+      },
+      4 => {
+        report.steps += 1
+        let step = Step.read(src, mut at, mut tape)?
+        if !running.is_empty() && !compare(mut running[0], mut tape, step, mut report) { running.clear() }
+      },
+      5 => {
+        report.sets += 1
+        compare_set(src, mut at, mut report)?
+      },
+      _ => fail .Value,
+    }
+  }
+}
+
+fn start(src: [u8], mut at: u64, mut report: Report) -> Option<stellar.scp.Node> fails { stellar.xdr.Error } {
+  let id = stellar.xdr.PublicKey.read(src, mut at)?
+  let validator = stellar.xdr.read_bool(src, mut at)?
+  let given = stellar.xdr.ScpQuorumSet.read(src, mut at)?
+  stellar.xdr.ScpQuorumSet.skip(src, mut at)?
+  let hash = stellar.xdr.read_array32(src, mut at)?
+  let me = stellar.scp.Local.new(id, validator, given) catch {
+    fault => {
+      report.note("the quorum set is refused: $fault")
+      return .None
+    },
+  }
+  if me.set_hash != hash { report.note("the quorum set is another one") }
+  .Some(stellar.scp.Node.new(me))
+}
+
+/// The functions about quorum sets, asked about one of them.
+fn compare_set(src: [u8], mut at: u64, mut report: Report) fails { stellar.xdr.Error } {
+  let set = stellar.xdr.ScpQuorumSet.read(src, mut at)?
+  let node = stellar.xdr.PublicKey.read(src, mut at)?
+  let nodes = read_nodes(src, mut at)?
+  let sane = stellar.xdr.read_bool(src, mut at)?
+  if stellar.scp.is_sane(set, false) != sane { report.note("the set is sane: ${!sane}") }
+  if stellar.scp.is_sane(set, true) != stellar.xdr.read_bool(src, mut at)? { report.note("the set is sane, strictly") }
+  if !sane { return }
+  let choices: Vec<Option<stellar.xdr.PublicKey>> = [.None, .Some(node)]
+  for without in choices {
+    let normal = set.clone()
+    stellar.scp.normalize(mut normal, without)
+    let ours = stellar.scp.hash(normal)?
+    if ours != stellar.scp.hash(stellar.xdr.ScpQuorumSet.read(src, mut at)?)? { report.note("the normal form") }
+  }
+  if stellar.scp.has_slice(set, nodes) != stellar.xdr.read_bool(src, mut at)? { report.note("has_slice") }
+  if stellar.scp.is_blocking(set, nodes) != stellar.xdr.read_bool(src, mut at)? { report.note("is_blocking") }
+  for except in choices {
+    if stellar.scp.closest_blocking(set, nodes, except) != read_nodes(src, mut at)? { report.note("closest_blocking") }
+  }
+  if stellar.scp.weight(node, set) != stellar.xdr.read_u64(src, mut at)? { report.note("weight") }
+}
+
+fn read_nodes(src: [u8], mut at: u64) -> Vec<stellar.xdr.PublicKey> fails { stellar.xdr.Error } {
+  let nodes: Vec<stellar.xdr.PublicKey> = []
+  for _ in 0..stellar.xdr.read_u32(src, mut at)? { nodes.push(stellar.xdr.PublicKey.read(src, mut at)?) }
+  nodes
+}
+
+enum Input {
+  Receive(stellar.xdr.ScpEnvelope)
+  Nominate { value: Vec<u8>, previous: Vec<u8>, timed_out: bool }
+  Bump { value: Vec<u8>, force: bool }
+  RunOut(stellar.scp.Timer)
+  Restore(stellar.xdr.ScpEnvelope)
+  StopNomination
+}
+
+struct Step {
+  slot: u64
+  input: Input
+  result: u32
+  effects: Vec<u8>
+  state: Vec<u8>
+}
+
+fn Step.read(src: [u8], mut at: u64, mut tape: Tape) -> Step fails { stellar.xdr.Error } {
+  let kind = stellar.xdr.read_u32(src, mut at)?
+  let slot = stellar.xdr.read_u64(src, mut at)?
+  let input: Input = match kind {
+    1 => .Receive(stellar.xdr.ScpEnvelope.read(src, mut at)?),
+    2 => .Nominate {
+      value: read_value(src, mut at)?,
+      previous: read_value(src, mut at)?,
+      timed_out: stellar.xdr.read_bool(src, mut at)?,
+    },
+    3 => .Bump { value: read_value(src, mut at)?, force: stellar.xdr.read_bool(src, mut at)? },
+    4 => .RunOut(if stellar.xdr.read_bool(src, mut at)? { .Ballot } else { .Nomination }),
+    5 => .Restore(stellar.xdr.ScpEnvelope.read(src, mut at)?),
+    6 => .StopNomination,
+    _ => fail .Value,
+  }
+  tape.forget()
+  tape.slot = slot
+  for _ in 0..stellar.xdr.read_u32(src, mut at)? { read_answer(src, mut at, mut tape)? }
+  Step {
+    slot,
+    input,
+    result: stellar.xdr.read_u32(src, mut at)?,
+    effects: read_block(src, mut at)?,
+    state: read_block(src, mut at)?,
+  }
+}
+
+fn read_answer(src: [u8], mut at: u64, mut tape: Tape) fails { stellar.xdr.Error } {
+  match stellar.xdr.read_u32(src, mut at)? {
+    1 => {
+      let question = NodeQuestion {
+        priority: stellar.xdr.read_bool(src, mut at)?,
+        round: stellar.xdr.read_u32(src, mut at)?,
+        node: stellar.xdr.PublicKey.read(src, mut at)?,
+      }
+      tape.node_draws.insert(question, stellar.xdr.read_u64(src, mut at)?)
+    },
+    2 => {
+      let question = ValueQuestion { round: stellar.xdr.read_u32(src, mut at)?, value: read_value(src, mut at)? }
+      tape.value_draws.insert(question, stellar.xdr.read_u64(src, mut at)?)
+    },
+    3 => {
+      let node = stellar.xdr.PublicKey.read(src, mut at)?
+      let own = stellar.xdr.read_bool(src, mut at)?
+      let weight = stellar.xdr.read_u64(src, mut at)?
+      if own { tape.own_weight = weight } else { tape.weights.insert(node, weight) }
+    },
+    4 => {
+      let round = stellar.xdr.read_u32(src, mut at)?
+      let ballot = stellar.xdr.read_bool(src, mut at)?
+      let after = stellar.xdr.read_u64(src, mut at)?
+      if ballot { tape.ballot_timeouts.insert(round, after) } else { tape.timeouts.insert(round, after) }
+    },
+    5 => {
+      let candidates: Vec<Vec<u8>> = []
+      for _ in 0..stellar.xdr.read_u32(src, mut at)? { candidates.push(read_value(src, mut at)?) }
+      tape.combined.push((candidates, read_value(src, mut at)?))
+    },
+    6 => { tape.upgrade_rounds = stellar.xdr.read_u32(src, mut at)? },
+    _ => fail .Value,
+  }
+}
+
+fn read_value(src: [u8], mut at: u64) -> Vec<u8> fails { stellar.xdr.Error } {
+  stellar.xdr.read_bytes(src, mut at, stellar.xdr.NO_LIMIT)?
+}
+
+fn read_optional(src: [u8], mut at: u64) -> Option<Vec<u8>> fails { stellar.xdr.Error } {
+  if stellar.xdr.read_bool(src, mut at)? { .Some(read_value(src, mut at)?) } else { .None }
+}
+
+fn read_block(src: [u8], mut at: u64) -> Vec<u8> fails { stellar.xdr.Error } {
+  let len = stellar.xdr.read_u32(src, mut at)?
+  stellar.xdr.take(src, mut at, len.to_u64())?.to_vec()
+}
+
+fn validity(code: u32) -> stellar.scp.Validity fails { stellar.xdr.Error } {
+  match code {
+    0 => .Invalid,
+    1 => .Unchecked,
+    2 => .Incomplete,
+    3 => .Valid,
+    _ => fail .Value,
+  }
+}
+
+/// Tells whether the node can go on after the step.
+fn compare(mut node: stellar.scp.Node, mut tape: Tape, move step: Step, mut report: Report) -> bool {
+  let Step { slot: index, input, result, effects, state } = move step
+  let done = (try act(mut node, mut tape, index, input)).ok() ?? 2
+  if done == 2 { report.stopped += 1 }
+  if done != result {
+    report.note("result $done instead of $result")
+    return false
+  }
+  if tape.effects != effects { report.note("other effects, ${tape.effects.len()} bytes instead of ${effects.len()}") }
+  if done == 2 { return false }
+  let ours = Vec.new<u8>()
+  if node.slot(index) is .Some(slot) {
+    if slot.decision() is .Some(_) { report.decided += 1 }
+    put_state(mut ours, slot, node.me, state, mut report)
+  }
+  if ours != state {
+    let same: u64 = 0
+    while same < ours.len() && same < state.len() && ours[same] == state[same] { same += 1 }
+    report.note("other state from byte $same of ${state.len()}")
+    return false
+  }
+  true
+}
+
+fn act(mut node: stellar.scp.Node, mut tape: Tape, index: u64, move input: Input) -> u32 fails { stellar.scp.Fault } {
+  let worked = match move input {
+    .Receive(envelope) => node.receive(mut tape, envelope)?,
+    .Nominate { value, previous, timed_out } => {
+      let at = node.open(index)
+      node.slots[at].next_round(node.me, mut tape, value, previous, timed_out)?
+    },
+    .Bump { value, force } => {
+      let at = node.open(index)
+      node.slots[at].bump(node.me, mut tape, value, force)?
+    },
+    .RunOut(timer) => {
+      node.run_out(mut tape, index, timer)?
+      true
+    },
+    .Restore(envelope) => {
+      node.restore(mut tape, envelope)?
+      true
+    },
+    .StopNomination => {
+      node.stop_nomination(index)
+      true
+    },
+  }
+  if worked { 1 } else { 0 }
+}

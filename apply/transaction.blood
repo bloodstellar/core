@@ -1,0 +1,712 @@
+namespace stellar.apply
+
+/// Someone who pays for the transaction of someone else.
+pub struct Bump {
+  pub source: stellar.xdr.PublicKey
+  pub fee: i64
+  pub signatures: Vec<stellar.xdr.DecoratedSignature>
+}
+
+/// When a transaction is looked at.
+@derive(Copy)
+struct Moment {
+  /// The number of the ledger that it is for.
+  ledger: u32
+  /// The ledger closes no sooner and no later than this.
+  soonest: u64
+  latest: u64
+  /// If its fee and its sequence number are still there.
+  untouched: bool = false
+}
+
+/// A transaction on its way into the ledger.
+pub struct Tx {
+  pub body: stellar.xdr.Transaction
+  /// What the transaction is known by.
+  pub hash: [u8; 32]
+  /// What its source account signed. Something else than `hash` in a fee bump.
+  pub signed: [u8; 32]
+  pub signatures: Vec<stellar.xdr.DecoratedSignature>
+  pub bump: Option<Bump> = .None
+  /// In the envelope that was in use before version 13.
+  pub ancient: bool = false
+  /// What one operation costs, when the set it came in says so.
+  pub base_fee: Option<i64> = .None
+  /// How many bytes it takes up without whoever pays for it. Only contracts pay
+  /// for that.
+  pub size: u32 = 0
+  /// Contracts of different stages run one after the other.
+  pub stage: u32 = 0
+}
+
+pub fn Tx.of(network: [u8; 32], envelope: stellar.xdr.TransactionEnvelope) -> Tx fails { stellar.xdr.Error } {
+  let hash = stellar.tx.hash(network, envelope)?
+  match envelope {
+    .TxV0(e) => Tx {
+      body: stellar.tx.transaction(envelope),
+      hash,
+      signed: hash,
+      signatures: e.signatures.clone(),
+      ancient: true,
+    },
+    .Tx(e) => Tx { body: e.tx.clone(), hash, signed: hash, signatures: e.signatures.clone(), size: size_of(e)? },
+    .TxFeeBump(e) => {
+      let .Tx(inner) = e.tx.inner_tx
+      Tx {
+        body: inner.tx.clone(),
+        hash,
+        signed: stellar.tx.hash(network, .Tx(inner.clone()))?,
+        signatures: inner.signatures.clone(),
+        size: size_of(inner)?,
+        bump: .Some(Bump { source: account_id(e.tx.fee_source), fee: e.tx.fee, signatures: e.signatures.clone() }),
+      }
+    },
+  }
+}
+
+priv fn size_of(e: stellar.xdr.TransactionV1Envelope) -> u32 fails { stellar.xdr.Error } {
+  if e.tx.ext is .V0 { return 0 }
+  let bytes: Vec<u8> = []
+  stellar.xdr.TransactionEnvelope.write(.Tx(e.clone()), mut bytes)?
+  bytes.len().to_u32()
+}
+
+pub fn Tx.source(tx: Tx) -> stellar.xdr.PublicKey { account_id(tx.body.source_account) }
+
+pub fn Tx.payer(tx: Tx) -> stellar.xdr.PublicKey { if tx.bump is .Some(bump) { bump.source } else { tx.source() } }
+
+/// If the transaction runs a contract. Such a one has no other operations.
+pub fn Tx.runs_contract(tx: Tx) -> bool { !tx.body.operations.is_empty() && is_contract(tx.body.operations[0].body) }
+
+pub fn is_contract(body: stellar.xdr.OperationBody) -> bool {
+  body is .InvokeHostFunction(_) || body is .ExtendFootprintTtl(_) || body is .RestoreFootprint(_)
+}
+
+/// The part of the fee that is set aside for what a contract uses.
+pub fn Tx.resource_fee(tx: Tx) -> i64 {
+  if tx.runs_contract() && tx.body.ext is .V1(data) { data.resource_fee } else { 0 }
+}
+
+/// What the operation runs for.
+fn Tx.call(tx: Tx, index: u64) -> Call {
+  let source = tx.source()
+  Call {
+    source: if tx.body.operations[index].source_account is .Some(own) { account_id(own) } else { source },
+    tx_source: source,
+    sequence: tx.body.seq_num,
+    index: index.to_u32(),
+  }
+}
+
+/// What a transaction pays at most for `count` operations, given what it
+/// offers.
+priv fn Tx.fee_of(tx: Tx, offered: i64, count: u64, version: u32) -> i64 {
+  let .Some(base) = tx.base_fee else { return offered }
+  if version < 11 { return offered }
+  let resources = tx.resource_fee()
+  let asked = base.saturating_mul(std.num.max(count, 1).to_i64())
+  resources.saturating_add(std.num.min(offered - resources, asked))
+}
+
+/// The fee that the transaction has to pay.
+pub fn Tx.fee(tx: Tx, version: u32) -> i64 {
+  let count = tx.body.operations.len()
+  match tx.bump {
+    .Some(bump) => tx.fee_of(bump.fee, count + 1, version),
+    .None => tx.fee_of(tx.body.fee.to_i64(), count, version),
+  }
+}
+
+/// Takes the fee, before any transaction of the ledger runs. Until version 9
+/// the sequence number was used up here too.
+pub fn Ledger.take_fee(mut l: Ledger, tx: Tx) -> i64 fails { Error } {
+  let .Some(at) = l.open_account(tx.payer()) else { fail .Broken("nobody can pay for a transaction") }
+  let fee = std.num.min(tx.fee(l.version()), l.accounts.rows[at].value.balance)
+  if fee > 0 {
+    l.accounts.rows[at].value.balance -= fee
+    l.header.fee_pool += fee
+  }
+  if l.version() < 10 {
+    if l.accounts.rows[at].value.sequence + 1 != tx.body.seq_num { fail .Broken("a transaction is out of turn") }
+    l.accounts.rows[at].value.sequence = tx.body.seq_num
+  }
+  fee
+}
+
+/// Writes down how high the sequence numbers of a ledger go, if one of its
+/// transactions merges an account.
+pub fn Ledger.note_highest(mut l: Ledger, order: Vec<Tx>) {
+  l.highest_sequence = Map.new()
+  if l.version() < 19 { return }
+  let merges = order.any({ tx => tx.body.operations.any({ op => op.body is .AccountMerge(_) }) })
+  if !merges { return }
+  for tx in order {
+    let sequence = tx.body.seq_num
+    let _ = l.highest_sequence.update_or_insert(tx.source(), { => sequence }, { n => n = std.num.max(n, sequence) })
+  }
+}
+
+/// What a transaction is answered with, in the form that it has inside of a
+/// fee bump too.
+pub fn Tx.answer(
+  tx: Tx,
+  move verdict: stellar.xdr.InnerTransactionResultResult,
+  fee: i64,
+  version: u32,
+) -> stellar.xdr.TransactionResult {
+  let inner = if version < 25 { tx.fee_of(tx.body.fee.to_i64(), tx.body.operations.len(), version) } else { 0 }
+  let good = verdict is .TxSuccess(_)
+  tx.wrapped(verdict, fee, inner, good)
+}
+
+fn Tx.wrapped(
+  tx: Tx,
+  move verdict: stellar.xdr.InnerTransactionResultResult,
+  fee: i64,
+  inner: i64,
+  good: bool,
+) -> stellar.xdr.TransactionResult {
+  if tx.bump is .None { return stellar.xdr.TransactionResult { fee_charged: fee, result: plain(verdict), ext: .V0 } }
+  let pair = stellar.xdr.InnerTransactionResultPair {
+    transaction_hash: tx.signed,
+    result: stellar.xdr.InnerTransactionResult { fee_charged: inner, result: verdict, ext: .V0 },
+  }
+  stellar.xdr.TransactionResult {
+    fee_charged: fee,
+    result: if good { .TxFeeBumpInnerSuccess(pair) } else { .TxFeeBumpInnerFailed(pair) },
+    ext: .V0,
+  }
+}
+
+fn plain(move verdict: stellar.xdr.InnerTransactionResultResult) -> stellar.xdr.TransactionResultResult {
+  match move verdict {
+    .TxSuccess(results) => .TxSuccess(results),
+    .TxFailed(results) => .TxFailed(results),
+    .TxTooEarly => .TxTooEarly,
+    .TxTooLate => .TxTooLate,
+    .TxMissingOperation => .TxMissingOperation,
+    .TxBadSeq => .TxBadSeq,
+    .TxBadAuth => .TxBadAuth,
+    .TxInsufficientBalance => .TxInsufficientBalance,
+    .TxNoAccount => .TxNoAccount,
+    .TxInsufficientFee => .TxInsufficientFee,
+    .TxBadAuthExtra => .TxBadAuthExtra,
+    .TxInternalError => .TxInternalError,
+    .TxNotSupported => .TxNotSupported,
+    .TxBadSponsorship => .TxBadSponsorship,
+    .TxBadMinSeqAgeOrGap => .TxBadMinSeqAgeOrGap,
+    .TxMalformed => .TxMalformed,
+    .TxSorobanInvalid => .TxSorobanInvalid,
+    .TxFrozenKeyAccessed => .TxFrozenKeyAccessed,
+  }
+}
+
+/// What the parts of a transaction changed.
+pub struct Effects {
+  /// Nothing is written down unless someone wants to know.
+  pub wanted: bool
+  /// Its fee, and what that did before any transaction of the ledger ran.
+  pub paid: i64 = 0
+  pub fee: Vec<stellar.xdr.LedgerEntryChange> = []
+  pub before: Vec<stellar.xdr.LedgerEntryChange> = []
+  pub operations: Vec<Vec<stellar.xdr.LedgerEntryChange>> = []
+  pub after: Vec<stellar.xdr.LedgerEntryChange> = []
+  /// What a contract got back of its fee after all contracts of the ledger, since version 23.
+  pub refund: Vec<stellar.xdr.LedgerEntryChange> = []
+  /// What a contract gave back and what it said, in their wire form.
+  pub value: Option<Vec<u8>> = .None
+  pub events: Vec<Vec<u8>> = []
+  /// What a contract was charged for.
+  pub charged: Option<stellar.xdr.SorobanTransactionMetaExtV1> = .None
+  /// How much work a contract was, as the host counts it, even if it failed.
+  pub instructions: u64 = 0
+  pub memory: u64 = 0
+  // what came back because it is paid for again, as it was at that moment
+  returned: Vec<stellar.xdr.LedgerEntry> = []
+}
+
+/// How far a transaction came before its operations.
+pub enum Prepared {
+  Ready(Signatures)
+  Refused(stellar.xdr.InnerTransactionResultResult)
+}
+
+/// What a transaction has used up by the time it is refused.
+@derive(Copy, Eq, Ord)
+priv enum Stage {
+  Nothing
+  Sequence
+  Signatures
+}
+
+priv struct Refusal {
+  stage: Stage
+  why: stellar.xdr.InnerTransactionResultResult
+}
+
+/// Runs a transaction whose fee is paid and that has no contract.
+pub fn Ledger.apply(
+  mut l: Ledger,
+  tx: Tx,
+  fee: i64,
+  mut effects: Effects,
+) -> stellar.xdr.TransactionResult fails { Error } {
+  let verdict = match move l.prepare(tx, .None, mut effects)? {
+    .Ready(signatures) => l.run_all(tx, signatures, mut effects)?,
+    .Refused(why) => why,
+  }
+  // what was undone never happened
+  if !(verdict is .TxSuccess(_)) { effects.operations = [] }
+  tx.answer(verdict, fee, l.version())
+}
+
+/// Everything that comes before the operations: whether the transaction may run
+/// at all, its sequence number and its signatures. What a contract asks for is
+/// only looked at if there are terms for it.
+pub fn Ledger.prepare(
+  mut l: Ledger,
+  tx: Tx,
+  terms: Option<Terms>,
+  mut effects: Effects,
+) -> Prepared fails { Error } {
+  let version = l.version()
+  l.look_at_payer(tx, mut effects)?
+  l.stale = .None
+  l.promises = []
+  let signatures = Signatures.new(version, tx.signed, tx.signatures.clone())
+  let level = l.enter()
+  let refusal = l.check(tx, terms, l.moment(), mut signatures)?
+  let sequence_used = if refusal is .Some(r) { r.stage >= .Sequence } else { true }
+  if sequence_used && version >= 10 && l.open_account(tx.source()) is .Some(at) {
+    l.accounts.rows[at].value.sequence = tx.body.seq_num
+    l.note_sequence_use(at)
+  }
+  let verdict = l.check_operations(tx, refusal, mut signatures)?
+  if effects.wanted { effects.before.append_move(l.changes()?) }
+  l.leave(level)
+  if verdict is .Some(why) { .Refused(why.clone()) } else { .Ready(signatures) }
+}
+
+/// Takes the hash of the transaction from the signers of the one who pays for that of another.
+priv fn Ledger.look_at_payer(mut l: Ledger, tx: Tx, mut effects: Effects) fails { Error } {
+  let .Some(bump) = tx.bump else { return }
+  let level = l.enter()
+  let _ = l.open_account(bump.source)
+  l.drop_one_time_signer(bump.source, tx.hash)?
+  if effects.wanted { effects.before.append_move(l.changes()?) }
+  l.leave(level)
+}
+
+/// If the transaction names an account that several people share.
+priv fn Tx.is_muxed(tx: Tx) -> bool {
+  tx.body.source_account is .MuxedEd25519(_) || tx.body.operations.any({ op =>
+    let other: Option<stellar.xdr.MuxedAccount> = match op.body {
+      .Payment(p) => .Some(p.destination),
+      .PathPaymentStrictReceive(p) => .Some(p.destination),
+      .PathPaymentStrictSend(p) => .Some(p.destination),
+      .AccountMerge(into) => .Some(into),
+      .Clawback(c) => .Some(c.from_),
+      _ => .None,
+    }
+    (op.source_account is .Some(own) && own is .MuxedEd25519(_)) || (other is .Some(id) && id is .MuxedEd25519(_))
+  })
+}
+
+/// If the form of the transaction is one that this version knows.
+priv fn Tx.bad_form(tx: Tx, version: u32) -> Option<stellar.xdr.InnerTransactionResultResult> {
+  if tx.ancient != (version < 13) || (version < 13 && tx.is_muxed()) { return .Some(.TxNotSupported) }
+  if tx.body.cond is .V2(cond) {
+    if version < 19 { return .Some(.TxNotSupported) }
+    let extra = cond.extra_signers
+    if extra.len() == 2 && extra[0] == extra[1] { return .Some(.TxMalformed) }
+    for signer in extra {
+      if signer is .Ed25519SignedPayload(p) && p.payload.is_empty() { return .Some(.TxMalformed) }
+    }
+  }
+  if tx.body.operations.is_empty() { return .Some(.TxMissingOperation) }
+  let contract = tx.runs_contract()
+  for op in tx.body.operations {
+    if is_contract(op.body) != contract { return .Some(.TxMalformed) }
+  }
+  if contract {
+    if tx.body.operations.len() != 1 || version < 20 { return .Some(.TxMalformed) }
+    if version >= 25 && tx.hides_receiver() { return .Some(.TxSorobanInvalid) }
+  } else if version >= 21 && !(tx.body.ext is .V0) {
+    return .Some(.TxMalformed)
+  }
+  .None
+}
+
+/// A contract cannot see memos and muxed accounts, so a call may not have them.
+fn Tx.hides_receiver(tx: Tx) -> bool {
+  let op = tx.body.operations[0]
+  if !(op.body is .InvokeHostFunction(_)) { return false }
+  let muxed = op.source_account is .Some(own) && own is .MuxedEd25519(_)
+  !(tx.body.memo is .None) || tx.body.source_account is .MuxedEd25519(_) || muxed
+}
+
+/// The moment in which the transactions of a ledger run.
+priv fn Ledger.moment(l: Ledger) -> Moment {
+  let time = l.header.scp_value.close_time
+  Moment { ledger: l.header.ledger_seq, soonest: time, latest: time }
+}
+
+/// If the ledger closes in the time that the transaction allows.
+priv fn Tx.bad_time(tx: Tx, when: Moment) -> Option<stellar.xdr.InnerTransactionResultResult> {
+  let (times, ledgers) = match tx.body.cond {
+    .None => return .None,
+    .Time(times) => (Option.Some(times), Option<stellar.xdr.LedgerBounds>.None),
+    .V2(cond) => (cond.time_bounds, cond.ledger_bounds),
+  }
+  if times is .Some(t) && t.min_time > when.soonest { return .Some(.TxTooEarly) }
+  if ledgers is .Some(b) && b.min_ledger > when.ledger { return .Some(.TxTooEarly) }
+  if times is .Some(t) && t.max_time != 0 && t.max_time < when.latest { return .Some(.TxTooLate) }
+  if ledgers is .Some(b) && b.max_ledger != 0 && b.max_ledger <= when.ledger { return .Some(.TxTooLate) }
+  .None
+}
+
+fn Ledger.check(
+  mut l: Ledger,
+  tx: Tx,
+  terms: Option<Terms>,
+  when: Moment,
+  mut signatures: Signatures,
+) -> Option<Refusal> fails { Error } {
+  let version = l.version()
+  if tx.bad_form(version) is .Some(why) { return refuse(.Nothing, why) }
+  if tx.runs_contract() && terms is .Some(own) && !tx.keeps_terms(own, version)? {
+    return refuse(.Nothing, .TxSorobanInvalid)
+  }
+  if tx.bad_time(when) is .Some(why) { return refuse(.Nothing, why) }
+  let offered = tx.body.fee.to_i64() - tx.resource_fee()
+  let least = l.header.base_fee.to_i64() * tx.body.operations.len().to_i64()
+  let poor = if tx.bump is .None { offered < least } else { version < 23 && offered < 0 }
+  if poor { return refuse(.Nothing, .TxInsufficientFee) }
+  let source = tx.source()
+  let .Some(at) = l.accounts.find(source) else { return refuse(.Nothing, .TxNoAccount) }
+  if version < 8 { l.stale = .Some(l.accounts.rows[at].value.clone()) }
+  if l.is_frozen(tx) { return refuse(.Nothing, .TxFrozenKeyAccessed) }
+  let account = l.accounts.rows[at].value
+  if (version >= 10 || when.untouched) && bad_sequence(account, tx, l.first_sequence()) {
+    return refuse(.Nothing, .TxBadSeq)
+  }
+  if version >= 19 && too_soon(account, tx, when) { return refuse(.Sequence, .TxBadMinSeqAgeOrGap) }
+  let signed = signatures.weigh(account.all_signers(), account.thresholds[LOW].to_i32()) &&
+    signatures.has_extra(tx.body.cond)
+  if !signed { return refuse(.Sequence, .TxBadAuth) }
+  // in a ledger the fee is already paid, but at first it had to be there twice
+  let needed = if version < 9 || when.untouched { tx.body.fee.to_i64() } else { 0 }
+  let spendable = l.spendable(account) catch { _ => fail .Broken("an account has an impossible reserve") }
+  if tx.bump is .None && spendable < needed { return refuse(.Signatures, .TxInsufficientBalance) }
+  .None
+}
+
+priv fn refuse(stage: Stage, why: stellar.xdr.InnerTransactionResultResult) -> Option<Refusal> {
+  .Some(Refusal { stage, why: why.clone() })
+}
+
+priv fn bad_sequence(account: Account, tx: Tx, first: i64) -> bool {
+  let next = tx.body.seq_num
+  if next == first { return true }
+  if tx.body.cond is .V2(cond) && cond.min_seq_num is .Some(least) {
+    return account.sequence < least || account.sequence >= next
+  }
+  account.sequence == std.i64.MAX || account.sequence + 1 != next
+}
+
+/// If the sequence number of the account moved too short a while ago.
+priv fn too_soon(account: Account, tx: Tx, when: Moment) -> bool {
+  let age: u64 = 0
+  let gap: u32 = 0
+  if tx.body.cond is .V2(cond) {
+    age = cond.min_seq_age
+    gap = cond.min_seq_ledger_gap
+  }
+  age > when.soonest || when.soonest - age < account.sequence_time || gap > when.ledger ||
+    when.ledger - gap < account.sequence_ledger
+}
+
+/// If everyone else signed whom the transaction itself asks for.
+priv fn Signatures.has_extra(mut s: Signatures, cond: stellar.xdr.Preconditions) -> bool {
+  let .V2(v2) = cond else { return true }
+  if v2.extra_signers.is_empty() { return true }
+  let signers = [stellar.xdr.Signer { key: key.clone(), weight: 1 } for key in v2.extra_signers]
+  s.weigh(signers, signers.len().to_i32())
+}
+
+priv fn Ledger.is_frozen(l: Ledger, tx: Tx) -> bool {
+  if l.frozen_accounts.is_empty() && l.frozen_lines.is_empty() && l.frozen_pieces.is_empty() { return false }
+  if l.unfrozen.contains(Name { hash: tx.hash }) { return false }
+  if l.frozen_accounts.contains(tx.source()) { return true }
+  if tx.runs_contract() && tx.body.ext is .V1(data) {
+    let footprint = data.resources.footprint
+    let all_free = footprint.read_only.all({ key => !l.freezes_key(key) }) &&
+      footprint.read_write.all({ key => !l.freezes_key(key) })
+    if !all_free { return true }
+  }
+  for index in 0..tx.body.operations.len() {
+    let source = tx.call(index).source
+    if l.frozen_accounts.contains(source) || l.meets_frozen(source, tx.body.operations[index].body) { return true }
+  }
+  false
+}
+
+/// Looks at the signatures of all operations before the first one runs, which
+/// started with version 10. Gives what the transaction is refused with, if it
+/// is.
+priv fn Ledger.check_operations(
+  mut l: Ledger,
+  tx: Tx,
+  refusal: Option<Refusal>,
+  mut signatures: Signatures,
+) -> Option<stellar.xdr.InnerTransactionResultResult> fails { Error } {
+  let version = l.version()
+  if refusal is .Some(r) {
+    if version >= 13 || (version >= 10 && r.stage == .Signatures) { l.drop_one_time_signers(tx)? }
+    return .Some(r.why.clone())
+  }
+  if version < 10 { return .None }
+  let verdict = l.weigh_operations(tx, mut signatures)
+  l.drop_one_time_signers(tx)?
+  verdict
+}
+
+/// Says what is wrong with the signatures of the operations.
+priv fn Ledger.weigh_operations(
+  mut l: Ledger,
+  tx: Tx,
+  mut signatures: Signatures,
+) -> Option<stellar.xdr.InnerTransactionResultResult> {
+  let results: Vec<stellar.xdr.OperationResult> = []
+  let good = true
+  for index in 0..tx.body.operations.len() {
+    if l.unsigned(tx, index, mut signatures) is .Some(why) {
+      good = false
+      results.push(why.clone())
+    } else {
+      results.push(no_result(tx.body.operations[index].body))
+    }
+  }
+  if !good { return .Some(.TxFailed(results)) }
+  if !signatures.all_used() { return .Some(.TxBadAuthExtra) }
+  .None
+}
+
+/// What an operation is answered with if not enough of those signed who have to.
+fn Ledger.unsigned(mut l: Ledger, tx: Tx, index: u64, mut signatures: Signatures) -> Option<stellar.xdr.OperationResult> {
+  let op = tx.body.operations[index]
+  let source = tx.call(index).source
+  let signed = match l.accounts.find(source) {
+    .Some(at) => {
+      let account = l.accounts.rows[at].value
+      signatures.weigh(account.all_signers(), account.thresholds[threshold(op.body)].to_i32())
+    },
+    .None => {
+      if op.source_account is .None { return .Some(.OpNoAccount) }
+      // the account may be made by an operation that comes first
+      signatures.weigh([stellar.xdr.Signer { key: own_key(source), weight: 1 }], 0)
+    },
+  }
+  if signed { .None } else { .Some(.OpBadAuth) }
+}
+
+/// Looks at a contract while none of its ledger has changed anything yet. Gives
+/// what it is refused with, if it is.
+pub fn Ledger.inspect(
+  mut l: Ledger,
+  tx: Tx,
+  terms: Option<Terms>,
+) -> Option<stellar.xdr.InnerTransactionResultResult> fails { Error } {
+  let signatures = Signatures.new(l.version(), tx.signed, tx.signatures.clone())
+  if l.check(tx, terms, l.moment(), mut signatures)? is .Some(refusal) { return .Some(refusal.why.clone()) }
+  if l.weigh_operations(tx, mut signatures) is .Some(why) { return .Some(why) }
+  l.unfit(tx, terms)
+}
+
+/// If the operation of a contract cannot even start.
+fn Ledger.unfit(l: Ledger, tx: Tx, terms: Option<Terms>) -> Option<stellar.xdr.InnerTransactionResultResult> {
+  if !l.accounts.has(tx.call(0).source) { return .Some(.TxFailed([.OpNoAccount])) }
+  if terms is .Some(own) && !tx.fits(own) { return .Some(.TxFailed([malformed(tx.body.operations[0].body)])) }
+  .None
+}
+
+/// Writes down that a contract had its turn, once all of its ledger were looked
+/// at.
+pub fn Ledger.use_turn(
+  mut l: Ledger,
+  tx: Tx,
+  refusal: Option<stellar.xdr.InnerTransactionResultResult>,
+  mut effects: Effects,
+) fails { Error } {
+  l.look_at_payer(tx, mut effects)?
+  let level = l.enter()
+  let out_of_turn = refusal is .Some(.TxBadSeq) || refusal is .Some(.TxNoAccount)
+  if !out_of_turn && l.open_account(tx.source()) is .Some(at) {
+    l.accounts.rows[at].value.sequence = tx.body.seq_num
+    l.note_sequence_use(at)
+  }
+  l.drop_one_time_signers(tx)?
+  if effects.wanted { effects.before.append_move(l.changes()?) }
+  l.leave(level)
+}
+
+/// Takes the hash of the transaction from the signers of every account it runs
+/// for. It can only be used once.
+priv fn Ledger.drop_one_time_signers(mut l: Ledger, tx: Tx) fails { Error } {
+  // version 7 forgot to
+  if l.version() == 7 { return }
+  let source = tx.source()
+  l.drop_one_time_signer(source, tx.signed)?
+  let done: Vec<stellar.xdr.PublicKey> = [source]
+  for index in 0..tx.body.operations.len() {
+    let other = tx.call(index).source
+    if done.contains(other) { continue }
+    l.drop_one_time_signer(other, tx.signed)?
+    done.push(other)
+  }
+}
+
+priv fn Ledger.drop_one_time_signer(mut l: Ledger, id: stellar.xdr.PublicKey, hash: [u8; 32]) fails { Error } {
+  let .Some(at) = l.accounts.find(id) else { return }
+  let (slot, found) = l.accounts.rows[at].value.signer_slot(.PreAuthTx(hash))
+  if !found { return }
+  let _ = l.open_account(id)
+  l.remove_signer(at, slot) catch { _ => fail .Broken("a signer that can be used once cannot be removed") }
+}
+
+/// Runs all operations. They count only if every one of them went through.
+priv fn Ledger.run_all(
+  mut l: Ledger,
+  tx: Tx,
+  move signatures: Signatures,
+  mut effects: Effects,
+) -> stellar.xdr.InnerTransactionResultResult fails { Error } {
+  let version = l.version()
+  let whole = l.enter()
+  let results: Vec<stellar.xdr.OperationResult> = []
+  let good = true
+  for index in 0..tx.body.operations.len() {
+    let (result, went_through) = l.run(tx.call(index), tx.body.operations[index].body, mut signatures, mut effects) catch {
+      Error.Broken(_) => {
+        l.undo(whole)
+        return .TxInternalError
+      },
+    }
+    if !went_through { good = false }
+    results.push(result)
+  }
+  let left_over = !l.promises.is_empty()
+  if !good {
+    l.undo(whole)
+    return .TxFailed(results)
+  }
+  if version < 10 {
+    if !signatures.all_used() {
+      l.undo(whole)
+      return .TxBadAuthExtra
+    }
+    let level = l.enter()
+    l.drop_one_time_signers(tx)?
+    if effects.wanted { effects.after = l.changes()? }
+    l.leave(level)
+  } else if version >= 14 && left_over {
+    l.undo(whole)
+    return .TxBadSponsorship
+  }
+  l.leave(whole)
+  .TxSuccess(results)
+}
+
+/// What an operation is answered with when it never came to run, because others
+/// of its transaction were not signed.
+fn no_result(body: stellar.xdr.OperationBody) -> stellar.xdr.OperationResult {
+  let nobody: stellar.xdr.PublicKey = .PublicKeyTypeEd25519([0; 32])
+  let last = stellar.xdr.SimplePaymentResult { destination: nobody, asset: .Native, amount: 0 }
+  .OpInner(match body {
+    .CreateAccount(_) => .CreateAccount(.Success),
+    .Payment(_) => .Payment(.Success),
+    .PathPaymentStrictReceive(_) => .PathPaymentStrictReceive(
+      .Success(stellar.xdr.PathPaymentStrictReceiveResultSuccess { offers: [], last }),
+    ),
+    .PathPaymentStrictSend(_) => .PathPaymentStrictSend(
+      .Success(stellar.xdr.PathPaymentStrictSendResultSuccess { offers: [], last }),
+    ),
+    .ManageSellOffer(_) | .CreatePassiveSellOffer(_) => .ManageSellOffer(.Success(no_offer(nobody))),
+    .ManageBuyOffer(_) => .ManageBuyOffer(.Success(no_offer(nobody))),
+    .SetOptions(_) => .SetOptions(.Success),
+    .ChangeTrust(_) => .ChangeTrust(.Success),
+    .AllowTrust(_) => .AllowTrust(.Success),
+    .AccountMerge(_) => .AccountMerge(.Success(0)),
+    .Inflation => .Inflation(.Success([])),
+    .ManageData(_) => .ManageData(.Success),
+    .BumpSequence(_) => .BumpSequence(.Success),
+    .CreateClaimableBalance(_) => .CreateClaimableBalance(.Success(.ClaimableBalanceIdTypeV0([0; 32]))),
+    .ClaimClaimableBalance(_) => .ClaimClaimableBalance(.Success),
+    .BeginSponsoringFutureReserves(_) => .BeginSponsoringFutureReserves(.Success),
+    .EndSponsoringFutureReserves => .EndSponsoringFutureReserves(.Success),
+    .RevokeSponsorship(_) => .RevokeSponsorship(.Success),
+    .Clawback(_) => .Clawback(.Success),
+    .ClawbackClaimableBalance(_) => .ClawbackClaimableBalance(.Success),
+    .SetTrustLineFlags(_) => .SetTrustLineFlags(.Success),
+    .LiquidityPoolDeposit(_) => .LiquidityPoolDeposit(.Success),
+    .LiquidityPoolWithdraw(_) => .LiquidityPoolWithdraw(.Success),
+    .InvokeHostFunction(_) => .InvokeHostFunction(.Success([0; 32])),
+    .ExtendFootprintTtl(_) => .ExtendFootprintTtl(.Success),
+    .RestoreFootprint(_) => .RestoreFootprint(.Success),
+  })
+}
+
+priv fn no_offer(seller: stellar.xdr.PublicKey) -> stellar.xdr.ManageOfferSuccessResult {
+  stellar.xdr.ManageOfferSuccessResult {
+    offers_claimed: [],
+    offer: .Created(stellar.xdr.OfferEntry {
+      seller_id: seller,
+      offer_id: 0,
+      selling: .Native,
+      buying: .Native,
+      amount: 0,
+      price: stellar.xdr.Price { n: 0, d: 0 },
+      flags: 0,
+      ext: .V0,
+    }),
+  }
+}
+
+/// Gives back what a contract did not use of the fee it had set aside.
+pub fn Ledger.give_back(
+  mut l: Ledger,
+  tx: Tx,
+  amount: i64,
+  mut result: stellar.xdr.TransactionResult,
+) fails { Error } {
+  if amount == 0 { return }
+  let level = l.enter()
+  let given = if l.open_account(tx.payer()) is .Some(at) {
+    l.move_balance(.Native(at), amount) catch { stop => fail stop.why() }
+  } else {
+    false
+  }
+  if !given {
+    l.undo(level)
+    return
+  }
+  l.leave(level)
+  l.header.fee_pool -= amount
+  let version = l.version()
+  // version 20 did not write it down in a fee bump
+  if tx.bump is .Some(_) && version == 20 { return }
+  result.fee_charged -= amount
+  if tx.bump is .Some(_) && version < 25 {
+    result.result = match result.result {
+      .TxFeeBumpInnerSuccess(pair) => .TxFeeBumpInnerSuccess(cheaper(pair, amount)),
+      .TxFeeBumpInnerFailed(pair) => .TxFeeBumpInnerFailed(cheaper(pair, amount)),
+      other => other.clone(),
+    }
+  }
+}
+
+priv fn cheaper(pair: stellar.xdr.InnerTransactionResultPair, amount: i64) -> stellar.xdr.InnerTransactionResultPair {
+  let result = pair.result.clone()
+  result.fee_charged -= amount
+  stellar.xdr.InnerTransactionResultPair { transaction_hash: pair.transaction_hash, result }
+}

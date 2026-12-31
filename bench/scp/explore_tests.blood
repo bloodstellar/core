@@ -1,0 +1,39 @@
+namespace scp_bench
+
+fn plan_of(name: str, move sets: Vec<stellar.xdr.ScpQuorumSet>) -> Plan {
+  Plan { name: name.clone(), sets, liar: false, values: [b"x".to_vec(), b"y".to_vec()], rounds: 1, restarts: 0, forgets: false }
+}
+
+// A plan is explored over every order of every message and timer. The protocol
+// must never disagree, never invent a value, never go backwards and never stop;
+// and from every state reached, the nodes must still reach one decision once all
+// messages arrive. The heavier plans (more nodes, restarts, rounds) run from
+// bench/scp/verify.sh, which also replays their traces against stellar-core.
+fn holds(move plan: Plan) {
+  let e = try { Explorer.new(move plan)? } catch { fault => { assert false; return } }
+  let verdict = e.run(40_000_000)
+  assert verdict.broken is .None
+  assert verdict.at == e.moments.len()
+  let calm = e.run_to_ends()
+  assert calm.broken is .None
+}
+
+test "three nodes, two of three, one round" {
+  holds(plan_of("small", [among(2, [0, 1, 2]), among(2, [0, 1, 2]), among(2, [0, 1, 2])]))
+}
+
+test "two nodes, both needed, two rounds" {
+  let plan = plan_of("two2", [among(2, [0, 1]), among(2, [0, 1])])
+  plan.rounds = 2
+  holds(move plan)
+}
+
+// The checker has teeth: a liar in a set that is not fault tolerant drives an
+// honest node to stop, exactly as the official code does on the same messages.
+test "a liar in a set that is not fault tolerant stops a node" {
+  let plan = plan_of("liar2", [among(2, [0, 1, LIAR]), among(2, [0, 1, LIAR])])
+  plan.liar = true
+  let e = try { Explorer.new(move plan)? } catch { fault => { assert false; return } }
+  let verdict = e.run(3_000_000)
+  assert verdict.broken is .Some(.Stopped(.Contradiction))
+}

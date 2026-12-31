@@ -1,0 +1,229 @@
+namespace stellar.buckets
+
+const META: i32 = -1
+pub const LIVE: i32 = 0
+const GONE: i32 = 1
+pub const INIT: i32 = 2
+
+/// The first version that tells new entries from changed ones, and in which a
+/// bucket names its version.
+const SAYS_VERSION: u32 = 11
+/// The first version that merges a bucket without looking at the younger ones.
+const NO_SHADOWS: u32 = 12
+/// The first version with a second list, for entries that nobody paid for.
+const TWO_LISTS: u32 = 23
+const LAST_PART: u32 = 0x8000_0000
+
+pub enum Error {
+  Wire(stellar.xdr.Error)
+  /// Two buckets cannot belong to the same list.
+  Broken(str)
+}
+
+/// What a stretch of ledgers did to the entries, sorted by entry and hashed.
+pub struct Bucket {
+  /// Every entry behind its length.
+  pub bytes: Vec<u8>
+  pub hash: [u8; 32]
+  pub meta: stellar.xdr.BucketMetadata
+}
+
+/// What one ledger did to the entries.
+pub struct Batch {
+  pub made: Vec<stellar.xdr.LedgerEntry> = []
+  pub changed: Vec<stellar.xdr.LedgerEntry> = []
+  pub gone: Vec<stellar.xdr.LedgerKey> = []
+}
+
+pub fn Bucket.new() -> Bucket {
+  Bucket { bytes: [], hash: [0; 32], meta: stellar.xdr.BucketMetadata { ledger_version: 0, ext: .V0 } }
+}
+
+/// The bucket that a file of the history archive holds.
+pub fn Bucket.of(move bytes: Vec<u8>) -> Bucket fails { stellar.xdr.Error } {
+  let bucket = Bucket.new()
+  if bytes.is_empty() { return bucket }
+  let at: u64 = 4
+  if own_meta(bytes, mut at)? is .Some(meta) { bucket.meta = meta }
+  bucket.hash = std.crypto.sha256(bytes)
+  bucket.bytes = bytes
+  bucket
+}
+
+priv fn own_meta(bytes: [u8], mut at: u64) -> Option<stellar.xdr.BucketMetadata> fails { stellar.xdr.Error } {
+  if stellar.xdr.read_i32(bytes, mut at)? != META { return .None }
+  .Some(stellar.xdr.BucketMetadata.read(bytes, mut at)?)
+}
+
+pub fn Bucket.version(b: Bucket) -> u32 { b.meta.ledger_version }
+
+/// The bucket of a single ledger.
+pub fn Bucket.fresh(
+  version: u32,
+  list: stellar.xdr.BucketListType,
+  batch: Batch,
+) -> Bucket fails { stellar.xdr.Error } {
+  let parts: Vec<Part> = []
+  let made = if version < SAYS_VERSION || list == .HotArchive { LIVE } else { INIT }
+  for entry in batch.made { parts.push(part(made, entry)?) }
+  for entry in batch.changed { parts.push(part(LIVE, entry)?) }
+  for key in batch.gone {
+    let body: Vec<u8> = []
+    stellar.xdr.put_i32(mut body, GONE)
+    stellar.xdr.LedgerKey.write(key, mut body)?
+    parts.push(Part.of(body)?)
+  }
+  parts.sort_by({ a, b => std.bytes.cmp(a.key, b.key) })
+  let ext: stellar.xdr.BucketMetadataExt = if version < TWO_LISTS { .V0 } else { .V1(list) }
+  let meta = stellar.xdr.BucketMetadata { ledger_version: version, ext }
+  let bytes = start(meta)
+  for p in parts { put_entry(mut bytes, stellar.xdr.load_i32(p.body, 0), p.body) }
+  finish(bytes, meta)
+}
+
+priv struct Part {
+  key: Vec<u8>
+  body: Vec<u8>
+}
+
+priv fn Part.of(move body: Vec<u8>) -> Part fails { stellar.xdr.Error } {
+  let key: Vec<u8> = []
+  sort_key(body, mut key)?
+  Part { key, body }
+}
+
+priv fn part(kind: i32, entry: stellar.xdr.LedgerEntry) -> Part fails { stellar.xdr.Error } {
+  let body: Vec<u8> = []
+  stellar.xdr.put_i32(mut body, kind)
+  stellar.xdr.LedgerEntry.write(entry, mut body)?
+  Part.of(body)?
+}
+
+priv fn start(meta: stellar.xdr.BucketMetadata) -> Vec<u8> {
+  let bytes: Vec<u8> = []
+  if meta.ledger_version >= SAYS_VERSION {
+    let body: Vec<u8> = []
+    stellar.xdr.put_i32(mut body, META)
+    stellar.xdr.BucketMetadata.write(meta, mut body)
+    put_entry(mut bytes, META, body)
+  }
+  bytes
+}
+
+/// Writes an entry down as if it were of kind `kind`.
+priv fn put_entry(mut bytes: Vec<u8>, kind: i32, body: [u8]) {
+  stellar.xdr.put_u32(mut bytes, LAST_PART | body.len().to_u32())
+  stellar.xdr.put_i32(mut bytes, kind)
+  bytes.push_bytes(body[4..])
+}
+
+priv fn finish(move bytes: Vec<u8>, meta: stellar.xdr.BucketMetadata) -> Bucket {
+  let bucket = Bucket.new()
+  if bytes.is_empty() { return bucket }
+  if meta.ledger_version >= SAYS_VERSION { bucket.meta = meta }
+  bucket.hash = std.crypto.sha256(bytes)
+  bucket.bytes = bytes
+  bucket
+}
+
+/// The entry that starts at `at`, which moves behind it. What comes first is
+/// what kind of change it is.
+pub fn Bucket.entry(b: Bucket, mut at: u64) -> [u8] from { b } fails { stellar.xdr.Error } {
+  let length = (stellar.xdr.read_u32(b.bytes, mut at)? ^ LAST_PART).to_u64()
+  stellar.xdr.take(b.bytes, mut at, length)?
+}
+
+/// Goes through a bucket entry by entry.
+priv struct Reader {
+  at: u64 = 0
+  end: u64 = 0
+  kind: i32 = META
+  key: Vec<u8> = []
+  done: bool = false
+}
+
+priv fn Reader.step(mut r: Reader, bytes: [u8]) fails { stellar.xdr.Error } {
+  while r.end < bytes.len() {
+    let at = r.end
+    let length = (stellar.xdr.read_u32(bytes, mut at)? ^ LAST_PART).to_u64()
+    r.at = at
+    let body = stellar.xdr.take(bytes, mut at, length)?
+    r.end = at
+    r.kind = stellar.xdr.load_i32(body, 0)
+    if r.kind != META {
+      sort_key(body, mut r.key)?
+      return
+    }
+  }
+  r.done = true
+}
+
+/// Two buckets as one. What `newer` says about an entry counts. Until version
+/// 11 an entry was left out if the levels in `young`, which are younger than
+/// both, say something about it. The last level does not remember what is gone.
+fn merge(older: Bucket, newer: Bucket, young: [Level], last: bool) -> Bucket fails { Error } {
+  let version = std.num.max(older.version(), newer.version())
+  let shadows: Vec<Reader> = []
+  if newer.version() < NO_SHADOWS {
+    for level in young {
+      for v in [level.curr.version(), level.snap.version()] {
+        if v < NO_SHADOWS { version = std.num.max(version, v) }
+      }
+      shadows.push(opened(level.curr)?)
+      shadows.push(opened(level.snap)?)
+    }
+  }
+  let ext = if newer.meta.ext is .V1(_) { newer.meta.ext } else { older.meta.ext }
+  let meta = stellar.xdr.BucketMetadata { ledger_version: version, ext }
+  let bytes = start(meta)
+  bytes.reserve(older.bytes.len() + newer.bytes.len())
+  let a = opened(older)?
+  let b = opened(newer)?
+  while !a.done || !b.done {
+    let order: std.Ordering = if a.done { .Greater } else if b.done { .Less } else { std.bytes.cmp(a.key, b.key) }
+    let kind: Option<i32> = match order {
+      .Less => .Some(a.kind),
+      .Greater => .Some(b.kind),
+      .Equal => together(a.kind, b.kind)?,
+    }
+    if kind is .Some(kind) && !(last && kind == GONE) {
+      let key = if order == .Less { a.key } else { b.key }
+      let free = version >= SAYS_VERSION && kind != LIVE
+      if free || !is_shadowed(key, young, mut shadows)? {
+        let body = if order == .Less { older.bytes[a.at..a.end] } else { newer.bytes[b.at..b.end] }
+        put_entry(mut bytes, kind, body)
+      }
+    }
+    if order != .Greater { try { a.step(older.bytes)? } catch { e => fail .Wire(e) } }
+    if order != .Less { try { b.step(newer.bytes)? } catch { e => fail .Wire(e) } }
+  }
+  finish(bytes, meta)
+}
+
+priv fn opened(b: Bucket) -> Reader fails { Error } {
+  let r = Reader {}
+  try { r.step(b.bytes)? } catch { e => fail .Wire(e) }
+  r
+}
+
+/// What an entry is that two buckets speak of, if it is anything.
+priv fn together(older: i32, newer: i32) -> Option<i32> fails { Error } {
+  if newer == INIT {
+    if older != GONE { fail .Broken("an entry was made that was there") }
+    return .Some(LIVE)
+  }
+  if older != INIT { return .Some(newer) }
+  // whoever was never told about an entry need not hear that it is gone
+  if newer == GONE { .None } else { .Some(INIT) }
+}
+
+priv fn is_shadowed(key: [u8], young: [Level], mut shadows: Vec<Reader>) -> bool fails { Error } {
+  for i in 0..shadows.len() {
+    while !shadows[i].done && std.bytes.cmp(shadows[i].key, key) == .Less {
+      let bucket = if i % 2 == 0 { young[i / 2].curr } else { young[i / 2].snap }
+      try { shadows[i].step(bucket.bytes)? } catch { e => fail .Wire(e) }
+    }
+    if !shadows[i].done && std.bytes.cmp(shadows[i].key, key) == .Equal { return true }
+  }
+  false
+}

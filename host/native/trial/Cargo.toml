@@ -1,0 +1,21 @@
+[package]
+name = "stellar_trial"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+# The hosts that can find out what a call needs, at the same versions as those in `run`.
+[dependencies]
+stellar_wire = { path = "../wire" }
+host23 = { package = "soroban-env-host", version = "=23.0.0", features = ["recording_mode"] }
+host24 = { package = "soroban-env-host", version = "=24.0.0", features = ["recording_mode"] }
+host25 = { package = "soroban-env-host", version = "=25.0.0", features = ["recording_mode"] }
+host26 = { package = "soroban-env-host", version = "=26.0.0", features = ["recording_mode"] }
+host27 = { package = "soroban-env-host", version = "=27.0.0", features = ["recording_mode"] }
+host28 = { package = "soroban-env-host", version = "=28.0.0", features = ["recording_mode"] }
+host29 = { package = "soroban-env-host", version = "=29.0.2", features = ["recording_mode"] }
+host30 = { package = "soroban-env-host", version = "=30.0.0", features = ["recording_mode"] }

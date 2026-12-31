@@ -1,0 +1,176 @@
+namespace stellar.overlay
+
+// envelope type that goes into a signed auth certificate
+const ENVELOPE_TYPE_AUTH: u32 = 3
+
+/// Which side opened the connection. It decides the order of the keys.
+@derive(Copy, Eq)
+pub enum Role {
+  Caller
+  Callee
+}
+
+/// The two keys of an authenticated connection and the message counters. One
+/// side's sending key is the other side's receiving key.
+pub struct Session {
+  send_key: [u8; 32]
+  recv_key: [u8; 32]
+  send_seq: u64
+  recv_seq: u64
+}
+
+/// Why a received message was not accepted.
+@derive(Copy, Eq, Show)
+pub enum Reject {
+  /// The counter was not the next one expected.
+  Sequence
+  /// The message authentication code did not match.
+  Mac
+}
+
+/// The shared key of a connection, from this node's ephemeral Curve25519 secret
+/// and the other node's public one. Both sides reach the same key.
+fn shared_key(role: Role, my_secret: [u8; 32], my_public: [u8; 32], peer_public: [u8; 32]) -> [u8; 32] {
+  let q = std.crypto.x25519_shared(my_secret, peer_public) ?? [0u8; 32]
+  let buf = Vec.with_capacity_u8(96)
+  buf.push_bytes(q)
+  // the caller's public key comes first for both sides
+  match role {
+    .Caller => { buf.push_bytes(my_public); buf.push_bytes(peer_public) },
+    .Callee => { buf.push_bytes(peer_public); buf.push_bytes(my_public) },
+  }
+  std.crypto.hkdf_sha256_extract([0u8; 32], buf.view_of())
+}
+
+fn direction_key(shared: [u8; 32], tag: u8, first: [u8; 32], second: [u8; 32]) -> [u8; 32] {
+  let info = Vec.with_capacity_u8(65)
+  info.push(tag)
+  info.push_bytes(first)
+  info.push_bytes(second)
+  let out = std.crypto.hkdf_sha256_expand(shared, info.view_of(), 32) ?? return [0u8; 32]
+  let key: [u8; 32] = [0; 32]
+  for i in 0u64..32 { key[i] = out[i] }
+  key
+}
+
+/// Builds the keys of a connection after the hellos were exchanged.
+pub fn Session.new(
+  role: Role,
+  my_secret: [u8; 32],
+  my_public: [u8; 32],
+  my_nonce: [u8; 32],
+  peer_public: [u8; 32],
+  peer_nonce: [u8; 32],
+) -> Session {
+  let shared = shared_key(role, my_secret, my_public, peer_public)
+  // caller sends under tag 0 with its own nonce first; callee mirrors it
+  let (send, recv) = match role {
+    .Caller => (direction_key(shared, 0, my_nonce, peer_nonce), direction_key(shared, 1, peer_nonce, my_nonce)),
+    .Callee => (direction_key(shared, 1, my_nonce, peer_nonce), direction_key(shared, 0, peer_nonce, my_nonce)),
+  }
+  Session { send_key: send, recv_key: recv, send_seq: 0, recv_seq: 0 }
+}
+
+/// The hash that an auth certificate signs: the network, the auth type, the
+/// expiry and the ephemeral public key.
+pub fn cert_hash(network_id: [u8; 32], pubkey: [u8; 32], expiration: u64) -> [u8; 32] {
+  let bytes = Vec.with_capacity_u8(76)
+  bytes.push_bytes(network_id)
+  bytes.push_u32_be(ENVELOPE_TYPE_AUTH)
+  bytes.push_u64_be(expiration)
+  bytes.push_bytes(pubkey)
+  std.crypto.sha256(bytes)
+}
+
+/// Makes this node's auth certificate, signed with its node seed.
+pub fn make_cert(network_id: [u8; 32], pubkey: [u8; 32], expiration: u64, node_seed: [u8; 32]) -> stellar.xdr.AuthCert {
+  let signature = std.crypto.ed25519_sign_bytes(node_seed, cert_hash(network_id, pubkey, expiration))
+  stellar.xdr.AuthCert {
+    pubkey: stellar.xdr.Curve25519Public { key: pubkey },
+    expiration,
+    sig: signature.to_vec(),
+  }
+}
+
+/// Whether an auth certificate was signed by the node that sent it.
+pub fn verify_cert(network_id: [u8; 32], peer_id: stellar.xdr.PublicKey, cert: stellar.xdr.AuthCert, now: u64) -> bool {
+  if cert.expiration < now { return false }
+  let .PublicKeyTypeEd25519(key) = peer_id
+  cert.sig.len() == 64
+    && std.crypto.ed25519_verify_bytes(key, cert_hash(network_id, cert.pubkey.key, cert.expiration), cert.sig.view_of()) is .Valid
+}
+
+/// The message authentication code for a message at a counter.
+fn message_mac(key: [u8; 32], seq: u64, message: stellar.xdr.StellarMessage) -> stellar.xdr.HmacSha256Mac fails { stellar.xdr.Error } {
+  let bytes = Vec.new<u8>()
+  bytes.push_u64_be(seq)
+  stellar.xdr.StellarMessage.write(message, mut bytes)?
+  stellar.xdr.HmacSha256Mac { mac: std.crypto.hmac_sha256(key, bytes.view_of()) }
+}
+
+/// Whether a message carries its own counter and code. Hello and errors do not,
+/// as they travel before the keys are set.
+fn is_authenticated(message: stellar.xdr.StellarMessage) -> bool {
+  !(message is .Hello(_) || message is .ErrorMsg(_))
+}
+
+/// Wraps a message to send, adding the counter and code unless it is a hello or
+/// an error.
+pub fn Session.seal(mut session: Session, move message: stellar.xdr.StellarMessage) -> stellar.xdr.AuthenticatedMessage fails { stellar.xdr.Error } {
+  let zero = stellar.xdr.HmacSha256Mac { mac: [0; 32] }
+  if !is_authenticated(message) {
+    return .V0(stellar.xdr.AuthenticatedMessageV0 { sequence: 0, message, mac: zero })
+  }
+  let seq = session.send_seq
+  let mac = message_mac(session.send_key, seq, message)?
+  session.send_seq += 1
+  .V0(stellar.xdr.AuthenticatedMessageV0 { sequence: seq, message, mac })
+}
+
+/// Checks a received message and gives back the message inside. A hello or an
+/// error is accepted as is; anything else must carry the next counter and a
+/// matching code.
+pub fn Session.open(mut session: Session, move wrapped: stellar.xdr.AuthenticatedMessage) -> Result<stellar.xdr.StellarMessage, Reject> fails { stellar.xdr.Error } {
+  let .V0(body) = wrapped
+  if !is_authenticated(body.message) { return .Ok(body.message) }
+  if body.sequence != session.recv_seq { return .Err(.Sequence) }
+  let want = message_mac(session.recv_key, session.recv_seq, body.message)?
+  if want.mac != body.mac.mac { return .Err(.Mac) }
+  session.recv_seq += 1
+  .Ok(body.message)
+}
+
+/// The highest size of a message this node will read before it is authenticated.
+pub const MAX_UNAUTH_BYTES: u64 = 0x1000
+
+/// The highest size of a message this node will read once authenticated.
+pub const MAX_BYTES: u64 = 0x1000000
+
+/// Writes a framed message: a four-byte length with the top bit set, then the
+/// wrapped message.
+pub fn frame(wrapped: stellar.xdr.AuthenticatedMessage, mut out: Vec<u8>) fails { stellar.xdr.Error } {
+  let body = Vec.new<u8>()
+  stellar.xdr.AuthenticatedMessage.write(wrapped, mut body)?
+  out.push_u32_be(body.len().to_u32() | 0x8000_0000)
+  out.push_bytes(body.view_of())
+}
+
+/// Reads the length of the next framed message, or `.None` if `src` from `at`
+/// does not yet hold the four-byte header and the whole body.
+pub fn framed_len(src: [u8], at: u64, authenticated: bool) -> Option<u64> fails { stellar.xdr.Error } {
+  if at + 4 > src.len() { return .None }
+  let p = at
+  let marker = stellar.xdr.read_u32(src, mut p)?
+  let len = (marker & 0x7fff_ffff).to_u64()
+  let limit = if authenticated { MAX_BYTES } else { MAX_UNAUTH_BYTES }
+  if len == 0 || len > limit { fail .Value }
+  if at + len > src.len() { return .None }
+  .Some(len)
+}
+
+/// Reads one framed message from `src` at `at`, moving `at` past it.
+pub fn read_framed(src: [u8], mut at: u64, authenticated: bool) -> Option<stellar.xdr.AuthenticatedMessage> fails { stellar.xdr.Error } {
+  let .Some(_len) = framed_len(src, at, authenticated)? else { return .None }
+  at += 4
+  .Some(stellar.xdr.AuthenticatedMessage.read(src, mut at)?)
+}

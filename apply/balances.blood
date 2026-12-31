@@ -1,0 +1,232 @@
+namespace stellar.apply
+
+const AUTHORIZED: u32 = 1
+const MAINTAINS: u32 = 2
+const CLAWBACK: u32 = 4
+const EITHER_AUTHORIZED: u32 = 3
+
+/// Where an account keeps an asset: in the account itself, in a trustline, or
+/// nowhere, because it issues the asset and has as much of it as it likes.
+@derive(Copy, Eq)
+pub enum Purse {
+  Native(u64)
+  Line(u64)
+  Issuer
+  Missing
+}
+
+pub fn issuer(asset: stellar.xdr.Asset) -> Option<stellar.xdr.PublicKey> {
+  match asset {
+    .Native => .None,
+    .CreditAlphanum4(a) => .Some(a.issuer),
+    .CreditAlphanum12(a) => .Some(a.issuer),
+  }
+}
+
+pub fn line_asset(asset: stellar.xdr.Asset) -> stellar.xdr.TrustLineAsset {
+  match asset {
+    .Native => .Native,
+    .CreditAlphanum4(a) => .CreditAlphanum4(a),
+    .CreditAlphanum12(a) => .CreditAlphanum12(a),
+  }
+}
+
+/// The purse of `owner` for an asset, to change it.
+pub fn Ledger.open_purse(mut l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Purse {
+  if asset is .Native {
+    return if l.open_account(owner) is .Some(at) { .Native(at) } else { .Missing }
+  }
+  if issuer(asset) == .Some(owner) { return .Issuer }
+  if l.open_line(owner, line_asset(asset)) is .Some(at) { .Line(at) } else { .Missing }
+}
+
+/// The purse of `owner` for an asset, to read it.
+pub fn Ledger.find_purse(mut l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Purse {
+  if asset is .Native {
+    return if l.accounts.find(owner) is .Some(at) { .Native(at) } else { .Missing }
+  }
+  if issuer(asset) == .Some(owner) { return .Issuer }
+  let key = LineKey { owner, asset: line_asset(asset) }
+  if l.lines.find(key) is .Some(at) { .Line(at) } else { .Missing }
+}
+
+/// What an account has to keep for itself and for what it owns.
+pub fn Ledger.reserve(l: Ledger, a: Account) -> i64 fails { Stop } {
+  l.reserve_for(a.subentries, a.sponsoring, a.sponsored)?
+}
+
+pub fn Ledger.reserve_for(l: Ledger, subentries: u32, sponsoring: u32, sponsored: u32) -> i64 fails { Stop } {
+  if l.version() < 9 {
+    // these versions count in 32 bits
+    return subentries.wrapping_add(2).wrapping_mul(l.header.base_reserve).to_i64()
+  }
+  let entries = 2 + subentries.to_i64() + sponsoring.to_i64() - sponsored.to_i64()
+  if entries < 0 { fail .Broken("more reserves are sponsored than needed") }
+  entries * l.header.base_reserve.to_i64()
+}
+
+/// What an account can spend. Below zero when it is short of its reserve.
+pub fn Ledger.spendable(l: Ledger, a: Account) -> i64 fails { Stop } {
+  let free = a.balance - l.reserve(a)?
+  if l.version() < 10 { free } else { free - a.selling }
+}
+
+pub fn Line.authorized(line: Line) -> bool { line.flags & AUTHORIZED != 0 }
+
+/// If the line may at least keep the offers it has. Pool shares always may.
+pub fn Line.maintains(line: Line) -> bool {
+  line.asset is .PoolShare(_) || line.flags & EITHER_AUTHORIZED != 0
+}
+
+pub fn Line.clawback(line: Line) -> bool { line.flags & CLAWBACK != 0 }
+
+/// If the balance of the line can change. From version 10 on nothing may even
+/// try to change a line that is not authorized.
+priv fn Ledger.usable(l: Ledger, line: Line) -> bool fails { Stop } {
+  if l.version() < 10 { return line.authorized() }
+  if !line.maintains() { fail .Broken("a line without authorization was used") }
+  true
+}
+
+/// What the purse holds beyond its reserve and its promises. Can be below zero.
+pub fn Ledger.free(l: Ledger, purse: Purse) -> i64 fails { Stop } {
+  match purse {
+    .Native(at) => l.spendable(l.accounts.rows[at].value)?,
+    .Line(at) => {
+      let line = l.lines.rows[at].value
+      let _ = l.usable(line)?
+      if l.version() < 10 { line.balance } else { line.balance - line.selling }
+    },
+    .Issuer => MOST,
+    .Missing => 0,
+  }
+}
+
+/// How much can leave the purse.
+pub fn Ledger.can_give(l: Ledger, purse: Purse) -> i64 fails { Stop } {
+  if purse is .Line(at) && !l.lines.rows[at].value.maintains() { return 0 }
+  let free = l.free(purse)?
+  if free < 0 { 0 } else { free }
+}
+
+/// How much fits into the purse.
+pub fn Ledger.can_take(l: Ledger, purse: Purse) -> i64 fails { Stop } {
+  let room = l.room(purse)?
+  if room < 0 { 0 } else { room }
+}
+
+/// The same, but below zero when the purse already promises to take more.
+pub fn Ledger.room(l: Ledger, purse: Purse) -> i64 fails { Stop } {
+  match purse {
+    .Native(at) => {
+      if l.version() < 10 { return MOST }
+      MOST - l.accounts.rows[at].value.balance - l.accounts.rows[at].value.buying
+    },
+    .Line(at) => {
+      let line = l.lines.rows[at].value
+      if !l.usable(line)? { return 0 }
+      if l.version() < 10 { line.limit - line.balance } else { line.limit - line.balance - line.buying }
+    },
+    .Issuer => MOST,
+    .Missing => 0,
+  }
+}
+
+/// Adds to the balance, or takes from it. False when the balance, the limit
+/// or the reserve does not allow it.
+pub fn Ledger.move_balance(mut l: Ledger, purse: Purse, change: i64) -> bool fails { Stop } {
+  if change == 0 { return true }
+  match purse {
+    .Native(at) => {
+      let account = l.accounts.rows[at].value
+      let .Some(balance) = moved(account.balance, change, MOST) else { return false }
+      if l.version() >= 10 {
+        if change < 0 && balance - l.reserve(account)? < account.selling { return false }
+        if balance > MOST - account.buying { return false }
+      }
+      l.accounts.rows[at].value.balance = balance
+      true
+    },
+    .Line(at) => l.usable(l.lines.rows[at].value)? && l.move_line(at, change),
+    .Issuer => true,
+    .Missing => fail .Broken("nothing holds this asset"),
+  }
+}
+
+/// Adds to what the source of an operation has of an asset, or takes from it.
+pub fn Ledger.move_source(
+  mut l: Ledger,
+  call: Call,
+  asset: stellar.xdr.Asset,
+  change: i64,
+) -> bool fails { Stop } {
+  if asset is .Native && l.version() < 8 {
+    let .Some(at) = l.open_source(call) else { return false }
+    let fits = l.move_balance(.Native(at), change)?
+    l.keep_source(call, at)
+    return fits
+  }
+  let purse = l.open_purse(call.source, asset)
+  l.move_balance(purse, change)?
+}
+
+/// Changes the balance of a line, authorized or not.
+pub fn Ledger.move_line(mut l: Ledger, at: u64, change: i64) -> bool {
+  let line = l.lines.rows[at].value
+  let .Some(balance) = moved(line.balance, change, line.limit) else { return false }
+  if l.version() >= 10 && (balance < line.selling || balance > line.limit - line.buying) { return false }
+  l.lines.rows[at].value.balance = balance
+  true
+}
+
+/// Changes how much open offers may still buy into the purse.
+pub fn Ledger.promise_to_take(mut l: Ledger, purse: Purse, change: i64) fails { Stop } {
+  if change == 0 { return }
+  match purse {
+    .Native(at) => {
+      let account = l.accounts.rows[at].value
+      let .Some(buying) = moved(account.buying, change, MOST - account.balance) else {
+        fail .Broken("could not add buying liabilities")
+      }
+      l.accounts.rows[at].value.extend(1)
+      l.accounts.rows[at].value.buying = buying
+    },
+    .Line(at) => {
+      let line = l.lines.rows[at].value
+      let _ = l.usable(line)?
+      let .Some(buying) = moved(line.buying, change, line.limit - line.balance) else {
+        fail .Broken("could not add buying liabilities")
+      }
+      l.lines.rows[at].value.extend(1)
+      l.lines.rows[at].value.buying = buying
+    },
+    .Issuer => (),
+    .Missing => fail .Broken("nothing holds this asset"),
+  }
+}
+
+/// Changes how much open offers may still sell out of the purse.
+pub fn Ledger.promise_to_give(mut l: Ledger, purse: Purse, change: i64) fails { Stop } {
+  if change == 0 { return }
+  match purse {
+    .Native(at) => {
+      let account = l.accounts.rows[at].value
+      let most = account.balance - l.reserve(account)?
+      let selling = if most < 0 { Option<i64>.None } else { moved(account.selling, change, most) }
+      let .Some(selling) = selling else { fail .Broken("could not add selling liabilities") }
+      l.accounts.rows[at].value.extend(1)
+      l.accounts.rows[at].value.selling = selling
+    },
+    .Line(at) => {
+      let line = l.lines.rows[at].value
+      let _ = l.usable(line)?
+      let .Some(selling) = moved(line.selling, change, line.balance) else {
+        fail .Broken("could not add selling liabilities")
+      }
+      l.lines.rows[at].value.extend(1)
+      l.lines.rows[at].value.selling = selling
+    },
+    .Issuer => (),
+    .Missing => fail .Broken("nothing holds this asset"),
+  }
+}

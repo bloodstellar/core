@@ -1,0 +1,259 @@
+namespace watch
+
+// A receive-only listener. It opens one connection to a Stellar node, finishes
+// the authenticated handshake with a throwaway identity, grants flow control,
+// and then checks the ed25519 signature of every consensus vote it hears. It
+// never votes and never signs anything that reaches the network.
+
+const ENVELOPE_TYPE_SCP: u32 = 1
+
+const MAINNET: [u8] = b"Public Global Stellar Network ; September 2015"
+const TESTNET: [u8] = b"Test SDF Network ; September 2015"
+
+// the overlay protocol range and the ledger protocol of stellar-core v30
+const OVERLAY_VERSION: u32 = 43
+const OVERLAY_MIN_VERSION: u32 = 42
+const LEDGER_VERSION: u32 = 30
+
+const AUTH_FLOW_CONTROL_BYTES: i32 = 200
+
+struct Heard {
+  by_kind: Map<str, u64>
+  scp_votes: u64
+  scp_ok: u64
+  scp_bad: u64
+  nodes: Map<stellar.xdr.PublicKey, ()>
+}
+
+fn Heard.new() -> Heard {
+  Heard { by_kind: Map.new(), scp_votes: 0, scp_ok: 0, scp_bad: 0, nodes: Map.new() }
+}
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  let host = if args.len() > 0 { args[0].clone() } else { "core-live-a.stellar.org" }
+  let port = if args.len() > 1 { std.text.parse_u64(args[1]) ?? 11625 } else { 11625 }
+  let network = std.crypto.sha256(if args.len() > 2 && args[2] == "testnet" { TESTNET } else { MAINNET })
+  let seconds = if args.len() > 3 { std.text.parse_u64(args[3]) ?? 20 } else { 20 }
+  try { listen(host, port.to_u16(), network, seconds)? } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
+
+struct Problem { text: str }
+
+fn listen(host: str, port: u16, network: [u8; 32], seconds: u64) needs { std.os.Libc, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { Problem } {
+  let addr = try {
+    std.sys.SocketAddr.parse_ip(host, port)?
+  } catch {
+    _ => {
+      let found = try { std.sys.SocketAddr.from_dns([host.clone()], port)? } catch { _ => fail Problem { text: "cannot resolve $host" } }
+      if found.is_empty() { fail Problem { text: "no address for $host" } }
+      found[0]
+    },
+  }
+  let addrs: Vec<std.sys.SocketAddr> = [addr]
+  let fd = try { std.os.tcp_connect_addr(addrs[0], .None)? } catch { e => fail Problem { text: "cannot reach $host:$port (${e.name()})" } }
+  errdefer std.sys.Net.close_quiet(move fd)
+  say("connected to ${std.sys.SocketAddr.text(addrs[0])}")
+
+  // a throwaway identity: three independent 32-byte secrets
+  let node_seed = std.crypto.ed25519_keygen() ?? [0u8; 32]
+  let ecdh_secret = std.crypto.ed25519_keygen() ?? [0u8; 32]
+  let my_nonce = std.crypto.ed25519_keygen() ?? [0u8; 32]
+  let ecdh_public = std.crypto.x25519_public(ecdh_secret)
+  let node_public = std.crypto.ed25519_public(node_seed)
+
+  let hello: stellar.xdr.StellarMessage = .Hello(stellar.xdr.Hello {
+    ledger_version: LEDGER_VERSION,
+    overlay_version: OVERLAY_VERSION,
+    overlay_min_version: OVERLAY_MIN_VERSION,
+    network_id: network,
+    version_str: b"blood-watcher".to_vec(),
+    listening_port: 11625,
+    peer_id: .PublicKeyTypeEd25519(node_public),
+    cert: stellar.overlay.make_cert(network, ecdh_public, 0xffff_ffff, node_seed),
+    nonce: my_nonce,
+  })
+  let out = Vec.new<u8>()
+  try { stellar.overlay.frame(.V0(stellar.xdr.AuthenticatedMessageV0 { sequence: 0, message: hello, mac: stellar.xdr.HmacSha256Mac { mac: [0; 32] } }), mut out)? } catch { _ => fail Problem { text: "cannot build hello" } }
+  write(fd, out.view_of())?
+
+  let buf = Vec.new<u8>()
+  let at: u64 = 0
+  let deadline = std.perf.now_ns() + seconds * 1_000_000_000
+
+  // first read the peer hello, unauthenticated
+  let peer = read_hello(fd, mut buf, mut at, deadline)?
+  let .PublicKeyTypeEd25519(peer_key) = peer.peer_id
+  say("peer says version ${text(peer.version_str)}, node ${short(peer_key)}, overlay ${peer.overlay_version}")
+  if !stellar.overlay.verify_cert(network, peer.peer_id, peer.cert, 0) {
+    say("note: the peer's auth certificate did not verify (expiry aside)")
+  }
+
+  let session = stellar.overlay.Session.new(.Caller, ecdh_secret, ecdh_public, my_nonce, peer.cert.pubkey.key, peer.nonce)
+
+  // authenticate, then grant flow control so the peer floods consensus to us
+  send(fd, mut session, .Auth(stellar.xdr.Auth { flags: AUTH_FLOW_CONTROL_BYTES }))?
+  send(fd, mut session, .SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: 10_000, num_bytes: 10_000_000 }))?
+  say("authenticated; listening for ${seconds}s")
+
+  let heard = Heard.new()
+  loop {
+    if std.perf.now_ns() > deadline { break }
+    if heard.scp_votes >= 200 { break }
+    let pos = at
+    let frame = stellar.overlay.read_framed(buf, mut pos, true) catch {
+      why => {
+        say("the peer sent something that cannot be read: $why")
+        break
+      },
+    }
+    match frame {
+      .Some(wrapped) => {
+        at = pos
+        take(mut session, wrapped, network, mut heard)
+      },
+      .None => {
+        if !fill(fd, mut buf, deadline) { break }
+        if at > (1 << 20) { buf = buf.view_of()[at..].to_vec(); at = 0 }
+      },
+    }
+  }
+
+  std.sys.Net.close_quiet(move fd)
+  report(heard)
+}
+
+/// A received hello, read before the keys exist.
+fn read_hello(fd: std.os.Fd, mut buf: Vec<u8>, mut at: u64, deadline: u64) -> stellar.xdr.Hello needs { std.os.Libc } fails { Problem } {
+  loop {
+    let pos = at
+    let frame = try { stellar.overlay.read_framed(buf.view_of(), mut pos, false)? } catch { _ => fail Problem { text: "the peer sent something that is not a hello" } }
+    if frame is .Some(wrapped) {
+      at = pos
+      let .V0(body) = wrapped
+      if body.message is .Hello(h) { return h.clone() }
+      if body.message is .ErrorMsg(e) { fail Problem { text: "the peer refused us: ${text(e.msg)}" } }
+      fail Problem { text: "the peer did not say hello first" }
+    }
+    if !fill(fd, mut buf, deadline) { fail Problem { text: "the peer closed before saying hello" } }
+  }
+}
+
+/// Reads whatever is ready into `buf`, waiting until some arrives or the
+/// deadline passes. Returns false when the peer closed or time ran out.
+fn fill(fd: std.os.Fd, mut buf: Vec<u8>, deadline: u64) -> bool needs { std.os.Libc } {
+  loop {
+    if std.perf.now_ns() > deadline { return false }
+    let chunk: [u8; 8192] = [0; 8192]
+    let got = try { std.os.recv(fd, mut chunk)? } catch {
+      e => {
+        if e.name() == "EAGAIN" || e.name() == "EWOULDBLOCK" { continue }
+        return false
+      },
+    }
+    if got == 0 { return false }
+    buf.push_bytes(chunk[0..got])
+    return true
+  }
+}
+
+fn send(fd: std.os.Fd, mut session: stellar.overlay.Session, move message: stellar.xdr.StellarMessage) needs { std.os.Libc } fails { Problem } {
+  let out = Vec.new<u8>()
+  let wrapped = try { session.seal(message)? } catch { _ => fail Problem { text: "cannot seal a message" } }
+  try { stellar.overlay.frame(wrapped, mut out)? } catch { _ => fail Problem { text: "cannot frame a message" } }
+  write(fd, out.view_of())?
+}
+
+fn write(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } fails { Problem } {
+  try { std.os.write_all(fd, bytes)? } catch { e => fail Problem { text: "cannot send (${e.name()})" } }
+}
+
+/// Handles one authenticated message. Only consensus votes are checked; the
+/// rest are counted by kind.
+fn take(mut session: stellar.overlay.Session, move wrapped: stellar.xdr.AuthenticatedMessage, network: [u8; 32], mut heard: Heard) needs { std.sys.Stdio } {
+  let opened = try { session.open(wrapped)? } catch { reject => { say("open failed: $reject"); return } }
+  let .Ok(message) = opened else {
+    if opened is .Err(reject) { say("rejected a message: $reject") }
+    return
+  }
+  let kind = kind_of(message)
+  let seen = heard.by_kind.get(kind) ?? 0
+  heard.by_kind.insert(kind, seen + 1)
+  if message is .ErrorMsg(e) { say("peer error [${code_of(e.code)}]: ${text(e.msg)}") }
+  if message is .Peers(list) {
+    for peer in list {
+      if peer.ip is .IPv4(octets) { say("  peer ${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}:${peer.port}") }
+    }
+  }
+  if message is .ScpMessage(envelope) {
+    heard.scp_votes += 1
+    let _ = heard.nodes.ensure(envelope.statement.node_id, ())
+    if scp_signature_ok(network, envelope) { heard.scp_ok += 1 } else { heard.scp_bad += 1 }
+  }
+}
+
+fn scp_signature_ok(network: [u8; 32], envelope: stellar.xdr.ScpEnvelope) -> bool {
+  let preimage = Vec.new<u8>()
+  preimage.push_bytes(network)
+  preimage.push_u32_be(ENVELOPE_TYPE_SCP)
+  if (try stellar.xdr.ScpStatement.write(envelope.statement, mut preimage)).ok() is .None { return false }
+  let .PublicKeyTypeEd25519(key) = envelope.statement.node_id
+  envelope.signature.len() == 64
+    && std.crypto.ed25519_verify_bytes(key, preimage.view_of(), envelope.signature.view_of()) is .Valid
+}
+
+fn kind_of(message: stellar.xdr.StellarMessage) -> str {
+  match message {
+    .ErrorMsg(_) => "error",
+    .Hello(_) => "hello",
+    .Auth(_) => "auth",
+    .DontHave(_) => "dont-have",
+    .Peers(_) => "peers",
+    .ScpMessage(_) => "scp",
+    .ScpQuorumset(_) => "scp-quorum-set",
+    .GetScpQuorumset(_) => "get-scp-quorum-set",
+    .GetScpState(_) => "get-scp-state",
+    .SendMore(_) => "send-more",
+    .SendMoreExtended(_) => "send-more",
+    .Transaction(_) => "transaction",
+    .FloodAdvert(_) => "flood-advert",
+    .FloodDemand(_) => "flood-demand",
+    _ => "other",
+  }
+}
+
+fn report(heard: Heard) needs { std.sys.Stdio } {
+  say("heard:")
+  for (kind, count) in heard.by_kind.entries() { say("  $kind: $count") }
+  say("consensus votes: ${heard.scp_votes} from ${heard.nodes.len()} validators")
+  say("  signatures verified: ${heard.scp_ok}, not verified: ${heard.scp_bad}")
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+  std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+fn text(bytes: Vec<u8>) -> str { bytes.to_str() ?? "?" }
+
+fn short(key: [u8; 32]) -> str {
+  let out = Vec.new<u8>()
+  out.push_hex(key[0].to_u64(), 2, .Lower)
+  out.push_hex(key[1].to_u64(), 2, .Lower)
+  out.push_hex(key[2].to_u64(), 2, .Lower)
+  out.to_str() ?? "?"
+}
+
+fn code_of(code: stellar.xdr.ErrorCode) -> str {
+  match code {
+    .Misc => "misc",
+    .Data => "data",
+    .Conf => "conf",
+    .Auth => "auth",
+    .Load => "load",
+  }
+}

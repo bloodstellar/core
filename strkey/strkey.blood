@@ -1,0 +1,142 @@
+namespace stellar.strkey
+
+/// What a Stellar address stands for. The first letter of its text says which kind it is.
+@derive(Eq)
+pub enum Key {
+  /// `G`, the public key of an account.
+  Account([u8; 32])
+  /// `S`, a secret key. Never show it to anyone.
+  Seed([u8; 32])
+  /// `M`, one of many owners behind the same account.
+  MuxedAccount { key: [u8; 32], id: u64 }
+  /// `T`, the hash of a transaction that may be sent once.
+  PreAuthTx([u8; 32])
+  /// `X`, the hash of something that has to be shown.
+  HashX([u8; 32])
+  /// `P`, a key that has to sign certain bytes.
+  SignedPayload { key: [u8; 32], payload: Vec<u8> }
+  /// `C`
+  Contract([u8; 32])
+  /// `W`, one of many owners behind the same contract.
+  MuxedContract { contract: [u8; 32], id: u64 }
+  /// `L`
+  LiquidityPool([u8; 32])
+  /// `B`
+  ClaimableBalance([u8; 32])
+}
+
+const ACCOUNT: u8 = 48
+const SEED: u8 = 144
+const MUXED_ACCOUNT: u8 = 96
+const PRE_AUTH_TX: u8 = 152
+const HASH_X: u8 = 184
+const SIGNED_PAYLOAD: u8 = 120
+const CONTRACT: u8 = 16
+const MUXED_CONTRACT: u8 = 176
+const LIQUIDITY_POOL: u8 = 88
+const CLAIMABLE_BALANCE: u8 = 8
+
+const MOST_PAYLOAD: u64 = 64
+
+/// The text of an address.
+pub fn show(key: Key) -> str {
+  match key {
+    .Account(k) => sealed(ACCOUNT, k),
+    .Seed(k) => sealed(SEED, k),
+    .MuxedAccount { key: account, id } => sealed(MUXED_ACCOUNT, numbered(account, id)),
+    .PreAuthTx(k) => sealed(PRE_AUTH_TX, k),
+    .HashX(k) => sealed(HASH_X, k),
+    .SignedPayload { key: signer, payload } => {
+      let bytes = signer.to_vec()
+      bytes.push_u32_be(payload.len().to_u32())
+      bytes.push_bytes(payload)
+      while bytes.len() % 4 != 0 { bytes.push(0) }
+      sealed(SIGNED_PAYLOAD, bytes)
+    },
+    .Contract(k) => sealed(CONTRACT, k),
+    .MuxedContract { contract, id } => sealed(MUXED_CONTRACT, numbered(contract, id)),
+    .LiquidityPool(k) => sealed(LIQUIDITY_POOL, k),
+    .ClaimableBalance(k) => {
+      // the kind of balance comes first, and there is only one so far
+      let bytes: Vec<u8> = [0]
+      bytes.push_bytes(k)
+      sealed(CLAIMABLE_BALANCE, bytes)
+    },
+  }
+}
+
+/// What the text of an address stands for, if it is one.
+pub fn read(text: str) -> Option<Key> {
+  let bytes = std.enc.base32_decode_vec(text, .StandardNoPad) ?? return .None
+  let n = bytes.len()
+  if n < 35 { return .None }
+  let body = bytes[1..n - 2]
+  let first = first_32(body)
+  let rest = body[32..]
+  let id = if rest.len() == 8 { std.bytes.load_u64_be(rest, 0) } else { 0 }
+  let key: Key = match bytes[0] {
+    ACCOUNT => .Account(first),
+    SEED => .Seed(first),
+    MUXED_ACCOUNT => .MuxedAccount { key: first, id },
+    PRE_AUTH_TX => .PreAuthTx(first),
+    HASH_X => .HashX(first),
+    SIGNED_PAYLOAD => {
+      if rest.len() < 4 { return .None }
+      let len = std.bytes.load_u32_be(rest, 0).to_u64()
+      if len == 0 || len > MOST_PAYLOAD || len > rest.len() - 4 { return .None }
+      .SignedPayload { key: first, payload: rest[4..4 + len].to_vec() }
+    },
+    CONTRACT => .Contract(first),
+    MUXED_CONTRACT => .MuxedContract { contract: first, id },
+    LIQUIDITY_POOL => .LiquidityPool(first),
+    CLAIMABLE_BALANCE => {
+      if rest.len() != 1 { return .None }
+      .ClaimableBalance(first_32(body[1..]))
+    },
+    _ => return .None,
+  }
+  // every address has one text only, so whatever is wrong with this one shows here
+  if show(key) == text { .Some(key) } else { .None }
+}
+
+/// The address of a contract, from its 32 bytes.
+pub fn contract_address(id: [u8]) -> str { sealed(CONTRACT, id) }
+
+/// The 32 bytes of a contract from its address.
+pub fn contract_id(address: str) -> Option<Vec<u8>> { if read(address) is .Some(key) && key is .Contract(id) { .Some(id.to_vec()) } else { .None } }
+
+fn first_32(bytes: [u8]) -> [u8; 32] {
+  let out: [u8; 32] = [0; 32]
+  for i in 0..32 { out[i] = bytes[i] }
+  out
+}
+
+fn numbered(key: [u8; 32], id: u64) -> Vec<u8> {
+  let bytes = key.to_vec()
+  bytes.push_u64_be(id)
+  bytes
+}
+
+fn sealed(version: u8, body: [u8]) -> str {
+  let bytes = Vec.with_capacity<u8>(body.len() + 3)
+  bytes.push(version)
+  bytes.push_bytes(body)
+  let sum = crc16(bytes)
+  bytes.push((sum & 0xFF).to_u8())
+  bytes.push((sum >> 8).to_u8())
+  std.enc.base32_str(bytes, .StandardNoPad)
+}
+
+/// CRC-16/XMODEM, the checksum that every address ends with.
+fn crc16(bytes: [u8]) -> u32 {
+  let sum: u32 = 0
+  for byte in bytes {
+    sum ^= byte.to_u32() << 8
+    for _ in 0..8 {
+      let carry = sum & 0x8000
+      sum = (sum << 1) & 0xFFFF
+      if carry != 0 { sum ^= 0x1021 }
+    }
+  }
+  sum
+}

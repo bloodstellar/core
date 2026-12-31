@@ -1,0 +1,106 @@
+namespace stellar.archive
+
+// Real history-archive ledger-header files from mainnet: the genesis checkpoint
+// (ledgers 1..63) and two consecutive recent ones. Each is gunzipped here and
+// its hash chain checked. Every stored hash must be sha256 of its own header
+// (so the LedgerHeader codec gives back the exact bytes), each header must link
+// to the one before it, and the sequence numbers must run without a gap.
+const DIR: str = "archive/testdata"
+const MOST: u64 = 64 << 20
+
+test "the genesis checkpoint hashes and links" {
+  provide { std.sys.SystemFs } {
+    let raw = gunzip(std.sys.Fs.read("$DIR/ledger-0000003f.xdr.gz")?, MOST)?
+    let chain = Chain.new()
+    check_headers(raw.view_of(), mut chain)?
+    assert chain.ledgers == 63
+    assert chain.first_seq == 1
+    assert chain.last_seq == 63
+    assert chain.hash_ok == 63
+    assert chain.hash_bad == 0
+    assert chain.linked == 62
+    assert chain.breaks == 0
+    assert chain.gaps == 0
+  }
+}
+
+test "two consecutive checkpoints chain across the files" {
+  provide { std.sys.SystemFs } {
+    let chain = Chain.new()
+    for name in ["ledger-03f324bf.xdr.gz", "ledger-03f324ff.xdr.gz"] {
+      let raw = gunzip(std.sys.Fs.read("$DIR/$name")?, MOST)?
+      check_headers(raw.view_of(), mut chain)?
+    }
+    assert chain.ledgers == 128
+    assert chain.first_seq == 66_266_240
+    assert chain.last_seq == 66_266_367
+    assert chain.hash_ok == 128
+    assert chain.hash_bad == 0
+    assert chain.linked == 127
+    assert chain.breaks == 0
+    assert chain.gaps == 0
+  }
+}
+
+test "a flipped byte in a header is caught" {
+  provide { std.sys.SystemFs } {
+    let raw = gunzip(std.sys.Fs.read("$DIR/ledger-0000003f.xdr.gz")?, MOST)?
+    // the first header's version field sits just after the 4-byte record marker
+    // and the 32-byte stored hash
+    raw[36] = raw[36] ^ 1
+    let chain = Chain.new()
+    check_headers(raw.view_of(), mut chain)?
+    assert chain.hash_bad >= 1
+  }
+}
+
+test "the genesis checkpoint's transactions, results and buckets match the headers" {
+  provide { std.sys.SystemFs } {
+    let chain = Chain.new()
+    check_headers(gunzip(std.sys.Fs.read("$DIR/ledger-0000003f.xdr.gz")?, MOST)?.view_of(), mut chain)?
+    check_transactions(gunzip(std.sys.Fs.read("$DIR/transactions-0000003f.xdr.gz")?, MOST)?.view_of(), mut chain)?
+    check_results(gunzip(std.sys.Fs.read("$DIR/results-0000003f.xdr.gz")?, MOST)?.view_of(), mut chain)?
+    check_buckets(std.sys.Fs.read("$DIR/has-0000003f.json")?.view_of(), mut chain)?
+    assert chain.tx_ok == 1
+    assert chain.tx_bad == 0
+    assert chain.res_ok == 1
+    assert chain.res_bad == 0
+    assert chain.buckets_ok == 1
+    assert chain.buckets_bad == 0
+    assert chain.orphans == 0
+    assert Chain.is_sound(chain)
+  }
+}
+
+test "a recent checkpoint's bucket list, live plus hot archive, matches the header" {
+  provide { std.sys.SystemFs } {
+    let chain = Chain.new()
+    for name in ["ledger-03f324bf.xdr.gz", "ledger-03f324ff.xdr.gz"] {
+      check_headers(gunzip(std.sys.Fs.read("$DIR/$name")?, MOST)?.view_of(), mut chain)?
+    }
+    check_buckets(std.sys.Fs.read("$DIR/has.json")?.view_of(), mut chain)?
+    assert chain.buckets_ok == 1
+    assert chain.buckets_bad == 0
+  }
+}
+
+test "a real bucket hashes to its name and its entries read" {
+  let name = "bucket-bff0722cb3e89655d3b71c3b517a3bc4b20456298e50073745342f28f6f68b7c.xdr.gz"
+  provide { std.sys.SystemFs } {
+    let raw = gunzip(std.sys.Fs.read("$DIR/$name")?, MOST)?
+    let bucket = read_bucket(raw.view_of(), bucket_name_hash(name))?
+    assert bucket.hash_ok
+    assert bucket.live == 2
+    assert bucket.init == 0
+    assert bucket.dead == 0
+  }
+}
+
+test "a bucket that does not hash to the name it is given is caught" {
+  let name = "bucket-bff0722cb3e89655d3b71c3b517a3bc4b20456298e50073745342f28f6f68b7c.xdr.gz"
+  provide { std.sys.SystemFs } {
+    let raw = gunzip(std.sys.Fs.read("$DIR/$name")?, MOST)?
+    let bucket = read_bucket(raw.view_of(), .Some([7; 32]))?
+    assert !bucket.hash_ok
+  }
+}

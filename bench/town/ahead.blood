@@ -1,0 +1,97 @@
+namespace town
+
+/// An address of a kind that came after the first contracts.
+fn Town.later_address(mut t: Town) -> stellar.xdr.ScAddress {
+  match t.below(4) {
+    0 => .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: 1, ed25519: t.people[t.below(PEOPLE)].public }),
+    1 => .ClaimableBalance(.ClaimableBalanceIdTypeV0([3; 32])),
+    2 => .LiquidityPool([4; 32]),
+    _ => .MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: [5; 32] }),
+  }
+}
+
+/// Something in which such an address can hide.
+fn Town.later_value(mut t: Town) -> stellar.xdr.ScVal {
+  let address: stellar.xdr.ScVal = .Address(t.later_address())
+  match t.below(8) {
+    0 | 1 => address,
+    2 => .Vec(.Some([.U32(1), .Vec(.Some([address]))])),
+    3 => .Map(.Some([stellar.xdr.ScMapEntry { key: address, val: .U32(1) }])),
+    4 => .Map(.Some([stellar.xdr.ScMapEntry { key: .U32(1), val: address }])),
+    5 => .ExecutableTag([97]),
+    6 => .ContractInstance(stellar.xdr.ScContractInstance { executable: .StellarAsset, storage: .Some([stellar.xdr.ScMapEntry { key: .U32(1), val: address }]) }),
+    _ => .ContractInstance(stellar.xdr.ScContractInstance { executable: .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: .Contract([5; 32]), tag: [97] }), storage: .None }),
+  }
+}
+
+fn Town.later_key(mut t: Town) -> stellar.xdr.LedgerKey {
+  match t.below(4) {
+    0 => .ContractData(stellar.xdr.LedgerKeyContractData { contract: t.later_address(), key: .U32(1), durability: .Persistent }),
+    1 | 2 => .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract([5; 32]), key: t.later_value(), durability: .Persistent }),
+    _ => .ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: [stellar.xdr.ConfigSettingId.ContractParallelComputeV0, .ScpTiming, .FrozenLedgerKeys, .FreezeBypassTxs][t.below(4)] }),
+  }
+}
+
+fn Town.later_creation(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.CreateContractArgsV2 {
+  let roll = t.below(4)
+  let address: stellar.xdr.ScAddress = if roll == 0 { t.later_address() } else { .Account(by) }
+  let executable: stellar.xdr.ContractExecutable = if roll == 1 { .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner: .Contract([5; 32]), tag: [97] }) } else { .Wasm([9; 32]) }
+  let contract_id_preimage: stellar.xdr.ContractIdPreimage = .Address(stellar.xdr.ContractIdPreimageFromAddress { address, salt: t.salt() })
+  stellar.xdr.CreateContractArgsV2 { contract_id_preimage, executable, constructor_args: if roll == 2 { [t.later_value()] } else { [] } }
+}
+
+/// A permission for something that not all versions know, or signed in a way that they do not know.
+fn Town.later_permission(mut t: Town, by: stellar.xdr.PublicKey) -> stellar.xdr.SorobanAuthorizationEntry {
+  let plain = stellar.xdr.InvokeContractArgs { contract_address: .Contract([5; 32]), function_name: [97], args: [] }
+  let roll = t.below(8)
+  let function: stellar.xdr.SorobanAuthorizedFunction = match roll {
+    0 => .ContractFn(stellar.xdr.InvokeContractArgs { args: [t.later_value()], ..plain.clone() }),
+    1 => .CreateContractV2HostFn(t.later_creation(by)),
+    2 => {
+      let new = t.later_creation(by)
+      .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: new.contract_id_preimage, executable: new.executable })
+    },
+    _ => .ContractFn(plain.clone()),
+  }
+  let inner = stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations: [] }
+  let root_invocation = if t.chance(70) { inner } else { stellar.xdr.SorobanAuthorizedInvocation { function: .ContractFn(plain), sub_invocations: [inner] } }
+  let address: stellar.xdr.ScAddress = if roll == 3 { t.later_address() } else { .Account(by) }
+  let signature: stellar.xdr.ScVal = if roll == 4 { t.later_value() } else { .Void }
+  let form = stellar.xdr.SorobanAddressCredentials { address, nonce: t.below(1_000_000).to_i64(), signature_expiration_ledger: t.ledger.header.ledger_seq + 5, signature }
+  let entry = stellar.xdr.SorobanAuthorizationEntry { credentials: if t.chance(20) { .SourceAccount } else { .Address(form) }, root_invocation }
+  match roll {
+    5 => stellar.tx.with_address(entry),
+    6 => stellar.tx.delegated(entry, [.Account(by)]),
+    7 => stellar.tx.countersigned(stellar.tx.delegated(entry, [t.later_address()]), 0, t.later_value()),
+    _ => entry,
+  }
+}
+
+/// Puts something into a call that not all versions with contracts know.
+fn Town.look_ahead(mut t: Town, by: stellar.xdr.PublicKey, mut draft: stellar.xdr.Transaction, mut order: Order) {
+  let .InvokeHostFunction(op) = draft.operations[0].body else {
+    order.data.resources.footprint.read_only.push(t.later_key())
+    return
+  }
+  match t.below(6) {
+    0 => order.data.resources.footprint.read_only.push(t.later_key()),
+    1 => if order.data.ext is .V0 { order.data.ext = .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: [] }) },
+    2 | 3 => {
+      let function: stellar.xdr.HostFunction = match op.host_function {
+        .InvokeContract(call) => {
+          let args = call.args.clone()
+          args.push(t.later_value())
+          .InvokeContract(stellar.xdr.InvokeContractArgs { contract_address: if t.chance(30) { t.later_address() } else { call.contract_address }, args, ..call.clone() })
+        },
+        .UploadContractWasm(code) => .UploadContractWasm(code.clone()),
+        .CreateContractV2(_) => .CreateContractV2(t.later_creation(by)),
+        .CreateContract(_) => {
+          let new = t.later_creation(by)
+          if t.chance(50) { .CreateContractV2(new) } else { .CreateContract(stellar.xdr.CreateContractArgs { contract_id_preimage: new.contract_id_preimage, executable: new.executable }) }
+        },
+      }
+      draft.operations[0].body = invoke(function, [])
+    },
+    _ => order.auth.push(t.later_permission(by)),
+  }
+}

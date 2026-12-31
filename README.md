@@ -1,0 +1,86 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bloodstellar/.github/main/brand/logo-dark.svg">
+    <img alt="Blood Stellar" src="https://raw.githubusercontent.com/bloodstellar/.github/main/brand/logo.svg" width="420">
+  </picture>
+</p>
+
+# core
+
+Stellar's protocol in [Blood](https://github.com/anomalyco/blood): reads, checks, applies and serves ledgers, with every operation of every protocol version from 0 to 30.
+
+[![CI](https://github.com/bloodstellar/core/actions/workflows/ci.yml/badge.svg)](https://github.com/bloodstellar/core/actions/workflows/ci.yml)
+
+> [!WARNING]
+> This is an experiment on a pre-alpha language, and nobody has audited it. Do not run a validator with it or trust it with money.
+
+To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything else is explained in [docs](https://github.com/bloodstellar/docs).
+
+## Packages
+
+| Package | What it does |
+|---|---|
+| `stellar.xdr` | All 495 types of Stellar's wire format, to decode, encode and skip |
+| `stellar.strkey` | Addresses and keys as text |
+| `stellar.values` | Values of contracts as JSON |
+| `stellar.tx` | Builds, signs and hashes transactions |
+| `stellar.ledger` | Finds the contract calls in a ledger without decoding all of it |
+| `stellar.state`, `stellar.buckets` | The entries of the ledger, and the bucket list that sums them up |
+| `stellar.apply` | Applies transactions and upgrades, and closes ledgers |
+| `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own |
+| `stellar.scp` | The Stellar Consensus Protocol |
+| `stellar.overlay` | Handshake and messages between nodes |
+| `stellar.archive` | Checks files of the history archive |
+
+And two programs: `rpc`, a server for the read side of Stellar's RPC, and `watch`, which listens to the votes of a live node.
+
+## Try it
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Rust, which builds the official contract host once. This downloads 230 MB, builds futurenet anew from its first ledger, and compares each of the 602,239 headers with the one that the network has:
+
+```sh
+git clone https://github.com/bloodstellar/core && cd core
+sh host/native/build.sh
+blood build apply_bench.main -o out/apply-bench --release --opt 2
+sh bench/history.sh data/futurenet 602239
+out/apply-bench replay data/futurenet
+```
+
+## Use it
+
+Add the packages that you want to your `package.blood`, then run `blood pkg lock`:
+
+```blood
+Dep {
+  name: "stellar.xdr"
+  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.1.0", path: "xdr" }
+}
+```
+
+## How it is checked
+
+| Compared with | What | Result |
+|---|---|---|
+| Public networks | Hashes of more than 1,767,000 ledger headers on futurenet, testnet and mainnet | all the same |
+| stellar-core 30.0.0 | 3,026 made-up networks that go through all versions, with 3,003,417 transactions | all the same |
+| Mainnet, single ledgers | 52,709 contract calls in versions 20 to 30: results, events and changes | the same, two of them but for rent. Another 8,390 cannot be judged, as what they read is not shown any more |
+| The consensus code of stellar-core | 600,000 recorded runs | all the same |
+| stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
+
+[How it is checked](https://github.com/bloodstellar/docs/blob/main/core/verification.md) tells what each of these covers, what it does not, and how to repeat it. Measurements against Rust and Go are in [benchmarks](https://github.com/bloodstellar/docs/blob/main/core/benchmarks.md).
+
+## Versions
+
+| Release | Blood | Stellar protocol | Compared with |
+|---|---|---|---|
+| 0.1.0 | 0.0.28 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1 |
+
+Until 1.0, a new minor version may break code that uses it. [Versions](https://github.com/bloodstellar/docs/blob/main/versions.md) has the rules.
+
+## Contributing
+
+Read [CONTRIBUTING](https://github.com/bloodstellar/.github/blob/main/CONTRIBUTING.md). Report security problems [in private](https://github.com/bloodstellar/core/security/advisories/new).
+
+## License
+
+[Apache 2.0](LICENSE). Blood Stellar is an independent project. It is not affiliated with or endorsed by the Stellar Development Foundation or the makers of Blood.
