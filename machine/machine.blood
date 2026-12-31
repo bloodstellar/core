@@ -39,6 +39,9 @@ fn make(code: [u8]) -> Code fails { Fault } {
   for custom in module.custom() { if about.is_none() && custom.name == ABOUT { about = .Some(custom.bytes.clone()) } }
   let .Some(about) = about else { fail BAD_CODE }
   if about.is_empty() { fail BAD_CODE }
+  // a kind that nobody knows is wrong before what follows it is too short
+  let w = Wire { bytes: about.clone() }
+  if w.peek(0)? != 0 { fail BAD_VALUE }
   let at: u64 = 0
   let .ScEnvMetaKindInterfaceVersion(version) = stellar.xdr.ScEnvMetaEntry.read(about, mut at) catch { e => fail fault_of_wire(e) }
   if version.protocol > VERSION || version.pre_release != 0 { fail BAD_CODE }

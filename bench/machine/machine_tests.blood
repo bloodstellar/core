@@ -61,6 +61,18 @@ fn with_table(n: u64) -> Vec<u8> {
   code
 }
 
+/// The same with something else in the place where it says which version of the network it is for.
+fn with_version(said: [u8]) -> Vec<u8> {
+  let file = idle()
+  let about: Vec<u8> = []
+  put_text(mut about, "contractenvmetav0")
+  // the usual one is the last section, with 12 bytes after its name
+  let code = file[0..file.len() - about.len() - 14].to_vec()
+  put(mut about, said)
+  section(mut code, 0, about)
+  code
+}
+
 /// Calls a contract on both machines. Tells how that ends and what differs.
 fn both_ends(net: Network, room: u64, code: Vec<u8>, is_ready: bool) -> (str, str) needs { stellar.apply.Contracts } fails { stellar.xdr.Error } {
   let c = counting(net, code, "go", .None)?
@@ -82,6 +94,24 @@ test "the network has room for a table of 1,000 functions and for no larger one"
     for is_ready in [true, false] {
       for n in [999u64, 1_000] { assert both_ends(net, room, with_table(n), is_ready)? == ("good", "") }
       for n in [1_001u64, 65_536] { assert both_ends(net, room, with_table(n), is_ready)? == ("failed: Error(Budget, ExceededLimit)", "") }
+    }
+  }
+}
+
+test "code that says wrongly what it is for fails in the same way on both machines" {
+  provide { stellar.host.Native, stellar.host.Hosts } {
+    let net = network()?
+    let room = stellar.apply.Contracts.room()
+    let said: [u8] = [0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0]
+    assert both_ends(net, room, with_version(said), false)? == ("good", "")
+    for kind in [0u8, 1] {
+      let start = said.to_vec()
+      start[0] = kind
+      for n in 0..12u64 {
+        let (end, what) = both_ends(net, room, with_version(start[0..n]), false)?
+        assert what == ""
+        assert end != "good"
+      }
     }
   }
 }

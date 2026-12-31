@@ -246,7 +246,7 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   let about: Vec<u8> = []
   put_text(mut about, "contractenvmetav0")
   let said: [u8] = [0, 0, 0, 0, 0, 0, 0, version.to_u8(), 0, 0, 0, 0]
-  put(mut about, if odd == 7 { said[0..d.below(12)] } else { said })
+  put(mut about, if odd == 7 { said[0..d.below(12)] } else if odd == 8 { [0u8, 0, 0, 1, 0, 0, 0, version.to_u8(), 0, 0, 0, 0][0..4 + d.below(9)] } else { said })
   section(mut file, 0, about)
   file
 }
