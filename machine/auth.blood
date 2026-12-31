@@ -61,8 +61,11 @@ struct Permission {
 /// A permission that a contract gives to others while it runs.
 struct Grant { address: u64, tree: Tree }
 
-@derive(Copy)
-struct Called { address: u64, name: u64 }
+/// Something that runs and can ask for permissions.
+enum Called {
+  Call { address: u64, name: u64 }
+  Make(stellar.xdr.CreateContractArgsV2)
+}
 
 /// A permission that an account is looking at.
 @derive(Copy)
@@ -174,16 +177,8 @@ fn Host.enter_auth(mut h: Host, frame: Frame) -> AuthMark fails { Fault } {
     h.vs.b.pay(COPY, HASH)?
     let address = h.vs.add_address(.Contract(contract))?
     h.vs.b.pay_list(LIST, 16, 1)?
-    h.auth.calls.push(Called { address, name: frame.name })
-    for i in 0..h.auth.permissions.len() {
-      if h.auth.permissions[i].is_busy { continue }
-      h.vs.b.pay_list(LIST, HANDLE, 1)?
-      h.auth.permissions[i].tree.matches.push(.None)
-    }
-    for i in 0..h.auth.grants.len() {
-      h.vs.b.pay_list(LIST, HANDLE, 1)?
-      h.auth.grants[i].tree.matches.push(.None)
-    }
+    h.auth.calls.push(.Call { address, name: frame.name })
+    h.enter_trees()?
   }
   h.vs.b.pay_list(LIST, PERMISSION_MARK, h.auth.permissions.len())?
   let permissions: Vec<Option<PermissionMark>> = Vec.with_capacity(h.auth.permissions.len())
@@ -205,6 +200,18 @@ fn Host.enter_auth(mut h: Host, frame: Frame) -> AuthMark fails { Fault } {
   let grants: Vec<Vec<bool>> = Vec.with_capacity(h.auth.grants.len())
   for g in h.auth.grants { grants.push(g.tree.mark(mut h.vs.b)?) }
   AuthMark { permissions, grants }
+}
+
+fn Host.enter_trees(mut h: Host) fails { Fault } {
+  for i in 0..h.auth.permissions.len() {
+    if h.auth.permissions[i].is_busy { continue }
+    h.vs.b.pay_list(LIST, HANDLE, 1)?
+    h.auth.permissions[i].tree.matches.push(.None)
+  }
+  for i in 0..h.auth.grants.len() {
+    h.vs.b.pay_list(LIST, HANDLE, 1)?
+    h.auth.grants[i].tree.matches.push(.None)
+  }
 }
 
 fn Tree.mark(t: Tree, mut b: Budget) -> Vec<bool> fails { Fault } {
@@ -323,15 +330,22 @@ fn wire_of_preimage(v: stellar.xdr.ContractIdPreimage) -> Vec<u8> {
 fn Host.require(mut h: Host, shop: Shop, address: u64, move args: Vec<u64>) fails { Fault } {
   let n = h.auth.calls.len()
   if n == 0 { fail AUTH_FAILED }
-  let own = h.auth.calls[n - 1]
-  h.vs.b.pay(COPY, HANDLE)?
-  let asked: Asked = .Call { address: own.address, name: own.name, args: move args }
+  let (asked, own): (Asked, Option<u64>) = match h.auth.calls[n - 1] {
+    .Call { address: contract, name } => {
+      h.vs.b.pay(COPY, HANDLE)?
+      (.Call { address: contract, name, args: move args }, .Some(contract))
+    },
+    .Make(making) => {
+      h.vs.b.pay_making(making)?
+      (.Make(making.clone()), .None)
+    },
+  }
   if n > 1 {
     // a contract that calls another one allows it to do so
-    if h.vs.order(h.auth.calls[n - 2].address, address)? is .Equal { return }
+    if h.auth.calls[n - 2] is .Call { address: caller, .. } && h.vs.order(caller, address)? is .Equal { return }
     for i in 0..h.auth.grants.len() {
       let giver = h.auth.grants[i].address
-      if h.vs.order(giver, own.address)? is .Equal { continue }
+      if own is .Some(contract) && h.vs.order(giver, contract)? is .Equal { continue }
       if h.vs.order(giver, address)? is .Equal && h.auth.grants[i].tree.allows(mut h.vs, asked, true)? { return }
     }
   }

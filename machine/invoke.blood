@@ -6,14 +6,37 @@ const NO_SUCH: Fault = .Of(.WasmVm(.MissingValue))
 const FORBIDDEN: Fault = .Of(.Context(.InvalidAction))
 
 /// Runs the function that a transaction asks for.
-fn Host.invoke(mut h: Host, shop: Shop, ask: stellar.xdr.InvokeContractArgs) -> stellar.xdr.ScVal fails { Fault } {
+fn Host.invoke(mut h: Host, shop: Shop, ask: stellar.xdr.HostFunction) -> stellar.xdr.ScVal fails { Fault } {
   let mark = h.enter_frame(Frame {})?
   let end = try { h.answer(shop, ask)? }
   let end = h.leave_frame(mark, end)?
   h.vs.give_out(end, .Other)?
 }
 
-fn Host.answer(mut h: Host, shop: Shop, ask: stellar.xdr.InvokeContractArgs) -> u64 fails { Fault } {
+fn Host.answer(mut h: Host, shop: Shop, ask: stellar.xdr.HostFunction) -> u64 fails { Fault } {
+  match ask {
+    .InvokeContract(call) => h.answer_call(shop, call)?,
+    .CreateContract(c) => {
+      let making = stellar.xdr.CreateContractArgsV2 { contract_id_preimage: c.contract_id_preimage.clone(), executable: c.executable.clone(), constructor_args: [] }
+      h.create(shop, h.deployer_of(making)?, making, [])?
+    },
+    .CreateContractV2(making) => {
+      let deployer = h.deployer_of(making)?
+      let args = h.vs.take_in_all(making.constructor_args)?
+      h.create(shop, deployer, making, move args)?
+    },
+    .UploadContractWasm(code) => h.upload(shop, code.clone())?,
+  }
+}
+
+/// Who a new contract gets its address from. That of an asset comes from the asset alone.
+fn Host.deployer_of(mut h: Host, making: stellar.xdr.CreateContractArgsV2) -> Option<u64> fails { Fault } {
+  let .Address(from) = making.contract_id_preimage else { return .None }
+  h.vs.b.pay(COPY, ADDRESS)?
+  .Some(h.vs.add_address(from.address)?)
+}
+
+fn Host.answer_call(mut h: Host, shop: Shop, ask: stellar.xdr.InvokeContractArgs) -> u64 fails { Fault } {
   let .Contract(contract) = ask.contract_address else { fail BAD_TYPE }
   let name = h.take_in_name(ask.function_name)?
   let args = h.vs.take_in_all(ask.args)?
@@ -57,20 +80,25 @@ fn Budget.pay_instance(mut b: Budget, data: stellar.xdr.ContractDataEntry) -> st
   instance.clone()
 }
 
-fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, text: [u8], move args: Vec<u64>) -> u64 fails { Fault } {
+fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, text: [u8], move args: Vec<u64>, way: Way) -> u64 fails { Fault } {
   let key = h.vs.b.data_key(contract, .LedgerKeyContractInstance, .Persistent)?
   let instance = h.instance(key)?
   h.vs.b.pay_list(LIST, HANDLE, args.len())?
   let hash = match instance.executable {
     .Wasm(hash) => hash,
-    .StellarAsset => { fail .Unable(.Asset) },
+    .StellarAsset => {
+      h.vs.b.pay(COPY, HASH)?
+      let mark = h.enter_frame(Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone() })?
+      let end = try { h.run_asset(shop)? }
+      return h.leave_frame(mark, end)?
+    },
     .ExternalRef(code) => h.follow(code)?,
   }
   // the memory that a contract starts with is its own, but only once it has started
   let before = h.frame.memory
   h.vs.b.pay(COPY, HASH)?
   let key = h.vs.b.code_key(hash)?
-  let frame = Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone() }
+  let frame = Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone(), may_lack: way == .Optional }
   if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
     let state = h.start(shop, ready, Inputs.of(ready.module), mut frame)?
     return h.run(shop, ready.module, mut state, text, move frame, before)?
@@ -174,7 +202,13 @@ fn Host.start(mut h: Host, shop: Shop, code: Code, inputs: Inputs, mut frame: Fr
     if !fits || code.version < FUNCTIONS[found].since { fail .Of(.WasmVm(.InvalidAction)) }
     frame.imports.push(found)
   }
-  stellar.engine.Instance.new(module, shop, mut h) catch { _ => fail OVER }
+  stellar.engine.Instance.new(module, shop, mut h) catch {
+    why => fail match why {
+      .Size => OVER,
+      .Data => Fault.Of(.WasmVm(.IndexBounds)),
+      .Import | .Elements | .Start => Fault.Of(.WasmVm(.InvalidAction)),
+    },
+  }
 }
 
 /// Calls a function of a contract that has started. `before` is what the caller had in memory of its
@@ -202,7 +236,12 @@ fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: st
   for arg in args { lent.push(h.lend(arg)?) }
   h.vs.b.pay(INVOKE, 0)?
   h.pay_name(h.frame.name, text)?
-  let function = function_named(module, text)?
+  let function = function_named(module, text) catch {
+    fault => {
+      if h.frame.may_lack && fault is .Of(.WasmVm(.MissingValue)) { return VOID }
+      fail fault
+    },
+  }
   if lent.len() > MOST_ARGS { fail BAD_CODE }
   if module.takes(function) != lent.len() { fail ODD_SIZE }
   if !module.takes_longs(function) { fail STRANGE }

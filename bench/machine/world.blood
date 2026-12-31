@@ -120,11 +120,11 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
   }
   if d.below(60) == 0 { args.push(.Void) }
   if d.below(400) == 0 { args = Vec.filled(33, .Void) }
-  let ask = stellar.xdr.InvokeContractArgs {
+  let ask: stellar.xdr.HostFunction = .InvokeContract(stellar.xdr.InvokeContractArgs {
     contract_address: if d.below(100) == 0 { d.address() } else { contract },
     function_name: std.bytes.of_str(name),
     args,
-  }
+  })
   d.finish(net, move entries, ask, [], [code], steps, 8_000_000)?
 }
 
@@ -133,7 +133,7 @@ fn Dice.finish(
   mut d: Dice,
   net: Network,
   move entries: Vec<Entry>,
-  ask: stellar.xdr.InvokeContractArgs,
+  ask: stellar.xdr.HostFunction,
   auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
   codes: Vec<Vec<u8>>,
   steps: Vec<str>,
@@ -178,7 +178,7 @@ fn Dice.finish(
   }
   let tx = net.tx.clone()
   tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources, resource_fee: 0 })
-  tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .InvokeContract(ask.clone()), auth: auth.clone() }) }]
+  tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: ask.clone(), auth: auth.clone() }) }]
   let terms = net.terms.clone()
   let header = net.header.clone()
   if d.often(20) { header.scp_value.close_time = d.number() }

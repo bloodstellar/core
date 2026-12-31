@@ -8,13 +8,8 @@ fn Host.on_code(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
       h.update(.Wasm(hash))?
     },
     .UpdateCurrentContractExecutableRef => {
-      let executable_owner = h.address_of(a[0])?
-      h.vs.b.visit(1)?
-      let tag = h.vs.bytes(a[1])?.to_vec()
-      h.vs.b.pay_list(LIST, 1, tag.len())?
-      let code = stellar.xdr.ContractExecutableExternalRef { executable_owner, tag }
-      let key = h.vs.b.tag_key(code)?
-      if !h.store.has(mut h.vs.b, key)? { fail NOT_THERE }
+      let code = h.reference(a[0], a[1])?
+      h.need_reference(code)?
       h.update(.ExternalRef(move code))?
     },
     .CreateExecutableTag => {

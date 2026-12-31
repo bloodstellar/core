@@ -59,6 +59,7 @@ fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: 
     .Calls => h.on_call(shop, f.import, a)?,
     .Auth => h.on_auth(shop, f.import, a)?,
     .Code => h.on_code(f.import, a)?,
+    .Create => h.on_create(shop, f.import, a)?,
     .Numbers => h.on_number(f.import, a)?,
     .Tables => h.on_table(f.import, a, mut memory)?,
     .Lists => h.on_list(f.import, a, mut memory)?,

@@ -200,7 +200,7 @@ fn Dice.probe(mut d: Dice, args: [stellar.xdr.ScVal]) -> (Vec<u8>, Vec<str>) {
   (d.file(p, start, if d.often(97) { 30 } else { 20 + d.below(11) }), p.steps.clone())
 }
 
-/// Puts a contract together, with what is in its memory at the start.
+/// Puts a contract together, with what is in its memory at the start. Some of them cannot run.
 fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   let file: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
   let types = TYPES.to_vec()
@@ -213,15 +213,22 @@ fn Dice.file(mut d: Dice, p: Probe, start: Vec<u8>, version: u64) -> Vec<u8> {
   section(mut file, 1, types)
   section(mut file, 2, p.import_section())
   section(mut file, 3, row([[p.count.to_u8()].to_vec(), p.functions.clone()]))
-  section(mut file, 4, [1, 0x70, 0, 1])
+  let odd = if d.is_calm { 200 } else { d.below(200) }
+  section(mut file, 4, if odd == 0 { [1u8, 0x70, 0, 0xE9, 7].to_vec() } else if odd == 1 { [1u8, 0x70, 0, 0xE8, 7].to_vec() } else { [1u8, 0x70, 0, 1].to_vec() })
   let most = 1 + d.below(12).to_u8()
-  section(mut file, 5, if d.often(50) { [1u8, 1, 1, most].to_vec() } else { [1u8, 0, 1].to_vec() })
+  section(mut file, 5, if odd == 2 { [1u8, 0, 0xB8, 23].to_vec() } else if d.often(50) { [1u8, 1, 1, most].to_vec() } else { [1u8, 0, 1].to_vec() })
   let memory: Vec<u8> = []
   put_text(mut memory, if d.often(98) { "memory" } else { "m" })
   section(mut file, 6, [1, 0x7F, 1, 0x41, 0, 0x0B])
   section(mut file, 7, row([[(p.count + 2).to_u8()].to_vec(), p.exports.clone(), memory, [2u8, 0, 1, 'g', 3, 0].to_vec()]))
+  if odd == 3 && std.slice.find_index(p.functions, |x| x == SILENT) is .Some(at) {
+    let start: Vec<u8> = []
+    leb(mut start, p.imports.len() + at)
+    section(mut file, 8, start)
+  }
+  if odd == 4 || odd == 5 { section(mut file, 9, [1, 0, 0x41, odd.to_u8() - 4, 0x0B, 1, 0]) }
   section(mut file, 10, row([[p.count.to_u8()].to_vec(), p.code.clone()]))
-  let data: Vec<u8> = [1, 0, 0x41, 0, 0x0B]
+  let data: Vec<u8> = if odd == 6 { [1, 0, 0x41, 0xF6, 0xFF, 3, 0x0B] } else { [1, 0, 0x41, 0, 0x0B] }
   leb(mut data, start.len())
   put(mut data, start)
   section(mut file, 11, data)

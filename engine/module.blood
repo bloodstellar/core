@@ -416,6 +416,25 @@ pub fn Module.counts(m: Module) -> view Counts { m.counts }
 
 pub fn Module.has_start(m: Module) -> bool { m.start.is_some() }
 
+/// If the network can count what a module is made of. It turns away those that start by themselves, that
+/// take a first value from outside, or that have more for their memory and their table than there is room.
+pub fn Module.can_be_counted(m: Module) -> bool {
+  if m.start.is_some() { return false }
+  for g in m.globals { if g.start is .Global(_) { return false } }
+  let bytes: u64 = 0
+  for d in m.data {
+    if d.at is .Some(.Global(_)) { return false }
+    bytes += d.bytes.len()
+  }
+  let items: u64 = 0
+  for e in m.elements {
+    if e.at is .Some(.Global(_)) { return false }
+    items += e.functions.len()
+  }
+  let room = if m.memory() is .Some(size) { size.least * PAGE } else { 0 }
+  room <= std.u32.MAX.to_u64() && bytes <= room && items <= m.counts.table_entries
+}
+
 pub fn Module.memory(m: Module) -> Option<Limits> { if m.memories.is_empty() { .None } else { .Some(m.memories[0]) } }
 
 /// How many arguments a function takes.

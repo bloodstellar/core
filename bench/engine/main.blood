@@ -144,7 +144,7 @@ fn compare_with(mut t: Tally, name: str, file: [u8], seed: u64, good: bool, most
   let host = Host { shared: false }
   for e in m.exports() { if e.name == "memory" && e.kind == .Memory { host.shared = true } }
   let s = stellar.engine.Instance.new(m, (), mut host) catch {
-    stellar.engine.Refused { reason } => {
+    reason => {
       t.idle += 1
       if place != 1 {
         wrong(mut t, name, "only here cannot run: $reason")

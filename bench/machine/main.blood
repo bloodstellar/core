@@ -43,6 +43,10 @@ fn Tally.report(t: Tally) -> u8 needs { std.sys.Stdio } {
       let n = t.steps.lookup_str("${f.0}.${f.1}") ?? 0
       if n < FEW { missed.push(" ${f.0}.${f.1} $n") }
     }
+    for name in ACTIONS {
+      let n = t.steps.lookup_str("asset $name") ?? 0
+      if n < FEW { missed.push(" $name $n") }
+    }
     if !missed.is_empty() { std.sys.Stdio.eprintln("seldom in a call that went well:$missed") }
   }
   std.sys.Stdio.eprintln("${t.calls} calls, ${t.good} good, ${t.unable} not possible yet, ${t.wrong} differ")
@@ -151,8 +155,8 @@ fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.C
       }
     }
   }
-  if c.tx.body.operations[0].body is .InvokeHostFunction(op) && op.host_function is .InvokeContract(ask) {
-    std.sys.Stdio.eprintln("  ${std.text.from_utf8_lossy(ask.function_name)}, ready ${c.is_ready}, restored ${c.scene.restored}")
+  if c.tx.body.operations[0].body is .InvokeHostFunction(op) {
+    std.sys.Stdio.eprintln("  ready ${c.is_ready}, restored ${c.scene.restored}")
     std.sys.Stdio.eprintln("  ${c.steps}")
     for entry in op.auth {
       let (address, signature, extra) = match entry.credentials {
@@ -163,7 +167,14 @@ fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.C
       }
       std.sys.Stdio.eprintln("    permission of $address, $extra, signature $signature")
     }
-    for arg in ask.args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
+    let (what, args): (str, Vec<stellar.xdr.ScVal>) = match op.host_function {
+      .InvokeContract(ask) => (std.text.from_utf8_lossy(ask.function_name), ask.args.clone()),
+      .CreateContract(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }}", []),
+      .CreateContractV2(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }} with", making.constructor_args.clone()),
+      .UploadContractWasm(code) => ("upload ${code.len()} bytes", []),
+    }
+    std.sys.Stdio.eprintln("  $what")
+    for arg in args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
   }
 }
 

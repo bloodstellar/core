@@ -19,6 +19,7 @@ fn Wire.number(mut w: Wire) -> u32 fails { Fault } { stellar.xdr.read_u32(w.byte
 /// A number that is still to be read. What is wrong with it counts before that the bytes end.
 fn Wire.peek(w: Wire, ahead: u64) -> u32 fails { Fault } {
   let at = w.at + ahead
+  if at > w.bytes.len() { fail fault_of_wire(stellar.xdr.Error.End) }
   stellar.xdr.read_u32(w.bytes, mut at) catch { e => fail fault_of_wire(e) }
 }
 

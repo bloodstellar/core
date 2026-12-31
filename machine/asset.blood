@@ -1,0 +1,456 @@
+namespace stellar.machine
+
+// The contract of an asset, which is a part of the network and has no code. For accounts it moves the
+// balances that they have anyway, for contracts it keeps balances of its own.
+
+const NOT_SUPPORTED: Fault = .Of(.Contract(2))
+const ALREADY_THERE: Fault = .Of(.Contract(3))
+const NO_ACCOUNT: Fault = .Of(.Contract(6))
+const NEGATIVE: Fault = .Of(.Contract(8))
+const NO_ALLOWANCE: Fault = .Of(.Contract(9))
+const NO_BALANCE: Fault = .Of(.Contract(10))
+const NOT_AUTHORIZED: Fault = .Of(.Contract(11))
+const TOO_MUCH: Fault = .Of(.Contract(12))
+const NO_LINE: Fault = .Of(.Contract(13))
+const NO_RESERVE: Fault = .Of(.Contract(14))
+const TOO_MANY_LINES: Fault = .Of(.Contract(15))
+
+const DAY: u64 = 17_280
+const INSTANCE_LASTS: u64 = 7 * DAY
+const BALANCE_LASTS: u64 = 30 * DAY
+const DECIMALS: u64 = 7
+
+/// The functions of the contract, in the order that the network looks for them, and what they take:
+/// an address, one that may have a number, an amount, a number, yes or no, or bytes.
+const ASSET_FUNCTIONS: [(str, str); 18] = [
+  ("init_asset", "x"),
+  ("allowance", "aa"),
+  ("approve", "aaiu"),
+  ("balance", "a"),
+  ("authorized", "a"),
+  ("transfer", "ami"),
+  ("transfer_from", "aaai"),
+  ("burn", "ai"),
+  ("burn_from", "aai"),
+  ("clawback", "ai"),
+  ("set_authorized", "ab"),
+  ("mint", "ai"),
+  ("set_admin", "a"),
+  ("admin", ""),
+  ("decimals", ""),
+  ("name", ""),
+  ("symbol", ""),
+  ("trust", "a"),
+]
+
+/// Runs the function that the frame is about.
+fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
+  let name = h.frame.name
+  let found: Option<u64> = .None
+  for i in 0..ASSET_FUNCTIONS.len() { if h.vs.order_name(name, std.bytes.of_str(ASSET_FUNCTIONS[i].0))? is .Equal { found = .Some(i) } }
+  let .Some(at) = found else { fail BAD_VALUE }
+  let takes = std.bytes.of_str(ASSET_FUNCTIONS[at].1)
+  let args = h.frame.args.clone()
+  if args.len() != takes.len() { fail .Of(.Context(.UnexpectedSize)) }
+  let amount = amount_of(0)
+  for i in 0..args.len() {
+    match takes[i] {
+      'a' => need_type(args[i], ADDRESS_OBJECT)?,
+      'm' => { if type_of(args[i]) != MUXED_OBJECT { need_type(args[i], ADDRESS_OBJECT)? } },
+      'i' => { amount = h.vs.amount(args[i])? },
+      'u' => need_type(args[i], U32)?,
+      'b' => { if args[i] != TRUE && args[i] != FALSE { fail BAD_TYPE } },
+      _ => need_type(args[i], BYTES_OBJECT)?,
+    }
+  }
+  match ASSET_FUNCTIONS[at].0 {
+    "init_asset" => h.init_asset(args[0])?,
+    "allowance" => {
+      h.keep_instance()?
+      let left = h.allowance(args[0], args[1])?
+      return h.vs.make_amount(left)?
+    },
+    "approve" => {
+      if is_negative(amount) { fail NEGATIVE }
+      h.ask(shop, args[0])?
+      h.keep_instance()?
+      for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
+      h.allow(args[0], args[1], amount, args[3])?
+      let name = h.name("approve")?
+      let title = h.title()?
+      let topics = h.vs.new_list([name, args[0], args[1], title])?
+      let amount = h.vs.make_amount(amount)?
+      let data = h.vs.new_list([amount, args[3]])?
+      h.say(topics, data)?
+    },
+    "balance" => {
+      h.keep_instance()?
+      let balance = h.balance(args[0])?
+      return h.vs.make_amount(balance)?
+    },
+    "authorized" => {
+      h.keep_instance()?
+      return if h.is_authorized(args[0])? { TRUE } else { FALSE }
+    },
+    "transfer" => {
+      if is_negative(amount) { fail NEGATIVE }
+      let to = if type_of(args[1]) == MUXED_OBJECT { h.plain_address(args[1])? } else { args[1] }
+      h.ask(shop, args[0])?
+      h.keep_instance()?
+      h.spend(args[0], amount)?
+      h.receive(to, amount)?
+      let id: Option<u64> = if type_of(args[1]) == MUXED_OBJECT { .Some(h.muxed_id(args[1])?) } else { .None }
+      h.say_transfer(args[0], to, id, amount)?
+    },
+    "transfer_from" => {
+      if is_negative(amount) { fail NEGATIVE }
+      h.ask(shop, args[0])?
+      h.keep_instance()?
+      h.spend_allowance(args[1], args[0], amount)?
+      h.spend(args[1], amount)?
+      h.receive(args[2], amount)?
+      h.say_transfer(args[1], args[2], .None, amount)?
+    },
+    "burn" => {
+      h.check_burn(args[0], amount)?
+      h.ask(shop, args[0])?
+      h.keep_instance()?
+      h.spend(args[0], amount)?
+      h.say_amount("burn", args[0], .None, amount)?
+    },
+    "burn_from" => {
+      h.check_burn(args[1], amount)?
+      h.ask(shop, args[0])?
+      h.keep_instance()?
+      h.spend_allowance(args[1], args[0], amount)?
+      h.spend(args[1], amount)?
+      h.say_amount("burn", args[1], .None, amount)?
+    },
+    "clawback" => {
+      if is_negative(amount) { fail NEGATIVE }
+      h.vs.b.pay(COPY, SHARED)?
+      h.check_clawback(args[0])?
+      if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
+      h.ask_admin(shop)?
+      h.keep_instance()?
+      h.vs.b.pay(COPY, SHARED)?
+      h.take(args[0], amount)?
+      h.say_amount("clawback", args[0], .None, amount)?
+    },
+    "set_authorized" => {
+      h.ask_admin(shop)?
+      h.keep_instance()?
+      h.vs.b.pay(COPY, SHARED)?
+      h.authorize(args[0], args[1] == TRUE)?
+      let topics = h.topics("set_authorized", args[0])?
+      h.say(topics, args[1])?
+    },
+    "mint" => {
+      if is_negative(amount) { fail NEGATIVE }
+      if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
+      h.ask_admin(shop)?
+      h.keep_instance()?
+      h.receive(args[0], amount)?
+      h.say_amount("mint", args[0], .None, amount)?
+    },
+    "set_admin" => {
+      let old = h.ask_admin(shop)?
+      h.keep_instance()?
+      h.vs.b.pay(COPY, SHARED)?
+      h.put_admin(args[0])?
+      let topics = h.topics("set_admin", old)?
+      h.say(topics, args[0])?
+    },
+    "admin" => { return h.admin()? },
+    "decimals" => { return number(DECIMALS) },
+    "name" => { return h.about()?[1] },
+    "symbol" => { return h.about()?[2] },
+    _ => {
+      h.keep_instance()?
+      h.trust(shop, args[0])?
+    },
+  }
+  VOID
+}
+
+/// Pays for looking at values that are objects, which the network does for all that it hands to itself.
+fn Values.look_at(mut vs: Values, values: [u64]) fails { Fault } { for v in values { if is_object(v) { vs.b.visit(1)? } } }
+
+/// Something that the contract keeps, if it is there.
+fn Host.kept(mut h: Host, key: u64, place: Place) -> Option<u64> fails { Fault } {
+  h.vs.look_at([key])?
+  if !h.has(key, place)? { return .None }
+  .Some(h.kept_for_sure(key, place)?)
+}
+
+fn Host.kept_for_sure(mut h: Host, key: u64, place: Place) -> u64 fails { Fault } {
+  h.vs.look_at([key])?
+  let v = h.get(key, place)?
+  h.vs.look_at([v])?
+  v
+}
+
+fn Host.keep(mut h: Host, key: u64, v: u64, place: Place) fails { Fault } {
+  h.vs.look_at([key, v])?
+  h.put(key, v, place)?
+}
+
+fn Host.keep_longer(mut h: Host, k: u64, place: Place, threshold: u64, to: u64) fails { Fault } {
+  h.vs.look_at([k])?
+  let key = h.key(k, place)?
+  h.extend(key, .To { threshold: threshold.to_u32(), to: to.to_u32() })?
+}
+
+fn Host.keep_instance(mut h: Host) fails { Fault } { let _ = h.on_ledger(.ExtendCurrentContractInstanceAndCodeTtl, [number(INSTANCE_LASTS - DAY), number(INSTANCE_LASTS)])? }
+
+/// Asks for the permission of an address for what was called.
+fn Host.ask(mut h: Host, shop: Shop, address: u64) fails { Fault } {
+  h.vs.look_at([address])?
+  h.vs.b.pay_list(LIST, HANDLE, h.frame.args.len())?
+  h.require(shop, address, h.frame.args.clone())?
+}
+
+fn Host.ask_admin(mut h: Host, shop: Shop) -> u64 fails { Fault } {
+  let admin = h.admin()?
+  h.ask(shop, admin)?
+  admin
+}
+
+/// A name of something that the contract keeps.
+fn Host.tag(mut h: Host, name: str) -> u64 fails { Fault } {
+  let v = h.name(name)?
+  h.vs.new_list([v])?
+}
+
+fn Host.tag_with(mut h: Host, name: str, more: u64) -> u64 fails { Fault } {
+  let v = h.name(name)?
+  h.vs.new_list([v, more])?
+}
+
+fn Host.admin(mut h: Host) -> u64 fails { Fault } {
+  let key = h.tag("Admin")?
+  let v = h.kept_for_sure(key, .Own)?
+  need_type(v, ADDRESS_OBJECT)?
+  v
+}
+
+fn Host.put_admin(mut h: Host, admin: u64) fails { Fault } {
+  let key = h.tag("Admin")?
+  h.keep(key, admin, .Own)?
+}
+
+/// What the contract says about its asset: how many decimals it has, its long and its short name.
+fn Host.about(mut h: Host) -> Vec<u64> fails { Fault } {
+  let v = h.kept_for_sure(h.name("METADATA")?, .Own)?
+  let f = h.vs.fields(v, ["decimal", "name", "symbol"])?
+  need_type(f[0], U32)?
+  need_type(f[1], STRING_OBJECT)?
+  need_type(f[2], STRING_OBJECT)?
+  f
+}
+
+fn Host.title(mut h: Host) -> u64 fails { Fault } { h.about()?[1] }
+
+/// Which asset the contract is for, as it has noted it itself.
+enum Noted {
+  Native
+  Credit { size: u64, code: u64, issuer: u64 }
+}
+
+fn Host.noted(mut h: Host) -> Noted fails { Fault } {
+  let v = h.kept_for_sure(h.tag("AssetInfo")?, .Own)?
+  let case = h.vs.case_of(v, ["Native", "AlphaNum4", "AlphaNum12"])?
+  if case == 0 { return .Native }
+  let f = h.vs.fields(h.vs.item_of(v, 1)?, ["asset_code", "issuer"])?
+  need_type(f[0], STRING_OBJECT)?
+  h.vs.need_bytes(f[1], HASH)?
+  .Credit { size: if case == 1 { 4 } else { 12 }, code: f[0], issuer: f[1] }
+}
+
+/// The code of an asset, which is kept as a string.
+fn Values.asset_code(mut vs: Values, v: u64, size: u64) -> Vec<u8> fails { Fault } {
+  vs.b.visit(2)?
+  let code = vs.bytes(v)?.to_vec()
+  if code.len() != size { fail .Of(.Value(.UnexpectedSize)) }
+  vs.b.visit(1)?
+  vs.b.pay(COPY, size)?
+  code
+}
+
+fn Host.asset(mut h: Host) -> stellar.xdr.Asset fails { Fault } {
+  let .Credit { size, code, issuer } = h.noted()? else { return .Native }
+  let key: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(h.hash_of(issuer)?)
+  let text = h.vs.asset_code(code, size)?
+  if size == 4 { .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code: [text[0], text[1], text[2], text[3]], issuer: key }) } else {
+    let asset_code: [u8; 12] = [0; 12]
+    for i in 0..12 { asset_code[i] = text[i] }
+    .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code, issuer: key })
+  }
+}
+
+fn Host.is_issuer(mut h: Host, address: u64) -> bool fails { Fault } {
+  let .Credit { issuer, .. } = h.noted()? else { return false }
+  let key = h.hash_of(issuer)?
+  h.vs.b.pay(COPY, HASH)?
+  let own = h.vs.add_address(.Account(.PublicKeyTypeEd25519(key)))?
+  h.vs.order(own, address)? is .Equal
+}
+
+fn Host.check_burn(mut h: Host, from: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  if is_negative(amount) { fail NEGATIVE }
+  if h.noted()? is .Native { fail NOT_SUPPORTED }
+  if h.is_issuer(from)? { fail NOT_SUPPORTED }
+}
+
+fn Host.init_asset(mut h: Host, wire: u64) fails { Fault } {
+  let key = h.tag("AssetInfo")?
+  h.vs.look_at([key])?
+  if h.has(key, .Own)? { fail ALREADY_THERE }
+  let asset = h.read_asset_wire(wire)?
+  let (code, issuer): (Vec<u8>, [u8; 32]) = match asset {
+    .Native => ([], [0; 32]),
+    .CreditAlphanum4(stellar.xdr.AlphaNum4 { asset_code, issuer: .PublicKeyTypeEd25519(key) }) => (asset_code.to_vec(), key),
+    .CreditAlphanum12(stellar.xdr.AlphaNum12 { asset_code, issuer: .PublicKeyTypeEd25519(key) }) => (asset_code.to_vec(), key),
+  }
+  if !code.is_empty() && !is_good_code(code) { fail BAD_VALUE }
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.pay(COPY, ASSET)?
+  if h.contract_from(.Asset(asset))? != h.contract() { fail .Of(.Context(.InternalError)) }
+  if code.is_empty() {
+    let key = h.tag("AssetInfo")?
+    let info = h.tag("Native")?
+    h.keep(key, info, .Own)?
+  } else {
+    h.vs.b.pay(COPY, HASH)?
+    let admin = h.vs.add_address(.Account(.PublicKeyTypeEd25519(issuer)))?
+    h.put_admin(admin)?
+    let text = h.vs.copy_text(code)?
+    h.vs.b.pay(COPY, HASH)?
+    let key = h.vs.copy_bytes(issuer.to_vec())?
+    h.vs.need_bytes(key, HASH)?
+    let tag = h.tag("AssetInfo")?
+    let name = h.name(if code.len() == 4 { "AlphaNum4" } else { "AlphaNum12" })?
+    let pairs: Vec<(str, u64)> = [("asset_code", text), ("issuer", key)]
+    let inside = h.new_table(pairs)?
+    let info = h.vs.new_list([name, inside])?
+    h.keep(tag, info, .Own)?
+  }
+  h.describe()?
+}
+
+/// If the code of an asset is one that the network takes.
+fn is_good_code(code: Vec<u8>) -> bool {
+  let n: u64 = 0
+  for i in 0..code.len() {
+    if code[i] == 0 { continue }
+    // all that is empty has to be at the end
+    if n < i || letter(code[i]).is_none() || code[i] == '_' { return false }
+    n += 1
+  }
+  n > 0 && (n > 4 || code.len() == 4)
+}
+
+fn Values.copy_text(mut vs: Values, text: Vec<u8>) -> u64 fails { Fault } {
+  vs.b.pay_list(LIST, 1, text.len())?
+  vs.add(STRING_OBJECT, .One(.String(text.clone())))?
+}
+
+const ADDRESS_TEXT: u64 = 56
+
+/// Notes what the asset is called.
+fn Host.describe(mut h: Host) fails { Fault } {
+  let (long, brief) = match h.noted()? {
+    .Native => {
+      let name = h.vs.copy_text(std.bytes.of_str("native"))?
+      (name, name)
+    },
+    .Credit { size, code, issuer } => {
+      let text = h.vs.asset_code(code, size)?
+      h.vs.b.pay(ALLOC, 4 * size + 1 + 2 * ADDRESS_TEXT)?
+      let shown: Vec<u8> = []
+      for i in 0..size {
+        // a code of twelve letters always shows five, so that it is never taken for one of four
+        if text[i] == 0 && (size == 4 || i > 4) { break }
+        if text[i] == 0 { put_text(mut shown, "\\x00") } else { shown.push(text[i]) }
+      }
+      let brief = h.vs.copy_text(shown)?
+      let key = h.hash_of(issuer)?
+      shown.push(':')
+      put_text(mut shown, stellar.strkey.show(.Account(key)))
+      (h.vs.copy_text(shown)?, brief)
+    },
+  }
+  let pairs: Vec<(str, u64)> = [("decimal", number(DECIMALS)), ("name", long), ("symbol", brief)]
+  let table = h.new_table(pairs)?
+  h.keep(h.name("METADATA")?, table, .Own)?
+}
+
+fn put_text(mut out: Vec<u8>, text: str) { out.push_bytes(std.bytes.of_str(text)) }
+
+/// The address that is in one with a number.
+fn Host.plain_address(mut h: Host, v: u64) -> u64 fails { Fault } {
+  h.vs.look_at([v])?
+  let address = h.on_code(.GetAddressFromMuxedAddress, [v])?
+  h.vs.look_at([address])?
+  address
+}
+
+fn Host.muxed_id(mut h: Host, v: u64) -> u64 fails { Fault } {
+  h.vs.look_at([v])?
+  let id = h.on_code(.GetIdFromMuxedAddress, [v])?
+  h.vs.look_at([id])?
+  if !is_object(id) { return body(id) }
+  h.vs.b.visit(2)?
+  h.vs.b.pay(COPY, HANDLE)?
+  h.vs.pieces(id)?[0]
+}
+
+fn Host.say(mut h: Host, topics: u64, data: u64) fails { Fault } {
+  h.vs.look_at([topics, data])?
+  h.record(topics, data, .Contract)?
+}
+
+fn Host.topics(mut h: Host, name: str, address: u64) -> u64 fails { Fault } {
+  let name = h.name(name)?
+  let title = h.title()?
+  h.vs.new_list([name, address, title])?
+}
+
+/// Tells that an amount came to an address or went away from it. The address may have come with a number.
+fn Host.say_amount(mut h: Host, name: str, address: u64, id: Option<u64>, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  let topics = h.topics(name, address)?
+  let data = h.amount_with(id, amount)?
+  h.say(topics, data)?
+}
+
+fn Host.amount_with(mut h: Host, id: Option<u64>, amount: stellar.xdr.Int128Parts) -> u64 fails { Fault } {
+  let .Some(id) = id else { return h.vs.make_amount(amount)? }
+  let table = h.vs.add(MAP_OBJECT, .Table([]))?
+  h.vs.b.visit(1)?
+  let v = h.vs.make_amount(amount)?
+  table = h.with_pair(table, h.name("amount")?, v)?
+  let name = h.name("to_muxed_id")?
+  let v = h.vs.make_number(.U64(id), U64_OBJECT)?
+  h.with_pair(table, name, v)?
+}
+
+/// A table with one more pair.
+fn Host.with_pair(mut h: Host, table: u64, key: u64, val: u64) -> u64 fails { Fault } {
+  h.vs.look_at([table, key, val])?
+  let nothing: [u8; 0] = []
+  let made = h.on_table(.MapPut, [table, key, val], mut nothing)?
+  h.vs.b.visit(1)?
+  made
+}
+
+/// What comes from the issuer is new, and what goes there is gone.
+fn Host.say_transfer(mut h: Host, from: u64, to: u64, id: Option<u64>, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  let is_same = h.vs.order(from, to)? is .Equal
+  if !is_same && h.is_issuer(from)? { return h.say_amount("mint", to, id, amount)? }
+  if !is_same && h.is_issuer(to)? { return h.say_amount("burn", from, .None, amount)? }
+  let name = h.name("transfer")?
+  let title = h.title()?
+  let topics = h.vs.new_list([name, from, to, title])?
+  let data = h.amount_with(id, amount)?
+  h.say(topics, data)?
+}

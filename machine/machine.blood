@@ -15,7 +15,8 @@ pub fn Shop.new() -> Shop { Shop { ready: Map.new() } }
 pub fn Shop.learn(mut shop: Shop, code: [u8]) {
   let name = stellar.apply.Name { hash: std.crypto.sha256(code) }
   if shop.ready.contains(name) { return }
-  if (try make(code)).ok() is .Some(ready) { let _ = shop.ready.put(name, ready) }
+  // what new code has to have, old code has to have as well to stay ready
+  if (try make(code)).ok() is .Some(ready) && ready.module.can_be_counted() { let _ = shop.ready.put(name, ready) }
 }
 
 pub fn Shop.forget(mut shop: Shop, name: stellar.apply.Name) { let _ = shop.ready.remove(name) }
@@ -54,7 +55,6 @@ pub fn call(
   if header.ledger_version != VERSION { return .Unable("only version $VERSION of the protocol is built yet") }
   let .V1(data) = tx.body.ext else { return .Done(broken("the call has no resources")) }
   let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Done(broken("the transaction calls no contract")) }
-  let .InvokeContract(ask) = op.host_function else { return .Unable("contracts can only be called yet, not made") }
   let sizes = sizes_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
   let budget = Budget.new(terms, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
   let job = Job {
@@ -62,6 +62,7 @@ pub fn call(
     archival: terms.settings.archival,
     sequence: header.ledger_seq,
     time: header.scp_value.close_time,
+    reserve: header.base_reserve,
     prices: Rent {
       keep: terms.keep,
       write: terms.write,
@@ -70,7 +71,7 @@ pub fn call(
       temporary: terms.settings.archival.temp_rent_rate_denominator,
     },
   }
-  let yield = job.run(shop, sizes, data.resources.footprint, ask, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
+  let yield = job.run(shop, sizes, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
     fault => match fault {
       .Unable(gap) => return .Unable(gap.show()),
       .Of(error) => {
@@ -115,6 +116,7 @@ struct Job {
   archival: stellar.xdr.StateArchivalSettings
   sequence: u32
   time: u64
+  reserve: u32
   prices: Rent
 }
 
@@ -122,6 +124,15 @@ struct Job {
 fn Job.until(j: Job, ttl: u32) -> Option<u32> {
   let last = j.sequence.to_u64() + ttl.saturating_sub(1).to_u64()
   if last > std.u32.MAX.to_u64() { .None } else { .Some(last.to_u32()) }
+}
+
+/// The values that come with what a transaction asks for.
+fn args_of(ask: stellar.xdr.HostFunction) -> Vec<stellar.xdr.ScVal> {
+  match ask {
+    .InvokeContract(call) => call.args.clone(),
+    .CreateContractV2(making) => making.constructor_args.clone(),
+    .CreateContract(_) | .UploadContractWasm(_) => [],
+  }
 }
 
 const SOURCE_SIZE: u64 = 36
@@ -133,7 +144,7 @@ fn Job.run(
   shop: Shop,
   sizes: Sizes,
   footprint: stellar.xdr.LedgerFootprint,
-  ask: stellar.xdr.InvokeContractArgs,
+  ask: stellar.xdr.HostFunction,
   auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
   source: [u8; 32],
   scene: stellar.apply.Scene,
@@ -165,7 +176,7 @@ fn Job.run(
     if sizes.permissions[i] > SHORT_WIRE { need(MOST_STEPS, steps_of_permission(auth[i]))? }
   }
   j.b.pay(READ, sizes.function)?
-  if sizes.function > SHORT_WIRE { for arg in ask.args { need(MOST_STEPS - 3, steps_of(arg))? } }
+  if sizes.function > SHORT_WIRE { for arg in args_of(ask) { need(MOST_STEPS - 3, steps_of(arg))? } }
   j.b.pay(READ, SOURCE_SIZE)?
   // the budget goes with the host while the contract runs, and comes back in any case
   let empty = Budget { work_prices: [], memory_prices: [], most_work: 0, most_memory: 0 }
@@ -173,7 +184,7 @@ fn Job.run(
     vs: Values { b: std.mem.replace(mut j.b, move empty), things: [] },
     store: move store,
     auth: Auth {},
-    now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl },
+    now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl, reserve: j.reserve },
     temporary_until: j.until(j.archival.min_temporary_ttl),
     persistent_until,
   }

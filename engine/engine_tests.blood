@@ -16,7 +16,7 @@ fn one(body: [u8]) -> Vec<u8> {
   file
 }
 
-fn answer(body: [u8], n: u64, mut fuel: u64) -> Result<u64, Trap> fails { Refused } {
+fn answer(body: [u8], n: u64, mut fuel: u64) -> Result<u64, Trap> fails { Refused, Misfit } {
   let m = load(one(body))?
   let host = Nobody {}
   let s = Instance.new(m, (), mut host)?

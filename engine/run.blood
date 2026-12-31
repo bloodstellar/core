@@ -49,14 +49,32 @@ const CALL_LIMIT: u64 = 1_024
 const BYTES_PER_COST: u64 = 64
 const ITEMS_PER_COST: u64 = 8
 
-/// Makes the state of a module. Fails if its memory is not allowed or its segments do not fit.
-pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance fails { Refused } {
-  need(m.start.is_none(), "a module may not start by itself")?
-  need(m.hosts == m.imports.len(), "an import is no function")?
+// the network allows no larger table
+const MOST_ITEMS: u64 = 1_000
+
+/// Why a module that is good cannot run.
+@derive(Copy, Eq, Show)
+pub enum Misfit {
+  /// It wants something other than a function from outside.
+  Import
+  /// Its table or its memory is larger than it may be.
+  Size
+  /// What goes into its table at the start does not fit.
+  Elements
+  /// What goes into its memory at the start does not fit.
+  Data
+  /// It wants to start by itself.
+  Start
+}
+
+/// Makes the state of a module.
+pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance fails { Misfit } {
+  if m.hosts != m.imports.len() { fail .Import }
+  if !m.tables.is_empty() && m.tables[0].least > MOST_ITEMS { fail .Size }
   let s = Instance { memory: [], most: 0, globals: [], table: [], data_gone: [], elements_gone: [], values: [] }
   if m.memory() is .Some(size) {
     s.most = (size.most ?? PAGE) * PAGE
-    need(host.grow(0, size.least * PAGE, s.most) == .Allowed, "the memory is too large")?
+    if host.grow(0, size.least * PAGE, s.most) != .Allowed { fail .Size }
     s.memory = Vec.filled(size.least * PAGE, 0)
   }
   if !m.tables.is_empty() { s.table = Vec.filled(m.tables[0].least, 0) }
@@ -64,7 +82,7 @@ pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance
   for e in m.elements {
     if e.at is .Some(start) {
       let at = known(s, start)
-      need(at + e.functions.len() <= s.table.len(), "an element segment does not fit")?
+      if at + e.functions.len() > s.table.len() { fail .Elements }
       for i in 0..e.functions.len() { s.table[at + i] = e.functions[i] + 1 }
     }
     s.elements_gone.push(e.at.is_some())
@@ -72,11 +90,12 @@ pub fn Instance.new<W, H: Env<W>>(m: Module, _world: W, mut host: H) -> Instance
   for d in m.data {
     if d.at is .Some(start) {
       let at = known(s, start)
-      need(at + d.bytes.len() <= s.memory.len(), "a data segment does not fit")?
+      if at + d.bytes.len() > s.memory.len() { fail .Data }
       let _ = std.slice.copy_from(mut s.memory.slice_mut(at, at + d.bytes.len()), d.bytes)
     }
     s.data_gone.push(d.at.is_some())
   }
+  if m.start.is_some() { fail .Start }
   s
 }
 

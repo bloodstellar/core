@@ -64,7 +64,7 @@ fn turned(order: Ordering) -> Ordering { match order { .Less => .Greater, .Equal
 
 /// What a call can find out about the ledger that it is in.
 @derive(Copy)
-struct Now { network: [u8; 32], sequence: u32, time: u64, most_ttl: u32 }
+struct Now { network: [u8; 32], sequence: u32, time: u64, most_ttl: u32, reserve: u32 }
 
 /// The last ledger that anything can be paid for by now.
 fn Now.last_ledger(now: Now) -> u32 fails { Fault } {

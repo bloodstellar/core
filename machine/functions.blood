@@ -106,6 +106,13 @@ enum Import {
   SymbolIndexInLinearMemory
   StringToBytes
   BytesToString
+  CreateContract
+  CreateAssetContract
+  UploadWasm
+  GetContractId
+  GetAssetContractId
+  CreateContractWithConstructor
+  CreateExternalRefContract
   UpdateCurrentContractWasm
   ExtendContractInstanceAndCodeTtl
   ExtendContractInstanceTtl
@@ -129,7 +136,7 @@ enum Import {
 }
 
 @derive(Copy)
-enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Calls, Auth, Code }
+enum Part { Context, Numbers, Tables, Lists, Ledger, Bytes, Calls, Auth, Code, Create }
 
 /// A function of the host by the names that contracts know it by. `takes` has a letter for each
 /// argument: R for a plain number, V for any value, and what else there is in `fits_letter`. Contracts
@@ -139,7 +146,7 @@ struct Function { module: str, part: Part, name: str, since: u32, takes: str, gi
 // for what was only there for a while, before the first version that is here
 const NEVER: u32 = std.u32.MAX
 
-const FUNCTIONS: [Function; 123] = [
+const FUNCTIONS: [Function; 130] = [
   Function { module: "x", part: .Context, name: "_", since: 0, takes: "UUUU", gives_raw: false, import: .LogFromLinearMemory },
   Function { module: "x", part: .Context, name: "0", since: 0, takes: "VV", gives_raw: true, import: .ObjCmp },
   Function { module: "x", part: .Context, name: "1", since: 0, takes: ";V", gives_raw: false, import: .ContractEvent },
@@ -243,6 +250,13 @@ const FUNCTIONS: [Function; 123] = [
   Function { module: "b", part: .Bytes, name: "m", since: 0, takes: "SUU", gives_raw: false, import: .SymbolIndexInLinearMemory },
   Function { module: "b", part: .Bytes, name: "n", since: 23, takes: "9", gives_raw: false, import: .StringToBytes },
   Function { module: "b", part: .Bytes, name: "o", since: 23, takes: "8", gives_raw: false, import: .BytesToString },
+  Function { module: "l", part: .Create, name: "3", since: 0, takes: "=88", gives_raw: false, import: .CreateContract },
+  Function { module: "l", part: .Create, name: "4", since: 0, takes: "8", gives_raw: false, import: .CreateAssetContract },
+  Function { module: "l", part: .Create, name: "5", since: 0, takes: "8", gives_raw: false, import: .UploadWasm },
+  Function { module: "l", part: .Create, name: "a", since: 0, takes: "=8", gives_raw: false, import: .GetContractId },
+  Function { module: "l", part: .Create, name: "b", since: 0, takes: "8", gives_raw: false, import: .GetAssetContractId },
+  Function { module: "l", part: .Create, name: "e", since: 22, takes: "=88;", gives_raw: false, import: .CreateContractWithConstructor },
+  Function { module: "l", part: .Create, name: "i", since: 28, takes: "==?8;", gives_raw: false, import: .CreateExternalRefContract },
   Function { module: "l", part: .Code, name: "6", since: 0, takes: "8", gives_raw: false, import: .UpdateCurrentContractWasm },
   Function { module: "l", part: .Ledger, name: "9", since: 0, takes: "=UU", gives_raw: false, import: .ExtendContractInstanceAndCodeTtl },
   Function { module: "l", part: .Ledger, name: "c", since: 21, takes: "=UU", gives_raw: false, import: .ExtendContractInstanceTtl },

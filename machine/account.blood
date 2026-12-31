@@ -52,6 +52,11 @@ fn weight_of(account: stellar.xdr.AccountEntry, key: [u8; 32]) -> u32 {
 fn Host.account(mut h: Host, key: [u8; 32]) -> stellar.xdr.AccountEntry fails { Fault } {
   let name = h.vs.b.account_key(key)?
   let at = h.store.get(mut h.vs.b, name)?
+  h.account_at(at)?
+}
+
+/// Pays for a copy of an account that has been found.
+fn Host.account_at(mut h: Host, at: u64) -> stellar.xdr.AccountEntry fails { Fault } {
   let .Account(account) = h.store.entry(at)?.data else { fail HOST_FAILED }
   h.vs.b.pay(COPY, ACCOUNT)?
   h.vs.b.pay_items(1, account.home_domain.len())?

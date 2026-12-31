@@ -9,6 +9,8 @@ struct Frame {
   // what it calls from the host, by the place in the list of all functions
   imports: Vec<u64> = []
   has_memory: bool = false
+  // if it is fine that the contract does not have the function
+  may_lack: bool = false
   // what the contract calls its objects by
   handles: Vec<u64> = []
   // the data in the entry of the contract itself, as it is in the ledger and as the contract sees it
@@ -88,6 +90,8 @@ enum Way {
   Check
   /// To find out whether it allows something for an account that trusts it.
   Helper
+  /// The same for something that not every contract has.
+  Optional
 }
 
 fn Host.call_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, move args: Vec<u64>, way: Way) -> u64 fails { Fault } {
@@ -100,7 +104,7 @@ fn Host.call_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, mo
     if way != .Check || n > 0 { fail FORBIDDEN }
     h.save_own()?
   }
-  h.run_contract(shop, contract, name, text, move args)?
+  h.run_contract(shop, contract, name, text, move args, way)?
 }
 
 /// How many other contracts have been called since one that still runs.

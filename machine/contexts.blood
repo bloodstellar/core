@@ -301,10 +301,7 @@ fn Host.wire_of_tree(mut h: Host, permission: u64, at: u64) -> stellar.xdr.Sorob
       .ContractFn(stellar.xdr.InvokeContractArgs { contract_address, function_name, args: h.vs.give_out_all(args)? })
     },
     .Make(c) => {
-      h.vs.b.pay(COPY, CONTRACT_ARGS)?
-      if c.executable is .ExternalRef(other) { h.vs.b.pay_items(1, other.tag.len())? }
-      h.vs.b.pay_items(VALUE, c.constructor_args.len())?
-      for arg in c.constructor_args { h.vs.b.pay_inside(arg)? }
+      h.vs.b.pay_making(c)?
       .CreateContractV2HostFn(c.clone())
     },
   }

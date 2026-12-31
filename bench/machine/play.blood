@@ -13,22 +13,35 @@ struct Act {
   helpers: Vec<stellar.xdr.ScAddress> = []
   // whose code it runs, by a name, if it is not its own
   tag: Option<Vec<u8>> = .None
+  // what it gets its address from, if it is only made later
+  made: Option<stellar.xdr.ContractIdPreimageFromAddress> = .None
 }
 
 struct Script { name: str, takes: u64, body: Vec<u8> }
 
-struct Holder { seed: [u8; 32], key: [u8; 32], others: Vec<([u8; 32], u32)>, thresholds: [u8; 4], is_there: bool }
+struct Holder { seed: [u8; 32], key: [u8; 32], others: Vec<([u8; 32], u32)>, thresholds: [u8; 4], flags: u32, is_there: bool }
 
 /// A call as it will happen, with everyone who has to allow it.
-struct Deed { place: u64, name: str, args: Vec<stellar.xdr.ScVal>, needs: Vec<Need>, below: Vec<u64> = [] }
+struct Deed { contract: stellar.xdr.ScAddress, place: u64, name: str, args: Vec<stellar.xdr.ScVal>, needs: Vec<Need>, below: Vec<u64> = [] }
 
-struct Need { address: stellar.xdr.ScAddress, args: Vec<stellar.xdr.ScVal> }
+struct Need { address: stellar.xdr.ScAddress, function: stellar.xdr.SorobanAuthorizedFunction }
 
 struct Used { place: u64, key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability }
 
-struct Play { acts: Vec<Act>, holders: Vec<Holder>, deeds: Vec<Deed> = [], used: Vec<Used> = [], steps: Vec<str> = [] }
+struct Play {
+  acts: Vec<Act>
+  holders: Vec<Holder>
+  deeds: Vec<Deed> = []
+  used: Vec<Used> = []
+  steps: Vec<str> = []
+  coins: Vec<Coin> = []
+  plans: Vec<Plan> = []
+  // the contract of an asset, who has it and who may spend it
+  allowances: Vec<([u8; 32], stellar.xdr.ScAddress, stellar.xdr.ScAddress)> = []
+  reserve: u64
+}
 
-const MOST_WORK: u32 = 60_000_000
+const MOST_WORK: u32 = 400_000_000
 const PLAY_AT: u64 = 1_024
 const CHECK: str = "__check_auth"
 const SOURCE: [u8; 32] = [9; 32]
@@ -75,33 +88,43 @@ fn Dice.few(mut d: Dice, play: Play) -> Vec<stellar.xdr.ScVal> {
 }
 
 /// Writes a function of a contract and all that it calls. Gives its place among the deeds.
-fn Dice.write(mut d: Dice, mut play: Play, place: u64, trail: Vec<u64>, depth: u64) -> u64 {
+fn Dice.write(mut d: Dice, mut play: Play, place: u64, trail: Vec<u64>, depth: u64, called: Option<str>) -> u64 {
   let args = d.few(play)
   let takes = args.len()
   let at = play.deeds.len()
-  let name = if d.often(70) { "f$at" } else { "a_function_numbered_$at" }
-  play.deeds.push(Deed { place, name: name.clone(), args, needs: [] })
+  let name: str = called.clone() ?? if d.often(70) { "f$at" } else { "a_function_numbered_$at" }
+  play.deeds.push(Deed { contract: play.acts[place].address(), place, name: name.clone(), args, needs: [] })
   let body: Vec<u8> = []
   let inner = trail.clone()
   inner.push(place)
+  let has_more = depth > 0 && !(play.coins.is_empty() && play.plans.is_empty())
   for _ in 0..1 + d.below(4) {
+    if has_more && d.often(50) {
+      if play.coins.is_empty() || d.often(35) {
+        d.make(mut play, mut body, at)
+        continue
+      }
+      let below = d.use_coin(mut play, .Some(play.acts[place].address()))
+      d.call_deed(mut play, mut body, at, below)
+      continue
+    }
     match d.below(10) {
       0 | 1 | 2 => d.require(mut play, mut body, at),
       3 | 4 | 5 | 6 => {
         let other = d.below(play.acts.len())
+        if play.acts[other].made.is_some() {
+          for plan in play.plans {
+            if plan.place == other && depth > 0 {
+              let later = plan.later
+              d.call_deed(mut play, mut body, at, later)
+              break
+            }
+          }
+          continue
+        }
         if depth == 0 || inner.contains(other) && !d.slips(40) { continue }
-        let below = d.write(mut play, other, inner, depth - 1)
-        play.deeds[at].below.push(below)
-        if d.often(70) { d.grant(mut play, mut body, at, below) }
-        let is_try = d.often(35)
-        let (asked, given) = (play.deeds[below].name.clone(), play.deeds[below].args.clone())
-        let address = play.acts[other].address()
-        play.act(place, mut body, takes, .Address(address))
-        play.act(place, mut body, takes, sym(asked))
-        play.act(place, mut body, takes, list(given))
-        play.acts[place].host(mut body, "d", if is_try { "0" } else { "_" })
-        play.steps.push("$name ${if is_try { "tries" } else { "calls" }} $asked")
-        body.push(0x1A)
+        let below = d.write(mut play, other, inner, depth - 1, .None)
+        d.call_deed(mut play, mut body, at, below)
       },
       _ => d.touch(mut play, mut body, place, takes),
     }
@@ -119,13 +142,29 @@ fn Dice.write(mut d: Dice, mut play: Play, place: u64, trail: Vec<u64>, depth: u
   at
 }
 
+/// Lets a function call another one that is known already.
+fn Dice.call_deed(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64, below: u64) {
+  let (place, takes) = (play.deeds[at].place, play.deeds[at].args.len())
+  play.deeds[at].below.push(below)
+  if d.often(70) { d.grant(mut play, mut body, at, below) }
+  let is_try = d.often(35)
+  let (asked, given) = (play.deeds[below].name.clone(), play.deeds[below].args.clone())
+  let address = play.deeds[below].contract
+  play.act(place, mut body, takes, .Address(address))
+  play.act(place, mut body, takes, sym(asked))
+  play.act(place, mut body, takes, list(given))
+  play.acts[place].host(mut body, "d", if is_try { "0" } else { "_" })
+  play.steps.push("${play.deeds[at].name} ${if is_try { "tries" } else { "calls" }} $asked")
+  body.push(0x1A)
+}
+
 fn Play.act(mut play: Play, place: u64, mut body: Vec<u8>, takes: u64, v: stellar.xdr.ScVal) { play.acts[place].value(mut body, takes, v) }
 
 /// Every contract calls the next one, about as deep as the network lets them.
 fn Dice.chain(mut d: Dice, mut play: Play) -> u64 {
   let n = play.acts.len()
   let (tries, asks) = (d.below(3), d.below(3) * 40)
-  for i in 0..n { play.deeds.push(Deed { place: i, name: "f$i", args: [], needs: [], below: if i + 1 < n { [i + 1] } else { [] } }) }
+  for i in 0..n { play.deeds.push(Deed { contract: play.acts[i].address(), place: i, name: "f$i", args: [], needs: [], below: if i + 1 < n { [i + 1] } else { [] } }) }
   for i in 0..n {
     let body: Vec<u8> = []
     if d.often(asks) { d.require(mut play, mut body, i) }
@@ -159,15 +198,16 @@ fn Dice.require(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64) {
   }
   body.push(0x1A)
   play.steps.push("${play.deeds[at].name} needs ${stellar.values.show(.Address(address))}")
-  play.deeds[at].needs.push(Need { address, args })
+  let function = asked_of(play.deeds[at].contract, play.deeds[at].name, args)
+  play.deeds[at].needs.push(Need { address, function })
 }
 
 /// Lets a contract allow what those that it calls ask of it.
-fn Dice.grant(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64, below: u64) {
+fn Dice.grant(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64, called: u64) {
   let (place, takes) = (play.deeds[at].place, play.deeds[at].args.len())
   let own = play.acts[place].address()
   let trees: Vec<stellar.xdr.SorobanAuthorizedInvocation> = []
-  for i in play.deeds[below].below { play.trees(i, own, mut trees) }
+  for i in play.deeds[called].below { play.trees(i, own, mut trees) }
   if trees.is_empty() && !d.slips(12) { return }
   let items: Vec<stellar.xdr.ScVal> = [d.grant_of(tree) for tree in trees]
   if d.slips(12) { items.push(d.odd_grant()) }
@@ -184,24 +224,43 @@ fn Play.trees(play: Play, at: u64, address: stellar.xdr.ScAddress, mut out: Vec<
   for below in deed.below { play.trees(below, address, mut inside) }
   for need in deed.needs {
     if !same_address(need.address, address) { continue }
-    let ask = stellar.xdr.InvokeContractArgs {
-      contract_address: play.acts[deed.place].address(),
-      function_name: std.bytes.of_str(deed.name),
-      args: need.args.clone(),
-    }
-    out.push(stellar.xdr.SorobanAuthorizedInvocation { function: .ContractFn(ask), sub_invocations: inside.clone() })
+    out.push(stellar.xdr.SorobanAuthorizedInvocation { function: need.function.clone(), sub_invocations: inside.clone() })
     return
   }
   for tree in inside { out.push(tree.clone()) }
 }
 
 fn Dice.grant_of(mut d: Dice, tree: stellar.xdr.SorobanAuthorizedInvocation) -> stellar.xdr.ScVal {
-  let .ContractFn(ask) = tree.function else { return .Void }
+  let ask = match tree.function {
+    .ContractFn(call) => call.clone(),
+    .CreateContractHostFn(_) => { return .Void },
+    .CreateContractV2HostFn(making) => { return d.grant_to_make(making) },
+  }
   let below: Vec<stellar.xdr.ScVal> = [d.grant_of(t) for t in tree.sub_invocations]
   if d.slips(30) { below.push(d.odd_grant()) }
   let context: Vec<(str, stellar.xdr.ScVal)> = [("args", list(ask.args)), ("contract", .Address(ask.contract_address)), ("fn_name", .Symbol(ask.function_name.clone()))]
   let pairs: Vec<(str, stellar.xdr.ScVal)> = [("context", table(context)), ("sub_invocations", list(below))]
   let grant: Vec<stellar.xdr.ScVal> = [sym("Contract"), table(pairs)]
+  list(grant)
+}
+
+fn Dice.grant_to_make(mut d: Dice, making: stellar.xdr.CreateContractArgsV2) -> stellar.xdr.ScVal {
+  let .Address(from) = making.contract_id_preimage else { return .Void }
+  let code: Vec<stellar.xdr.ScVal> = match making.executable {
+    .Wasm(hash) => [sym("Wasm"), .Bytes(hash.to_vec())],
+    .StellarAsset => [sym("StellarAsset")],
+    .ExternalRef(other) => {
+      let pairs: Vec<(str, stellar.xdr.ScVal)> = [("owner", .Address(other.executable_owner)), ("tag", .String(other.tag.clone()))]
+      [sym("ExternalRef"), table(pairs)]
+    },
+  }
+  let pairs: Vec<(str, stellar.xdr.ScVal)> = [("executable", list(code)), ("salt", .Bytes(from.salt.to_vec()))]
+  let grant: Vec<stellar.xdr.ScVal> = if making.constructor_args.is_empty() && d.often(60) {
+    [sym("CreateContractHostFn"), table(pairs)]
+  } else {
+    let pairs: Vec<(str, stellar.xdr.ScVal)> = [("constructor_args", list(making.constructor_args)), ("executable", list(code)), ("salt", .Bytes(from.salt.to_vec()))]
+    [sym("CreateContractWithCtorHostFn"), table(pairs)]
+  }
   list(grant)
 }
 
@@ -374,7 +433,7 @@ fn Dice.write_check(mut d: Dice, mut play: Play, place: u64) {
 }
 
 /// Makes the code of a contract.
-fn Dice.code(mut d: Dice, a: Act) -> Vec<u8> fails { stellar.xdr.Error } {
+fn Dice.code(mut d: Dice, a: Act, version: u64) -> Vec<u8> fails { stellar.xdr.Error } {
   let p = a.p.clone()
   let wire: Vec<u8> = []
   stellar.xdr.ScVal.write(list(a.values), mut wire)?
@@ -391,9 +450,10 @@ fn Dice.code(mut d: Dice, a: Act) -> Vec<u8> fails { stellar.xdr.Error } {
     p.add_with(script.name, type_with(script.takes), body, 1)
   }
   if d.often(20) { p.add("more", NONE, number(d.below(4))) }
+  if d.often(20) { p.add("nothing", SILENT, []) }
   let start: Vec<u8> = Vec.filled(PLAY_AT, 0)
   put(mut start, wire)
-  d.file(p, start, 30)
+  d.file(p, start, version)
 }
 
 fn Dice.holder(mut d: Dice) -> Holder {
@@ -405,7 +465,8 @@ fn Dice.holder(mut d: Dice) -> Holder {
     key: std.crypto.ed25519_public(seed),
     others,
     thresholds: [[1u8, 1, 1, 0, 255][d.below(5)], 0, if d.is_calm { 1 } else { [0u8, 0, 1, 1, 2, 3][d.below(6)] }, d.below(4).to_u8()],
-    is_there: !d.slips(30),
+    flags: d.below(16).to_u32(),
+    is_there: !d.slips(if d.often(50) { 6 } else { 30 }),
   }
 }
 
@@ -509,7 +570,16 @@ fn Dice.odd_tree(mut d: Dice) -> stellar.xdr.SorobanAuthorizedInvocation {
 fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
   let is_deep = d.below(300) == 0
   d.is_calm = is_deep || d.often(50)
-  let play = Play { acts: [Act { id: d.hash(), p: Probe { imports: [] } } for _ in 0..if is_deep { 96 + d.below(8) } else { 1 + d.below(5) }], holders: [d.holder() for _ in 0..1 + d.below(3)] }
+  let play = Play { acts: [Act { id: d.hash(), p: Probe { imports: [] } } for _ in 0..if is_deep { 96 + d.below(8) } else { 1 + d.below(5) }], holders: [d.holder() for _ in 0..1 + d.below(3)], reserve: net.header.base_reserve.to_u64() }
+  let has_coins = !is_deep && d.often(60)
+  if !is_deep && d.often(40) {
+    // the last contracts are not there yet
+    for _ in 0..1 + d.below(2) {
+      let made = stellar.xdr.ContractIdPreimageFromAddress { address: d.who(play), salt: d.hash() }
+      play.acts.push(Act { id: id_from(.Address(made.clone())), p: Probe { imports: [] }, made: .Some(made) })
+    }
+  }
+  if has_coins { for _ in 0..1 + d.below(2) { play.coins.push(d.coin(play)) } }
   // the code of the first contract has a list of values as all others
   for i in 0..play.acts.len() {
     if !is_deep && d.often(40) {
@@ -522,8 +592,41 @@ fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     }
     let _ = play.acts[i].p.import(find_host("v", "1"))
   }
-  let first = if is_deep { d.chain(mut play) } else { d.write(mut play, 0, [], 3) }
-  for i in 0..play.acts.len() { if d.is_calm || d.often(92) { d.write_check(mut play, i) } }
+  for i in 0..play.acts.len() { if play.acts[i].made.is_some() { d.plan(mut play, i)? } }
+  let ask: stellar.xdr.HostFunction = .UploadContractWasm([])
+  let first: u64 = 0
+  let step = d.below(100)
+  if !play.coins.is_empty() && step < 30 {
+    first = d.use_coin(mut play, .None)
+  } else if !play.plans.is_empty() && step < 60 {
+    let plan = play.plans[0].clone()
+    let (deed, making) = d.making(mut play, plan)
+    first = deed
+    ask = if making.constructor_args.is_empty() && d.often(50) {
+      .CreateContract(stellar.xdr.CreateContractArgs { contract_id_preimage: making.contract_id_preimage.clone(), executable: making.executable.clone() })
+    } else {
+      .CreateContractV2(making)
+    }
+    if d.slips(12) { ask = .UploadContractWasm(d.odd_code(plan.code)) }
+  } else if !play.coins.is_empty() && step < 70 {
+    let asset = play.coins[0].asset
+    play.coins[0].is_there = d.often(20)
+    let executable: stellar.xdr.ContractExecutable = if d.slips(8) { .Wasm(d.hash()) } else { .StellarAsset }
+    play.deeds.push(Deed { contract: .Contract(play.coins[0].id), place: 0, name: "", args: [], needs: [] })
+    first = play.deeds.len() - 1
+    ask = if d.often(50) {
+      .CreateContract(stellar.xdr.CreateContractArgs { contract_id_preimage: .Asset(asset), executable })
+    } else {
+      .CreateContractV2(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: .Asset(asset), executable, constructor_args: if d.slips(8) { [.Void] } else { [] } })
+    }
+  } else {
+    first = if is_deep { d.chain(mut play) } else { d.write(mut play, 0, [], 3, .None) }
+  }
+  if !play.deeds[first].name.is_empty() {
+    let deed = play.deeds[first]
+    ask = .InvokeContract(stellar.xdr.InvokeContractArgs { contract_address: deed.contract, function_name: std.bytes.of_str(deed.name), args: deed.args.clone() })
+  }
+  for i in 0..play.acts.len() { if d.is_calm || d.often(92) { if play.acts[i].made.is_none() { d.write_check(mut play, i) } } }
 
   let auth: Vec<stellar.xdr.SorobanAuthorizationEntry> = []
   let who: Vec<stellar.xdr.ScAddress> = []
@@ -547,11 +650,19 @@ fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
   }
 
   let entries: Vec<Entry> = []
-  let codes: Vec<Vec<u8>> = [d.code(a)? for a in play.acts]
+  let codes: Vec<Vec<u8>> = []
+  for i in 0..play.acts.len() {
+    if play.acts[i].made.is_none() {
+      codes.push(d.code(play.acts[i], 30)?)
+      continue
+    }
+    for plan in play.plans { if plan.place == i { codes.push(plan.code.clone()) } }
+  }
   let used = play.used.clone()
   for i in 0..play.acts.len() {
     let contract = play.acts[i].address()
     let hash = std.crypto.sha256(codes[i])
+    let is_made = play.acts[i].made.is_some() && !d.slips(25)
     let executable: stellar.xdr.ContractExecutable = if d.often(12) {
       let owner = play.acts[d.below(play.acts.len())].address()
       let tag: Vec<u8> = ['n', i.to_u8()]
@@ -564,16 +675,29 @@ fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     }
     let storage: Option<Vec<stellar.xdr.ScMapEntry>> = if d.often(50) { .Some([stellar.xdr.ScMapEntry { key: .U32(1), val: d.value(1) }]) } else { .None }
     if !d.slips(60) {
-      entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable, storage })), d.often(90)))
+      let there: Option<stellar.xdr.ScVal> = .None
+      if !is_made { there = .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable, storage })) }
+      entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, move there, is_made || d.often(90)))
     }
     if !d.slips(60) {
       let ext: stellar.xdr.ContractCodeEntryExt = if d.often(80) { .V1(stellar.xdr.ContractCodeEntryV1 { ext: .V0, cost_inputs: d.inputs() }) } else { .V0 }
       entries.push(Entry {
         key: .ContractCode(stellar.xdr.LedgerKeyContractCode { hash }),
-        data: .Some(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code: codes[i].clone() })),
-        is_writable: d.often(10),
+        data: if is_made && d.often(15) { .None } else { .Some(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code: codes[i].clone() })) },
+        is_writable: d.often(if is_made { 60 } else { 10 }),
       })
     }
+  }
+  for plan in play.plans {
+    let .Some((owner, tag)) = plan.owner else { continue }
+    let val: Option<stellar.xdr.ScVal> = .Some(if d.slips(20) { d.value(0) } else { .Bytes(std.crypto.sha256(plan.code).to_vec()) })
+    if d.slips(20) { val = .None }
+    if !d.slips(20) { entries.push(d.data(owner, .ExecutableTag(tag.clone()), .Persistent, move val, d.often(20))) }
+  }
+  d.coin_entries(play, mut entries)
+  if ask is .UploadContractWasm(code) {
+    let hash = std.crypto.sha256(code)
+    entries.push(Entry { key: .ContractCode(stellar.xdr.LedgerKeyContractCode { hash }), data: .None, is_writable: true })
   }
   for u in used {
     let contract = play.acts[u.place].address()
@@ -593,34 +717,35 @@ fn Dice.play(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     let val: Option<stellar.xdr.ScVal> = if d.slips(40) { .Some(.Void) } else { .None }
     entries.push(d.data(c.address, key, .Temporary, move val, !d.slips(60)))
   }
-  for h in play.holders { entries.push(d.account(h)) }
+  for h in play.holders { entries.push(d.account(h, play.reserve)) }
+  let own = Holder { key: SOURCE, others: [], thresholds: [1, 1, 1, 1], is_there: true, ..d.holder() }
+  if !play.coins.is_empty() { entries.push(d.account(own, play.reserve)) }
 
-  let deed = play.deeds[first]
-  let ask = stellar.xdr.InvokeContractArgs { contract_address: play.acts[0].address(), function_name: std.bytes.of_str(deed.name), args: deed.args.clone() }
   let c = d.finish(net, move entries, ask, auth, codes, play.steps, if is_deep { std.u32.MAX } else { MOST_WORK })?
   c.tx.body.source_account = .Ed25519(SOURCE)
-  if is_deep { c.terms.settings.compute.tx_memory_limit = std.u32.MAX }
+  if is_deep || d.often(90) { c.terms.settings.compute.tx_memory_limit = std.u32.MAX }
   c.scene.source = .PublicKeyTypeEd25519(SOURCE)
   c
 }
 
-fn Dice.account(mut d: Dice, h: Holder) -> Entry {
+fn Dice.account(mut d: Dice, h: Holder, reserve: u64) -> Entry {
   let id: stellar.xdr.PublicKey = .PublicKeyTypeEd25519(h.key)
   let signers: Vec<stellar.xdr.Signer> = [stellar.xdr.Signer { key: .Ed25519(std.crypto.ed25519_public(seed)), weight } for (seed, weight) in h.others]
   if d.often(30) { signers.push(stellar.xdr.Signer { key: d.signer(), weight: 1 }) }
+  let entries = if d.slips(12) { 999 + d.below(2) } else { d.below(5) }
   let entry = stellar.xdr.AccountEntry {
     account_id: id,
-    balance: 5,
+    balance: d.wealth(reserve, 2 + entries),
     seq_num: 6,
-    num_sub_entries: 2,
+    num_sub_entries: entries.to_u32(),
     inflation_dest: d.owner(),
-    flags: 1,
+    flags: h.flags,
     home_domain: d.bytes(d.below(30)),
     thresholds: h.thresholds,
     signers,
     ext: d.account_ext(),
   }
-  Entry { key: .Account(stellar.xdr.LedgerKeyAccount { account_id: id }), data: if h.is_there { .Some(.Account(entry)) } else { .None }, is_writable: d.often(20) }
+  Entry { key: .Account(stellar.xdr.LedgerKeyAccount { account_id: id }), data: if h.is_there { .Some(.Account(entry)) } else { .None }, is_writable: d.often(if reserve > 0 { 85 } else { 20 }) }
 }
 
 /// If something goes wrong here on purpose, once in `n` times. In calm plays nothing does, so

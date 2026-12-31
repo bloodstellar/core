@@ -2,7 +2,7 @@ namespace machine_bench
 
 /// The functions of the host that made-up contracts call: module, name, a letter for each argument
 /// and one for the result. The letters are those of the machine, and lower ones for numbers that mean something.
-const HOST: [(str, str, str, str); 122] = [
+const HOST: [(str, str, str, str); 129] = [
   ("x", "_", "nnvn", "V"),
   ("x", "0", "VV", "R"),
   ("x", "1", ";V", "V"),
@@ -79,6 +79,13 @@ const HOST: [(str, str, str, str); 122] = [
   ("l", "1", "qp", "V"),
   ("l", "2", "qp", "V"),
   ("l", "6", "8", "V"),
+  ("l", "3", "=88", "="),
+  ("l", "4", "8", "="),
+  ("l", "5", "8", "8"),
+  ("l", "a", "=8", "="),
+  ("l", "b", "8", "="),
+  ("l", "e", "=88;", "="),
+  ("l", "i", "==?8;", "="),
   ("l", "7", "qptt", "V"),
   ("l", "8", "tt", "V"),
   ("l", "9", "=tt", "V"),

@@ -1,0 +1,393 @@
+namespace stellar.machine
+
+// Who has how much of an asset, who may use it, and what others may spend.
+
+/// A balance that a contract has.
+@derive(Copy)
+struct Balance { amount: stellar.xdr.Int128Parts, is_authorized: bool, can_be_taken: bool }
+
+/// What someone may spend of what someone else has.
+@derive(Copy)
+struct Allowance { amount: stellar.xdr.Int128Parts, until: u32 }
+
+/// Whose balance an address stands for.
+@derive(Copy)
+enum Owner { Account([u8; 32]), Contract }
+
+// what an account may do with a trust line, and what its issuer has said about all of them
+const LINE_AUTHORIZED: u32 = 1
+const LINE_KEEPS_OFFERS: u32 = 2
+const LINE_CAN_BE_TAKEN: u32 = 4
+const ISSUER_AUTHORIZES: u32 = 1
+const ISSUER_CAN_STOP: u32 = 2
+const ISSUER_CAN_TAKE: u32 = 8
+
+const LINE: u64 = 128
+const ENTRY_EXT: u64 = 33
+const MOST_LINES: u32 = 1_000
+
+fn Host.owner_of(mut h: Host, address: u64) -> Owner fails { Fault } {
+  match h.address_of(address)? {
+    .Account(.PublicKeyTypeEd25519(key)) => .Account(key),
+    .Contract(_) => .Contract,
+    _ => { fail .Of(.Object(.InternalError)) },
+  }
+}
+
+fn Host.read_balance(mut h: Host, v: u64) -> Balance fails { Fault } {
+  let f = h.vs.fields(v, ["amount", "authorized", "clawback"])?
+  let amount = h.vs.amount(f[0])?
+  Balance { amount, is_authorized: is_yes(f[1])?, can_be_taken: is_yes(f[2])? }
+}
+
+fn is_yes(v: u64) -> bool fails { Fault } {
+  if v != TRUE && v != FALSE { fail BAD_TYPE }
+  v == TRUE
+}
+
+fn yes(is_so: bool) -> u64 { if is_so { TRUE } else { FALSE } }
+
+/// The balance of a contract, if it has one.
+fn Host.own_balance(mut h: Host, address: u64) -> Option<Balance> fails { Fault } {
+  let key = h.tag_with("Balance", address)?
+  let .Some(v) = h.kept(key, .Persistent)? else { return .None }
+  .Some(h.read_balance(v)?)
+}
+
+fn Host.put_balance(mut h: Host, address: u64, balance: Balance) fails { Fault } {
+  let key = h.tag_with("Balance", address)?
+  let amount = h.vs.make_amount(balance.amount)?
+  let pairs: Vec<(str, u64)> = [("amount", amount), ("authorized", yes(balance.is_authorized)), ("clawback", yes(balance.can_be_taken))]
+  let v = h.new_table(pairs)?
+  h.keep(key, v, .Persistent)?
+  h.keep_balance(address)?
+}
+
+fn Host.keep_balance(mut h: Host, address: u64) fails { Fault } {
+  let key = h.tag_with("Balance", address)?
+  h.keep_longer(key, .Persistent, BALANCE_LASTS - DAY, BALANCE_LASTS)?
+}
+
+fn Host.balance(mut h: Host, address: u64) -> stellar.xdr.Int128Parts fails { Fault } {
+  let .Account(account) = h.owner_of(address)? else {
+    let key = h.tag_with("Balance", address)?
+    let .Some(v) = h.kept(key, .Persistent)? else { return amount_of(0) }
+    h.keep_balance(address)?
+    return h.read_balance(v)?.amount
+  }
+  let found = match h.line_of(account)? {
+    .Native => {
+      let .Some(at) = h.look_account(account)? else { fail NO_ACCOUNT }
+      let .Account(entry) = h.store.entry(at)?.data else { fail HOST_FAILED }
+      let room = h.account_room(entry)?
+      if entry.balance < room.least || entry.balance > room.most { fail HOST_FAILED }
+      entry.balance
+    },
+    .Issuer => std.i64.MAX,
+    .Line(key) => {
+      let (_, line) = h.line(key)?
+      let room = line_room(line)?
+      if line.balance < room.least || line.balance > room.most { fail HOST_FAILED }
+      line.balance
+    },
+  }
+  amount_of(found)
+}
+
+/// How an account has the asset.
+enum Holding { Native, Issuer, Line(stellar.xdr.LedgerKey) }
+
+fn Host.line_of(mut h: Host, account: [u8; 32]) -> Holding fails { Fault } {
+  let (asset, issuer): (stellar.xdr.TrustLineAsset, stellar.xdr.PublicKey) = match h.asset()? {
+    .Native => { return .Native },
+    .CreditAlphanum4(a) => (.CreditAlphanum4(a), a.issuer),
+    .CreditAlphanum12(a) => (.CreditAlphanum12(a), a.issuer),
+  }
+  h.vs.b.pay(COPY, HASH)?
+  let .PublicKeyTypeEd25519(key) = issuer
+  if key == account { return .Issuer }
+  .Line(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: .PublicKeyTypeEd25519(account), asset }))
+}
+
+fn Host.look_account(mut h: Host, account: [u8; 32]) -> Option<u64> fails { Fault } {
+  let key = h.vs.b.account_key(account)?
+  h.store.look(mut h.vs.b, key)?
+}
+
+/// Where a trust line is. An account that has none cannot have the asset.
+fn Host.find_line(mut h: Host, key: stellar.xdr.LedgerKey) -> u64 fails { Fault } {
+  h.vs.b.pay(ALLOC, KEY)?
+  let .Some(at) = h.store.look(mut h.vs.b, key)? else {
+    h.vs.b.pay(COPY, HASH)?
+    h.vs.b.pay(ALLOC, OBJECT)?
+    fail NO_LINE
+  }
+  at
+}
+
+/// A trust line and where it is.
+fn Host.line(mut h: Host, key: stellar.xdr.LedgerKey) -> (u64, stellar.xdr.TrustLineEntry) fails { Fault } {
+  let at = h.find_line(key)?
+  let .Trustline(line) = h.store.entry(at)?.data else { fail HOST_FAILED }
+  h.vs.b.pay(COPY, LINE)?
+  (at, line)
+}
+
+fn Host.line_flags(mut h: Host, key: stellar.xdr.LedgerKey) -> u32 fails { Fault } {
+  let at = h.find_line(key)?
+  let .Trustline(line) = h.store.entry(at)?.data else { fail HOST_FAILED }
+  line.flags
+}
+
+/// What a balance may be at the least and at the most.
+@derive(Copy)
+struct Room { least: i64, most: i64 }
+
+const NO_NUMBER: Fault = .Of(.Value(.ArithDomain))
+
+fn sum(x: i64, y: i64) -> i64 fails { Fault } { std.i64.checked_add(x, y) catch { _ => fail NO_NUMBER } }
+
+fn Host.account_room(h: Host, account: stellar.xdr.AccountEntry) -> Room fails { Fault } {
+  if account.balance < 0 { fail HOST_FAILED }
+  let entries = 2 + account.num_sub_entries.to_i64()
+  let (selling, buying): (i64, i64) = match account.ext {
+    .V0 => (0, 0),
+    .V1(first) => {
+      if first.ext is .V2(second) { entries += second.num_sponsoring.to_i64() - second.num_sponsored.to_i64() }
+      (first.liabilities.selling, first.liabilities.buying)
+    },
+  }
+  let reserved = std.i64.checked_mul(entries, h.now.reserve.to_i64()) catch { _ => fail NO_NUMBER }
+  Room { least: sum(reserved, selling)?, most: std.i64.checked_sub(std.i64.MAX, buying) catch { _ => fail NO_NUMBER } }
+}
+
+@overflow(wrap)
+fn line_room(line: stellar.xdr.TrustLineEntry) -> Room fails { Fault } {
+  if line.balance < 0 { fail HOST_FAILED }
+  let .V1(first) = line.ext else { return Room { least: 0, most: line.limit } }
+  if line.limit < first.liabilities.buying { fail HOST_FAILED }
+  Room { least: first.liabilities.selling, most: line.limit - first.liabilities.buying }
+}
+
+/// Writes a changed entry back.
+fn Host.renew_entry(mut h: Host, key: stellar.xdr.LedgerKey, at: u64, move data: stellar.xdr.LedgerEntryData) fails { Fault } {
+  let ext = h.store.entry(at)?.ext.clone()
+  h.vs.b.pay(COPY, ENTRY_EXT)?
+  h.vs.b.pay(ALLOC, ENTRY)?
+  h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data, ext }, .None)?
+}
+
+/// Changes the balance of an account.
+fn Host.move_balance(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
+  match h.line_of(account)? {
+    .Issuer => {},
+    .Native => h.move_native(account, by)?,
+    .Line(key) => {
+      let (at, line) = h.line(key)?
+      let room = line_room(line)?
+      let balance = std.i64.checked_add(line.balance, by) catch { _ => fail NO_BALANCE }
+      if balance < room.least || balance > room.most { fail NO_BALANCE }
+      h.renew_entry(key, at, .Trustline(stellar.xdr.TrustLineEntry { balance, ..line }))?
+    },
+  }
+}
+
+fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
+  h.vs.b.pay(COPY, HASH)?
+  let key = h.vs.b.account_key(account)?
+  if h.store.look(mut h.vs.b, key)? is .Some(at) {
+    let entry = h.account_at(at)?
+    let room = h.account_room(entry)?
+    let balance = std.i64.checked_add(entry.balance, by) catch { _ => fail NO_BALANCE }
+    if balance < room.least || balance > room.most { fail NO_BALANCE }
+    entry.balance = balance
+    return h.renew_entry(key, at, .Account(move entry))?
+  }
+  if by <= 0 { fail NO_ACCOUNT }
+  if by < 2 * h.now.reserve.to_i64() { fail NO_RESERVE }
+  if h.now.sequence > std.i32.MAX.to_u32() { fail .Of(.Context(.InternalError)) }
+  let entry = stellar.xdr.AccountEntry {
+    account_id: .PublicKeyTypeEd25519(account),
+    balance: by,
+    seq_num: h.now.sequence.to_i64() << 32,
+    num_sub_entries: 0,
+    inflation_dest: .None,
+    flags: 0,
+    home_domain: [],
+    thresholds: [1, 0, 0, 0],
+    signers: [],
+    ext: .V0,
+  }
+  h.vs.b.pay(ALLOC, ENTRY)?
+  h.store.put(mut h.vs.b, key, new_entry(.Account(move entry)), .None)?
+}
+
+/// If the issuer of the asset has said something about all trust lines.
+fn Host.issuer_says(mut h: Host, flag: u32) -> bool fails { Fault } {
+  let .Credit { issuer, .. } = h.noted()? else { return false }
+  let key = h.hash_of(issuer)?
+  h.account(key)?.flags & flag != 0
+}
+
+fn Host.is_authorized(mut h: Host, address: u64) -> bool fails { Fault } {
+  match h.owner_of(address)? {
+    .Account(account) => match h.line_of(account)? {
+      .Native | .Issuer => true,
+      .Line(key) => h.line_flags(key)? & LINE_AUTHORIZED != 0,
+    },
+    .Contract => match h.own_balance(address)? {
+      .Some(balance) => balance.is_authorized,
+      .None => !h.issuer_says(ISSUER_AUTHORIZES)?,
+    },
+  }
+}
+
+fn Host.receive(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
+  if !h.is_authorized(address)? { fail NOT_AUTHORIZED }
+  if h.owner_of(address)? is .Account(account) {
+    let .Some(by) = short(amount) else { fail TOO_MUCH }
+    return h.move_balance(account, by)?
+  }
+  h.vs.b.pay(COPY, SHARED)?
+  let old = h.own_balance(address)? ?? Balance { amount: amount_of(0), is_authorized: true, can_be_taken: h.issuer_says(ISSUER_CAN_TAKE)? }
+  let .Some(new) = plus(old.amount, amount) else { fail TOO_MUCH }
+  h.put_balance(address, Balance { amount: new, ..old })?
+}
+
+fn Host.spend(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
+  if !h.is_authorized(address)? { fail NOT_AUTHORIZED }
+  h.take(address, amount)?
+}
+
+/// Takes an amount from an address, even if it is not authorized.
+fn Host.take(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  if h.owner_of(address)? is .Account(account) {
+    let .Some(by) = short(amount) else { fail TOO_MUCH }
+    return h.move_balance(account, -by)?
+  }
+  h.vs.b.pay(COPY, SHARED)?
+  let .Some(old) = h.own_balance(address)? else {
+    if is_more_than_nothing(amount) { fail NO_BALANCE }
+    return
+  }
+  if is_less(old.amount, amount) { fail NO_BALANCE }
+  let .Some(new) = minus(old.amount, amount) else { fail TOO_MUCH }
+  h.put_balance(address, Balance { amount: new, ..old })?
+}
+
+/// Makes sure that the issuer may take the asset back from an address.
+fn Host.check_clawback(mut h: Host, address: u64) fails { Fault } {
+  let can_be_taken = match h.owner_of(address)? {
+    .Account(account) => match h.line_of(account)? {
+      .Native | .Issuer => { fail NOT_SUPPORTED },
+      .Line(key) => h.line_flags(key)? & LINE_CAN_BE_TAKEN != 0,
+    },
+    .Contract => if h.own_balance(address)? is .Some(balance) { balance.can_be_taken } else { false },
+  }
+  if !can_be_taken { fail NO_BALANCE }
+}
+
+/// Says if an address may use what it has of the asset.
+fn Host.authorize(mut h: Host, address: u64, may_use: bool) fails { Fault } {
+  if !may_use && !h.issuer_says(ISSUER_CAN_STOP)? { fail NOT_SUPPORTED }
+  if h.owner_of(address)? is .Account(account) {
+    let .Line(key) = h.line_of(account)? else { fail NOT_SUPPORTED }
+    let (at, line) = h.line(key)?
+    if (line.flags & LINE_AUTHORIZED != 0) == may_use { return }
+    // offers stay where they are when someone may not use the asset any more
+    let flags = line.flags & ~(LINE_AUTHORIZED | LINE_KEEPS_OFFERS) | (if may_use { LINE_AUTHORIZED } else { LINE_KEEPS_OFFERS })
+    return h.renew_entry(key, at, .Trustline(stellar.xdr.TrustLineEntry { flags, ..line }))?
+  }
+  h.vs.b.pay(COPY, SHARED)?
+  let old = h.own_balance(address)? ?? Balance { amount: amount_of(0), is_authorized: may_use, can_be_taken: h.issuer_says(ISSUER_CAN_TAKE)? }
+  h.put_balance(address, Balance { is_authorized: may_use, ..old })?
+}
+
+/// Gives an account a trust line if it has none.
+fn Host.trust(mut h: Host, shop: Shop, address: u64) fails { Fault } {
+  let .Account(account) = h.owner_of(address)? else { return }
+  let .Line(key) = h.line_of(account)? else { fail NOT_SUPPORTED }
+  h.vs.b.pay(COPY, HASH)?
+  h.vs.b.pay(COPY, ASSET)?
+  h.vs.b.pay(ALLOC, KEY)?
+  if h.store.look(mut h.vs.b, key)?.is_some() { return }
+  h.ask(shop, address)?
+  let .Trustline(name) = key else { fail HOST_FAILED }
+  let issuer = match name.asset {
+    .CreditAlphanum4(a) => a.issuer,
+    .CreditAlphanum12(a) => a.issuer,
+    _ => { fail HOST_FAILED },
+  }
+  let .PublicKeyTypeEd25519(issuer) = issuer
+  let says = h.account(issuer)?.flags
+  h.vs.b.pay(COPY, HASH)?
+  let account_key = h.vs.b.account_key(account)?
+  let .Some(at) = h.store.look(mut h.vs.b, account_key)? else { fail NO_ACCOUNT }
+  let entry = h.account_at(at)?
+  if entry.num_sub_entries >= MOST_LINES { fail TOO_MANY_LINES }
+  if entry.balance < sum(h.account_room(entry)?.least, h.now.reserve.to_i64())? { fail NO_RESERVE }
+  let flags = (if says & ISSUER_AUTHORIZES == 0 { LINE_AUTHORIZED } else { 0 }) | (if says & ISSUER_CAN_TAKE != 0 { LINE_CAN_BE_TAKEN } else { 0 })
+  let line = stellar.xdr.TrustLineEntry { account_id: name.account_id, asset: name.asset, balance: 0, limit: std.i64.MAX, flags, ext: .V0 }
+  h.vs.b.pay(ALLOC, ENTRY)?
+  entry.num_sub_entries += 1
+  let ext = h.store.entry(at)?.ext.clone()
+  h.vs.b.pay(COPY, ENTRY_EXT)?
+  h.vs.b.pay(ALLOC, ENTRY)?
+  h.store.put(mut h.vs.b, key, new_entry(.Trustline(line)), .None)?
+  h.store.put(mut h.vs.b, account_key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .Account(move entry), ext }, .None)?
+}
+
+fn Host.allowance_key(mut h: Host, from: u64, spender: u64) -> u64 fails { Fault } {
+  let name = h.name("Allowance")?
+  let pairs: Vec<(str, u64)> = [("from", from), ("spender", spender)]
+  let inside = h.new_table(pairs)?
+  h.vs.new_list([name, inside])?
+}
+
+fn Host.read_allowance(mut h: Host, v: u64) -> Allowance fails { Fault } {
+  let f = h.vs.fields(v, ["amount", "live_until_ledger"])?
+  let amount = h.vs.amount(f[0])?
+  need_type(f[1], U32)?
+  Allowance { amount, until: index(f[1]).to_u32() }
+}
+
+/// How much someone may spend of what someone else has.
+fn Host.allowance(mut h: Host, from: u64, spender: u64) -> stellar.xdr.Int128Parts fails { Fault } {
+  let key = h.allowance_key(from, spender)?
+  let .Some(v) = h.kept(key, .Temporary)? else { return amount_of(0) }
+  let found = h.read_allowance(v)?
+  if found.until < h.now.sequence { amount_of(0) } else { found.amount }
+}
+
+fn Host.allow(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Parts, live_until: u64) fails { Fault } {
+  let until = index(live_until).to_u32()
+  let has_some = is_more_than_nothing(amount)
+  if until > h.now.last_ledger()? || has_some && until < h.now.sequence { fail NO_ALLOWANCE }
+  let key = h.allowance_key(from, spender)?
+  let old: Option<u32> = if h.kept(key, .Temporary)? is .Some(v) { .Some(h.read_allowance(v)?.until) } else { .None }
+  if old.is_none() && !has_some { return }
+  let key = h.allowance_key(from, spender)?
+  let pairs: Vec<(str, u64)> = [("amount", h.vs.make_amount(amount)?), ("live_until_ledger", live_until)]
+  let v = h.new_table(pairs)?
+  h.keep(key, v, .Temporary)?
+  if has_some && (old ?? 0) < until {
+    let more = until.saturating_sub(h.now.sequence).to_u64()
+    let key = h.allowance_key(from, spender)?
+    h.keep_longer(key, .Temporary, more, more)?
+  }
+}
+
+fn Host.spend_allowance(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  for _ in 0..3 { h.vs.b.pay(COPY, SHARED)? }
+  let left = h.allowance(from, spender)?
+  if is_less(left, amount) { fail NO_ALLOWANCE }
+  if !is_more_than_nothing(amount) { return }
+  let .Some(rest) = minus(left, amount) else { fail TOO_MUCH }
+  for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
+  let key = h.allowance_key(from, spender)?
+  let v = h.kept_for_sure(key, .Temporary)?
+  let old = h.read_allowance(v)?
+  h.allow(from, spender, rest, number(old.until.to_u64()))?
+}
