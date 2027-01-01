@@ -170,7 +170,7 @@ fn Host.construct(mut h: Host, shop: Shop, id: [u8; 32], move args: Vec<u64>) fa
     fault => {
       if !can_go_on(fault) { fail fault }
       let .Of(error) = fault
-      h.report_error(.Context(.InvalidAction), "constructor invocation has failed with error", .None, error)
+      h.report_error(.Context(.InvalidAction), "constructor invocation has failed with error", [.Plain(.SError(error))])
       fail FORBIDDEN
     },
   }

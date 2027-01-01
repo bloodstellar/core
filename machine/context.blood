@@ -39,7 +39,9 @@ fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault }
     .GetLedgerTimestamp => h.vs.make_number(.U64(h.now.time), U64_OBJECT)?,
     .FailWithError => {
       if middle(a[0]) != 0 { fail .Of(.Context(.UnexpectedType)) }
-      fail .Of(.Contract((a[0] >> HALF).to_u32()))
+      let code = (a[0] >> HALF).to_u32()
+      h.report_error(.Contract(code), "failing with contract error", [.Plain(.U32(code))])
+      fail .Of(.Contract(code))
     },
     .GetLedgerNetworkId => h.vs.copy_bytes(h.now.network.to_vec())?,
     .GetCurrentContractAddress => {

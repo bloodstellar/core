@@ -64,7 +64,22 @@ fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: 
   let real: [u64; 10] = [0; 10]
   for i in 0..args.len() { real[i] = if letters[i] == PLAIN { args[i] } else { h.seen(args[i], letters[i])? } }
   let a = real[0..args.len()]
-  let result = match f.part {
+  let end = try { h.do(shop, f, a, mut memory)? }
+  if end is .Err(.Of(error)) && !is_odd_place(f.import, a) { h.report_error(error, "escalating error to VM trap from failed host function call: ${f.official}", []) }
+  let result = end?
+  let answer = result
+  if !f.gives_raw {
+    if is_object(result) { h.vs.b.visit(1)? }
+    answer = h.lend(result)?
+  }
+  h.given = h.vs.b.fuel()
+  fuel = h.given
+  answer
+}
+
+/// Does what a function of the host is for.
+fn Host.do(mut h: Host, shop: Shop, f: Function, a: [u64], mut memory: [u8]) -> u64 fails { Fault } {
+  match f.part {
     .Context => if f.import == .LogFromLinearMemory { h.log(memory, a) } else { h.on_context(f.import, a)? },
     .Calls => h.on_call(shop, f.import, a)?,
     .Auth => h.on_auth(shop, f.import, a)?,
@@ -84,14 +99,6 @@ fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: 
     .Poseidon => h.on_poseidon(f.import, a)?,
     .Lattice => h.on_lattice(f.import, a)?,
   }
-  let answer = result
-  if !f.gives_raw {
-    if is_object(result) { h.vs.b.visit(1)? }
-    answer = h.lend(result)?
-  }
-  h.given = h.vs.b.fuel()
-  fuel = h.given
-  answer
 }
 
 /// Gives a contract a value, with a handle of its own if it is an object.
@@ -123,6 +130,15 @@ fn Host.seen(mut h: Host, v: u64, letter: u8) -> u64 fails { Fault } {
 /// Where a contract keeps something.
 @derive(Copy, Eq)
 enum Place { Temporary, Persistent, Own }
+
+/// If a contract has asked for a place that there is not. The official host finds that before it does anything.
+fn is_odd_place(import: Import, a: [u64]) -> bool {
+  match import {
+    .PutContractData => a[2] > 2,
+    .HasContractData | .GetContractData | .DelContractData | .ExtendContractDataTtl | .ExtendContractDataTtlV2 => a[1] > 2,
+    _ => false,
+  }
+}
 
 fn place_of(v: u64) -> Place fails { Fault } {
   match v {

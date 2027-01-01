@@ -315,8 +315,16 @@ fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: st
   paid?
   let result = match end {
     .Ok(result) => result,
-    .Err(.Host) => { fail std.mem.take(mut h.fault) ?? fault_of(.Host) },
-    .Err(trap) => { fail fault_of(trap) },
+    .Err(.Host) => {
+      let .Of(error) = std.mem.take(mut h.fault) ?? fault_of(.Host)
+      h.report(h.frame.contract, [word("log")], [.Plain(.String(std.bytes.of_str("VM call trapped with HostError"))), .Value(h.frame.name), .Plain(.SError(error))])
+      fail .Of(error)
+    },
+    .Err(trap) => {
+      let .Of(error) = fault_of(trap)
+      h.report_error(error, "VM call trapped: ${official_trap(trap)}", [.Value(h.frame.name)])
+      fail .Of(error)
+    },
   }
   if !module.gives_long(function) || !is_good(result, h.vs.b.version) { fail BAD_TYPE }
   h.known(result)?
@@ -329,6 +337,22 @@ fn function_named(module: stellar.engine.Module, text: [u8]) -> u64 fails { Faul
     return export.index
   }
   fail NO_SUCH
+}
+
+fn official_trap(trap: stellar.engine.Trap) -> str {
+  match trap {
+    .Unreachable => "UnreachableCodeReached",
+    .MemoryOutOfBounds => "MemoryOutOfBounds",
+    .TableOutOfBounds => "TableOutOfBounds",
+    .CallToNull => "IndirectCallToNull",
+    .BadSignature => "BadSignature",
+    .DivisionByZero => "IntegerDivisionByZero",
+    .IntegerOverflow => "IntegerOverflow",
+    .StackOverflow => "StackOverflow",
+    .OutOfFuel => "OutOfFuel",
+    .GrowthLimited => "GrowthOperationLimited",
+    .Host => "",
+  }
 }
 
 fn fault_of(trap: stellar.engine.Trap) -> Fault {

@@ -81,12 +81,22 @@ fn Host.report_call(mut h: Host, contract: [u8; 32], name: u64, args: Vec<u64>) 
 
 fn Host.report_return(mut h: Host, contract: [u8; 32], name: u64, value: u64) { h.report(.Some(contract), [word("fn_return"), .Value(name)], [.Value(value)]) }
 
-/// Reports an error that the one who called does not get to see.
-fn Host.report_error(mut h: Host, error: stellar.xdr.ScError, text: str, about: Option<u64>, hidden: stellar.xdr.ScError) {
+/// Reports an error, in the words of the official host as far as others look for them.
+fn Host.report_error(mut h: Host, error: stellar.xdr.ScError, text: str, about: Vec<Told>) {
+  if h.reports.is_none() { return }
   let said: Vec<Told> = [.Plain(.String(std.bytes.of_str(text)))]
-  if about is .Some(v) { said.push(.Value(v)) }
-  said.push(.Plain(.SError(hidden)))
+  for more in about { said.push(more.clone()) }
   h.report(h.frame.contract, [word("error"), .Plain(.SError(error))], said)
+}
+
+/// Makes sure that someone who only looks for an error finds the one that ended the call.
+fn Host.report_end(mut h: Host, error: stellar.xdr.ScError) {
+  let .Some(all) = h.reports else { return }
+  for r in all {
+    let .V0(body) = r.event.body
+    if body.topics.len() == 2 && body.topics[1] is .SError(told) && stellar.values.order(.SError(told), .SError(error)) is .Equal { return }
+  }
+  h.report_error(error, "the call has failed", [])
 }
 
 /// What a contract logs: a text and some values, both in its memory. Whether that works is no concern of the contract.

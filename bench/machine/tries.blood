@@ -121,7 +121,13 @@ fn kind_of_attempt(a: stellar.apply.Attempt) -> str {
   }
 }
 
-const TOLD_ERRORS: [str; 2] = ["constructor invocation has failed with error", "failed account authentication with error"]
+const TOLD_ERRORS: [str; 5] = [
+  "constructor invocation has failed with error",
+  "failed account authentication with error",
+  "failing with contract error",
+  "escalating ",
+  "VM call trapped",
+]
 
 /// The reports that both machines make. The official one also explains its errors, in words of its own.
 fn common_reports(seen: Vec<Vec<u8>>) -> Vec<str> {
@@ -140,8 +146,7 @@ fn common_reports(seen: Vec<Vec<u8>>) -> Vec<str> {
         .Vec(.Some(several)) => if !several.is_empty() && several[0] is .String(text) { std.text.from_utf8_lossy(text) } else { "" },
         _ => "",
       }
-      if name == b"error" && first != TOLD_ERRORS[0] && first != TOLD_ERRORS[1] { continue }
-      if name == b"log" && first == "VM call trapped with HostError" { continue }
+      if name == b"error" && !TOLD_ERRORS[0..].any({ start => first.starts_with(start) }) { continue }
     }
     out.push("${event.in_successful_contract_call} ${hex(wire)}")
   }

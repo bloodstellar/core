@@ -403,7 +403,7 @@ fn Host.verify(mut h: Host, shop: Shop, i: u64) fails { Fault } {
     fault => {
       if !can_go_on(fault) { fail fault }
       let .Of(error) = fault
-      h.report_error(.Auth(.InvalidAction), "failed account authentication with error", .Some(h.auth.permissions[i].address), error)
+      h.report_error(.Auth(.InvalidAction), "failed account authentication with error", [.Value(h.auth.permissions[i].address), .Plain(.SError(error))])
       fail NOT_ALLOWED
     },
   }

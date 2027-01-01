@@ -125,6 +125,7 @@ fn Job.rehearse(
     for keys in [footprint.read_only, footprint.read_write] { if (try { need_keys(keys, h.vs.b.version)? }) is .Err(_) { fail BAD_VALUE } }
   }
   h.vs.b.pay(READ, wire.len())?
+  if value is .Err(.Of(error)) { h.report_end(error) }
   let said = h.tell_all()?
   trace.seen = h.all_reports(said)?
   let value = value?

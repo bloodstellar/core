@@ -66,7 +66,12 @@ fn Host.leave_frame(mut h: Host, shop: Shop, mark: Mark, end: Result<u64, Fault>
 
 /// Makes what a call has done count, if it did not end with an error.
 fn Host.keep_work(mut h: Host, end: u64) -> u64 fails { Fault } {
-  let result = no_error(end)?
+  let result = no_error(end) catch {
+    Fault.Of(error) => {
+      if error is .Contract(_) { h.report_error(error, "escalating Ok(ScErrorType::Contract) frame-exit to Err", []) }
+      fail Fault.Of(error)
+    },
+  }
   // up to version 24 a call of the same contract that still runs goes on with what it had before
   if h.save_own()? && h.vs.b.version >= 25 { h.refresh_callers()? }
   result
