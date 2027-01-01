@@ -15,6 +15,8 @@ pub struct Heard {
 /// A ledger that was closed here.
 pub struct Closed {
   pub sequence: u32
+  /// In the order in which they ran, as are their results.
+  pub transactions: Vec<stellar.apply.Tx>
   pub results: Vec<stellar.xdr.TransactionResultPair>
 }
 
@@ -113,7 +115,7 @@ fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.
     n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
   }
   n.hash = hash_of(n.ledger.header)?
-  Closed { sequence: seq, results }
+  Closed { sequence: seq, transactions: order, results }
 }
 
 /// Closes the ledgers up to the next checkpoint with what the archive has of them, and compares

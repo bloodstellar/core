@@ -51,6 +51,8 @@ test "a node closes what it hears, in order" {
     while n.advance()? is .Some(closed) {
       count += 1
       assert closed.sequence == 63 + count.to_u32()
+      assert closed.transactions.len() == closed.results.len()
+      for i in 0..closed.results.len() { assert closed.transactions[i].hash == closed.results[i].transaction_hash }
     }
     assert count == 64 && n.hash == whole.hash && !n.is_behind()
     n.hear(all[3].clone())

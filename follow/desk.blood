@@ -24,7 +24,7 @@ layer Desk.Open(
 
   fn tend() fails { stellar.node.Problem } { std.sync.Shared.with_mutex(node, { mut f => f.tend()? }) }
 
-  fn ask(question: str) -> str { std.sync.Shared.with_mutex(node, { mut f => answer(mut f.node, question) }) }
+  fn ask(question: str) -> str { std.sync.Shared.with_mutex(node, { mut f => answer(mut f.node, f.shelf, question) }) }
 }
 
 fn opened(network: [u8; 32], newest: u32, folder: str) -> std.sync.Shared<std.sync.Mutex<Follower>> needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
@@ -41,6 +41,7 @@ struct Follower {
   // when the archive was last asked
   asked: u64 = 0
   confirmed: u32 = 0
+  shelf: Shelf = Shelf {}
 }
 
 fn Follower.start(network: [u8; 32], newest: u32, folder: str) -> Follower needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
@@ -72,6 +73,7 @@ fn Follower.tend(mut f: Follower) needs { stellar.node.Archive, stellar.apply.Co
     let start = std.perf.now_ns()
     let .Some(closed) = f.node.advance()? else { break }
     let took = std.perf.now_ns() - start
+    f.shelf.put(f.node, closed)
     if f.node.confirmed > f.confirmed {
       f.confirmed = f.node.confirmed
       say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(f.node)} s after its time. The network has the same ledger ${f.confirmed}")
