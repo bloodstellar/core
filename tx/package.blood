@@ -1,6 +1,6 @@
 Package {
   name: "stellar.tx"
-  version: "0.1.0"
+  version: "0.2.0"
   deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.strkey" }]
   caps: []
   test_caps: [.Fs]

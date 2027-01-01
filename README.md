@@ -48,7 +48,7 @@ out/live
 
 ## Try it
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Rust, which builds the official contract host once. This downloads 230 MB, builds futurenet anew from its first ledger, and compares each of the 602,239 headers with the one that the network has:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30 and Rust, which builds the official contract host once. This downloads 230 MB, builds futurenet anew from its first ledger, and compares each of the 602,239 headers with the one that the network has:
 
 ```sh
 git clone https://github.com/bloodstellar/core && cd core
@@ -65,7 +65,7 @@ Add the packages that you want to your `package.blood`, then run `blood pkg lock
 ```blood
 Dep {
   name: "stellar.xdr"
-  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.1.0", path: "xdr" }
+  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.2.0", path: "xdr" }
 }
 ```
 
@@ -90,6 +90,7 @@ Dep {
 
 | Release | Blood | Stellar protocol | Compared with |
 |---|---|---|---|
+| 0.2.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.1.0 | 0.0.28 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1 |
 
 Until 1.0, a new minor version may break code that uses it. [Versions](https://github.com/bloodstellar/docs/blob/main/versions.md) has the rules.

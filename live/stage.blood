@@ -22,7 +22,7 @@ pub linear struct Stage {
 }
 
 /// `made_up` marks all that is shown as not from the real network.
-pub fn Stage.open(network: str, made_up: bool) -> Stage needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Env } fails { std.sys.IoError } {
+pub fn Stage.open(network: str, made_up: bool) -> Stage needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
   let term = std.sys.Env.var("TERM") ?? "dumb"
   let moving = std.sys.Stdio.is_tty(STDOUT) && term != "dumb"
   let plain = (std.sys.Env.var("NO_COLOR") ?? "") != ""
@@ -83,7 +83,7 @@ pub fn Stage.turn(mut s: Stage, now: u64) -> bool needs { std.sys.Stdio, std.sys
 }
 
 /// Puts the terminal back. What fails here is ignored, as the terminal may be gone.
-pub fn Stage.close(move s: Stage) needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+pub fn Stage.close(move s: Stage) needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
   let Stage { signals, moving, keys, .. } = move s
   if moving { std.sys.Stdio.write_out(Painter.leave()) ?? () }
   if keys is .Some(mode) {
@@ -94,14 +94,14 @@ pub fn Stage.close(move s: Stage) needs { std.sys.Stdio, std.sys.Tty, std.sys.Si
   std.sys.Signals.close(move signals) ?? ()
 }
 
-fn keys_off() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+fn keys_off() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.os.Libc } {
   let fd = std.os.from_raw(STDIN)
   let mode = (try std.sys.Tty.raw_mode(fd)).ok()
   let _ = std.os.into_raw(move fd)
   mode
 }
 
-fn window() -> (u64, u64) needs { std.sys.Tty } {
+fn window() -> (u64, u64) needs { std.sys.Tty, std.os.Libc } {
   let fd = std.os.from_raw(STDOUT)
   let size = (try std.sys.Tty.winsize(fd)).ok()
   let _ = std.os.into_raw(move fd)
