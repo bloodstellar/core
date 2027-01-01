@@ -19,8 +19,8 @@ pub struct Shelf {
 }
 
 pub fn Shelf.of(bucket: [u8; 32]) -> Shelf needs { Store } fails { Lost } {
-  let index = Index {}
   let .Some(size) = Store.length(bucket)? else { fail Lost { text: "bucket ${std.enc.hex_32(bucket)} is missing" } }
+  let index = Index.sized(size)
   let piece = PIECE
   while index.length < size {
     let bytes = Store.read(bucket, index.length, std.num.min(piece, size - index.length))?
@@ -34,6 +34,7 @@ pub fn Shelf.of(bucket: [u8; 32]) -> Shelf needs { Store } fails { Lost } {
 
 /// What the bucket says about the entry with this sort key, as it stands there.
 pub fn Shelf.find(s: Shelf, key: [u8]) -> Option<Vec<u8>> needs { Store } fails { Lost } {
+  if !s.index.may_have(key) { return .None }
   let .Some(block) = s.index.block_of(key) else { return .None }
   let (from, to) = s.index.span(block)
   let bytes = Store.read(s.bucket, from, to - from)?

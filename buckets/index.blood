@@ -12,6 +12,42 @@ pub struct Index {
   keys: Vec<u8> = []
   // where each key ends in `keys`
   ends: Vec<u64> = []
+  // a Bloom filter: an entry whose bits are not all set is not in the bucket
+  bits: Vec<u64> = []
+}
+
+// A bucket has about one entry per hundred bytes, which makes this ten bits for each. Then one
+// in a hundred entries that are not there looks as if it were.
+const BYTES_PER_BIT: u64 = 10
+const PROBES: u64 = 6
+
+/// An index for a bucket that will have `size` bytes.
+pub fn Index.sized(size: u64) -> Index { Index { bits: Vec.filled(size / BYTES_PER_BIT / 64 + 1, 0u64) } }
+
+@overflow(wrap)
+priv fn probe(first: u64, second: u64, n: u64) -> u64 { first + second * n }
+
+priv fn Index.mark(mut x: Index, key: [u8]) {
+  let (first, second) = halves(key)
+  for n in 0..PROBES {
+    let bit = probe(first, second, n) % (x.bits.len() * 64)
+    x.bits[bit / 64] |= 1 << (bit % 64)
+  }
+}
+
+priv fn halves(key: [u8]) -> (u64, u64) {
+  let hash = std.hash.xxh64(key, 0)
+  (hash, (hash >> 32) | 1)
+}
+
+/// If the bucket may have something to say about the entry with this sort key.
+pub fn Index.may_have(x: Index, key: [u8]) -> bool {
+  let (first, second) = halves(key)
+  for n in 0..PROBES {
+    let bit = probe(first, second, n) % (x.bits.len() * 64)
+    if (x.bits[bit / 64] >> (bit % 64)) & 1 == 0 { return false }
+  }
+  true
 }
 
 /// Takes in the next piece of the bucket, which begins where the last one was left. Gives how
@@ -24,11 +60,11 @@ pub fn Index.feed(mut x: Index, piece: [u8]) -> u64 fails { stellar.xdr.Error } 
     let length = (stellar.xdr.read_u32(piece, mut next)? ^ LAST_PART).to_u64()
     if length > piece.len() - next { break }
     let place = x.length + at
-    let is_due = x.starts.is_empty() || place - x.starts[x.starts.len() - 1] >= BLOCK
-    if is_due {
-      let body = stellar.xdr.take(piece, mut next, length)?
-      if stellar.xdr.load_i32(body, 0) != META {
-        sort_key(body, mut key)?
+    let body = stellar.xdr.take(piece, mut next, length)?
+    if stellar.xdr.load_i32(body, 0) != META {
+      sort_key(body, mut key)?
+      x.mark(key)
+      if x.starts.is_empty() || place - x.starts[x.starts.len() - 1] >= BLOCK {
         x.starts.push(place)
         x.keys.push_bytes(key)
         x.ends.push(x.keys.len())
@@ -45,7 +81,7 @@ priv fn next_entry(at: u64, length: u64) -> u64 { at + 4 + length }
 pub fn Index.blocks(x: Index) -> u64 { x.starts.len() }
 
 /// How many bytes the index itself takes up.
-pub fn Index.weight(x: Index) -> u64 { x.keys.len() + 8 * (x.starts.len() + x.ends.len()) }
+pub fn Index.weight(x: Index) -> u64 { x.keys.len() + 8 * (x.starts.len() + x.ends.len() + x.bits.len()) }
 
 priv fn Index.key(x: Index, block: u64) -> [u8] from { x } {
   let from = if block == 0 { 0 } else { x.ends[block - 1] }

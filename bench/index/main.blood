@@ -32,7 +32,7 @@ fn run(path: str, wanted: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
   defer std.sys.Fs.close_quiet(fd)
   let size = std.sys.Fs.size(fd)?
   let began = std.sys.Clock.now()
-  let index = stellar.buckets.Index {}
+  let index = stellar.buckets.Index.sized(size)
   let piece = PIECE
   while index.length < size {
     let bytes = std.sys.Fs.read_exact_at(fd, index.length, std.num.min(piece, size - index.length))?
@@ -51,7 +51,7 @@ fn run(path: str, wanted: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
     let body = any_of(block, (seed >> 8) % 64)?
     let key = stellar.buckets.sort_key_of(body)?
     let start = std.sys.Clock.now()
-    let same = if index.block_of(key) is .Some(place) {
+    let same = if index.may_have(key) && index.block_of(key) is .Some(place) {
       let (from, to) = index.span(place)
       let again = std.sys.Fs.read_exact_at(fd, from, to - from)?
       if stellar.buckets.find_in(again, key)? is .Some(found) { std.bytes.cmp(found, body) == .Equal } else { false }

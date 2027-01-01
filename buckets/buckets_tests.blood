@@ -182,7 +182,7 @@ test "ledgers can be left out in the rhythm of the buckets" {
 test "an index finds what a bucket says about each entry" {
   let made = [note(n.to_u8(), "a", "some value $n", 5) for n in 0..250]
   let bucket = fresh(23, Batch { made, gone: [note_key(3, "b"), note_key(251, "a")] })
-  let index = Index {}
+  let index = Index.sized(bucket.bytes.len())
   // in pieces that cut entries in two
   let from: u64 = 0
   let size: u64 = 1000
@@ -199,6 +199,7 @@ test "an index finds what a bucket says about each entry" {
     let body = bucket.entry(mut at)?
     if stellar.xdr.load_i32(body, 0) == META { continue }
     let key = sort_key_of(body)?
+    assert index.may_have(key)
     let .Some(block) = index.block_of(key) else { assert false; return }
     let (first, last) = index.span(block)
     let .Some(found) = find_in(bucket.bytes[first..last], key)? else { assert false; return }
