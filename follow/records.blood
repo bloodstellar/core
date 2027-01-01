@@ -22,7 +22,8 @@ fn Shelf.pages(s: Shelf, params: std.json.Value) -> str fails { Refused } {
     after.saturating_add(1)
   } else { start ?? fail senseless("`startLedger` is missing") }
   let most = if cursor.is_some() { last + 1 } else { last }
-  if next < first || next > most { fail senseless("ledger $next is not kept here, only those from $first to $last") }
+  // clients look for the words of the official server to tell a ledger that is still to come from an error
+  if next < first || next > most { fail senseless("start ledger ($next) must be between the oldest ledger: $first and the latest ledger: $last for this rpc instance") }
   let items: Vec<str> = []
   let size: u64 = 0
   while next <= last && items.len() < limit {
