@@ -320,7 +320,7 @@ fn work(meta: stellar.xdr.TransactionMeta) -> str {
 /// What core has for the ledger that it could not close as the archive says. It writes its own
 /// results and its own header down before it compares them.
 fn stopped(dir: str, core: str, seq: u32) -> str needs { std.sys.Fs } fails { Problem } {
-  let name = "${hex(seq - seq % CHECKPOINT + CHECKPOINT - 1)}.xdr"
+  let name = "${stellar.node.hex(stellar.node.checkpoint_at(seq))}.xdr"
   let out = "core stopped at ledger $seq"
   try {
     let ours = header_of(archived("$dir/ledger-$name.gz")?, seq)?

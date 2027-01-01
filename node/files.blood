@@ -1,0 +1,72 @@
+namespace stellar.node
+
+/// A checkpoint is a ledger whose number is one less than a multiple of this.
+pub const CHECKPOINT: u32 = 64
+
+// more than the largest bucket, low enough to stop a file that unpacks forever
+const MOST_BYTES: u64 = 16 << 30
+
+pub struct Problem {
+  pub text: str
+  /// It may be over by itself, as when an archive cannot be reached.
+  pub passes: bool = false
+}
+
+/// The files of a history archive, by the names that they have there, such as
+/// `ledger-0009abff.xdr.gz`.
+pub service Archive {
+  /// The file as it is there, or `.None` if there is none by that name.
+  fn fetch(name: str) -> Option<Vec<u8>> fails { Problem }
+}
+
+/// An archive whose files are all in one folder.
+pub layer Folder(dir: str): Archive needs { std.sys.Fs } {
+  fn fetch(name: str) -> Option<Vec<u8>> fails { Problem } {
+    let file = std.sys.Fs.read("$dir/$name") catch {
+      std.sys.IoError { kind: .NotFound, .. } => return .None,
+      why => fail Problem { text: "$name cannot be read: $why" },
+    }
+    .Some(file)
+  }
+}
+
+/// Where a file is in an archive on the web: in three folders, named after the first bytes of its
+/// number or hash.
+pub fn path_of(name: str) -> Option<str> {
+  let parts = name.split("-")
+  if parts.len() != 2 || parts[1].len() < 6 { return .None }
+  let id = parts[1]
+  .Some("${parts[0]}/${id[0..2]}/${id[2..4]}/${id[4..6]}/$name")
+}
+
+/// The number of a ledger as the archive writes it.
+pub fn hex(n: u32) -> str {
+  let bytes: Vec<u8> = []
+  stellar.xdr.put_u32(mut bytes, n)
+  std.enc.hex_str(bytes)
+}
+
+pub fn unpacked(packed: [u8], name: str) -> Vec<u8> fails { Problem } {
+  stellar.archive.gunzip(packed, MOST_BYTES) catch { e => fail Problem { text: "$name: $e" } }
+}
+
+fn needed(name: str) -> Vec<u8> needs { Archive } fails { Problem } {
+  let .Some(packed) = Archive.fetch(name)? else { fail Problem { text: "$name is missing" } }
+  packed
+}
+
+/// The transactions of a ledger, from a file that has those of many. The archive says nothing
+/// about a ledger without any.
+pub fn set_of(sets: [u8], mut at: u64, seq: u32) -> Option<stellar.apply.TxSet> fails { stellar.xdr.Error } {
+  if at == sets.len() { return .None }
+  let next = at
+  let _ = stellar.xdr.read_u32(sets, mut next)?
+  let ahead = next
+  if stellar.xdr.read_u32(sets, mut ahead)? != seq { return .None }
+  let entry = stellar.xdr.TransactionHistoryEntry.read(sets, mut next)?
+  at = next
+  match entry.ext {
+    .V0 => .Some(.Old(entry.tx_set)),
+    .V1(set) => .Some(.General(set)),
+  }
+}

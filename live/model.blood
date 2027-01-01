@@ -48,4 +48,8 @@ pub struct Ledger {
   pub transactions: Vec<Glimpse>
   pub waited: u32
   pub at: u64
+  /// What the validators agreed on, and the set that it names, for whoever wants to close the
+  /// ledger too. Nobody has a set for a ledger that they agreed to leave empty.
+  pub value: stellar.xdr.StellarValue
+  pub set: Option<stellar.xdr.GeneralizedTransactionSet>
 }

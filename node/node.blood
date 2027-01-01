@@ -1,0 +1,134 @@
+namespace stellar.node
+
+// Ledgers that are heard while older ones are missing. The archive has those after five minutes,
+// which are about 64 ledgers.
+const MOST_AHEAD: u64 = 512
+
+/// A ledger that the validators agreed on, before anyone here has closed it.
+pub struct Heard {
+  pub sequence: u32
+  pub value: stellar.xdr.StellarValue
+  /// Nobody has a set for a ledger that the validators agreed to leave empty.
+  pub set: Option<stellar.xdr.GeneralizedTransactionSet>
+}
+
+/// A ledger that was closed here.
+pub struct Closed {
+  pub sequence: u32
+  pub results: Vec<stellar.xdr.TransactionResultPair>
+}
+
+/// Keeps the whole state of a network, and closes one ledger after another by itself.
+///
+/// What the validators agree on for a ledger names the hash of the one before. So each ledger
+/// tells if the last one came out here as it did for them, and with the first one that is heard
+/// this also covers the state that came from an archive.
+pub struct Node {
+  network: [u8; 32]
+  pub ledger: stellar.apply.Ledger
+  pub buckets: stellar.buckets.Buckets
+  /// The hash of the last ledger that was closed.
+  pub hash: [u8; 32]
+  /// The last ledger that the validators have confirmed. Zero if there is none yet.
+  pub confirmed: u32 = 0
+  // sorted by their numbers
+  ahead: Vec<Heard> = []
+}
+
+/// Begins with the first ledger of a network.
+pub fn Node.first(network: [u8; 32]) -> Node needs { stellar.apply.Contracts } fails { Problem } {
+  let (ledger, buckets) = stellar.apply.genesis(network) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the first ledger: $why" } }
+  let hash = hash_of(ledger.header)?
+  Node { network, ledger, buckets, hash }
+}
+
+/// Begins with the state that the archive keeps of a checkpoint.
+pub fn Node.at(network: [u8; 32], checkpoint: u32) -> Node needs { Archive, stellar.apply.Contracts } fails { Problem } {
+  let (ledger, buckets) = state_of(network, checkpoint)?
+  let hash = hash_of(ledger.header)?
+  Node { network, ledger, buckets, hash }
+}
+
+pub fn Node.sequence(n: Node) -> u32 { n.ledger.header.ledger_seq }
+
+/// Remembers a ledger until its turn comes.
+pub fn Node.hear(mut n: Node, move heard: Heard) {
+  if heard.sequence <= n.sequence() { return }
+  let place = n.ahead.count { other => other.sequence < heard.sequence }
+  if place < n.ahead.len() && n.ahead[place].sequence == heard.sequence { return }
+  n.ahead.insert(place, heard) ?? ()
+  // the archive will have the oldest ones first
+  if n.ahead.len() > MOST_AHEAD { n.ahead.drop_front(1) }
+}
+
+/// If ledgers were heard, but not the next one.
+pub fn Node.is_behind(n: Node) -> bool { !n.ahead.is_empty() && n.ahead[0].sequence > n.sequence() + 1 }
+
+/// Closes the next ledger, if it was heard. Fails if the network has another ledger before it.
+pub fn Node.advance(mut n: Node) -> Option<Closed> needs { stellar.apply.Contracts } fails { Problem } {
+  if n.ahead.is_empty() || n.ahead[0].sequence != n.sequence() + 1 { return .None }
+  let heard = n.ahead.try_remove(0) ?? return .None
+  let before = hash_before(heard)
+  if before is .Some(hash) {
+    if hash != n.hash { fail Problem { text: "ledger ${n.sequence()} is ${std.enc.hex_32(n.hash)} here, and ${std.enc.hex_32(hash)} in the network" } }
+    n.confirmed = n.sequence()
+  }
+  let set: Option<stellar.apply.TxSet> = match heard.set {
+    .Some(set) => .Some(.General(set)),
+    .None => .None,
+  }
+  .Some(n.close(heard.value, set)?)
+}
+
+fn hash_before(heard: Heard) -> Option<[u8; 32]> {
+  if heard.set is .Some(.V1(set)) { return .Some(set.previous_ledger_hash) }
+  match heard.value.ext {
+    .EmptyTxSet(own) => .Some(own.previous_ledger_hash),
+    .EmptyTxSetMs(own) => .Some(own.previous_ledger_hash),
+    _ => .None,
+  }
+}
+
+fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.apply.TxSet>) -> Closed needs { stellar.apply.Contracts } fails { Problem } {
+  let seq = n.sequence() + 1
+  let order: Vec<stellar.apply.Tx> = if set is .Some(txs) { txs.plan(n.network, n.ledger.header) catch { e => fail Problem { text: "the transactions of ledger $seq: $e" } } } else { [] }
+  let results = n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
+  n.hash = hash_of(n.ledger.header)?
+  Closed { sequence: seq, results }
+}
+
+/// Closes the ledgers up to the next checkpoint with what the archive has of them, and compares
+/// each with the one there. Gives how many it closed, which is none if the archive is not as far.
+pub fn Node.catch_up(mut n: Node) -> u32 needs { Archive, stellar.apply.Contracts } fails { Problem } {
+  let end = checkpoint_at(n.sequence() + 1)
+  let name = "${hex(end)}.xdr.gz"
+  let .Some(headers) = Archive.fetch("ledger-$name")? else { return 0 }
+  let .Some(sets) = Archive.fetch("transactions-$name")? else { return 0 }
+  let (headers, sets) = (unpacked(headers, "ledger-$name")?, unpacked(sets, "transactions-$name")?)
+  let count: u32 = 0
+  let at: u64 = 0
+  let set_at: u64 = 0
+  while at < headers.len() {
+    let (official, set) = try {
+      let _ = stellar.xdr.read_u32(headers, mut at)?
+      let official = stellar.xdr.LedgerHeaderHistoryEntry.read(headers, mut at)?
+      (official, set_of(sets, mut set_at, official.header.ledger_seq)?)
+    } catch { e => fail Problem { text: "$name: $e" } }
+    let seq = official.header.ledger_seq
+    if seq <= n.sequence() { continue }
+    if seq != n.sequence() + 1 { fail Problem { text: "$name goes on with ledger $seq after ${n.sequence()}" } }
+    let _ = n.close(official.header.scp_value, set)?
+    if n.hash != official.hash { fail Problem { text: "ledger $seq is ${std.enc.hex_32(n.hash)} here, and ${std.enc.hex_32(official.hash)} in the archive" } }
+    count += 1
+  }
+  let last = n.sequence()
+  n.ahead.retain { heard => heard.sequence > last }
+  count
+}
+
+/// The checkpoint that ledger `seq` belongs to, which is not before it.
+pub fn checkpoint_at(seq: u32) -> u32 { seq - seq % CHECKPOINT + CHECKPOINT - 1 }
+
+fn hash_of(header: stellar.xdr.LedgerHeader) -> [u8; 32] fails { Problem } {
+  stellar.apply.header_hash(header) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the header of ledger ${header.ledger_seq}: $why" } }
+}

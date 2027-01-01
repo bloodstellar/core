@@ -5,6 +5,6 @@ Package {
   deps: [
     Dep { name: "stellar.apply" },
     Dep { name: "stellar.machine" },
-    Dep { name: "replays" },
+    Dep { name: "replays", caps: [.Fs] },
   ]
 }

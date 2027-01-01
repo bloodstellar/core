@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `stellar.node` keeps the whole state of a network and closes each ledger by itself as soon as the validators have agreed on it. It begins with the state in an archive, and what it hears next tells if the network got the same hash.
+- `follow` does that for futurenet, whose state is small enough for memory.
+- `stellar.live` knows futurenet too. Its `Ledger` has what the validators agreed on and the set of transactions, in the new fields `value` and `set`. Code that makes a `Ledger` or matches on every `Network` has to name the new ones.
+
 ## 0.3.0 (2027-01-01)
 
 Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Nothing that you had stops working: `stellar.host` is still there.

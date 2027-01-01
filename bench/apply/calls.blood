@@ -76,7 +76,7 @@ fn repeat(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contr
   let last = number(args[2])?
   let ledgers: Vec<Closed> = []
   let scratch = std.compress.zstd.DecompressScratch.new()
-  for seq in last - CHECKPOINT + 1..=last {
+  for seq in last - stellar.node.CHECKPOINT + 1..=last {
     let raw = load("$dir/$seq.xdr.zst", mut scratch)?
     let batch = stellar.xdr.LedgerCloseMetaBatch.decode(raw) catch { e => fail Problem { text: "ledger $seq: $e" } }
     for meta in batch.ledger_close_metas { ledgers.push(closed(meta)) }
@@ -107,18 +107,22 @@ fn repeat(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contr
   say_counts(desk.counts, desk.report)?
 }
 
+fn bucket_in(dir: str, hash: [u8; 32]) -> stellar.buckets.Bucket needs { std.sys.Fs } fails { Problem } {
+  provide { stellar.node.Folder(dir) } { stellar.node.bucket_of(hash) catch { why => fail Problem { text: why.text } } }
+}
+
 /// The upper levels of the bucket list of a checkpoint, as far as they are
 /// there, older ones first.
 fn top_buckets(dir: str, seq: u32) -> Vec<stellar.buckets.Bucket> needs { std.sys.Fs } fails { Problem } {
-  let has = std.sys.Fs.read("$dir/history-${hex(seq)}.json") catch { _ => fail Problem { text: "no state of ledger $seq" } }
+  let has = std.sys.Fs.read("$dir/history-${stellar.node.hex(seq)}.json") catch { _ => fail Problem { text: "no state of ledger $seq" } }
   let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
   let out: Vec<stellar.buckets.Bucket> = []
   for level in state.live {
     let file = "$dir/bucket-${std.enc.hex_32(level.snap)}.xdr.gz"
     let there = std.sys.Fs.exists(file) catch { _ => fail Problem { text: "cannot look for $file" } }
     if !there { break }
-    out.push(bucket_of(dir, level.curr)?)
-    out.push(bucket_of(dir, level.snap)?)
+    out.push(bucket_in(dir, level.curr)?)
+    out.push(bucket_in(dir, level.snap)?)
   }
   out.reverse()
   out

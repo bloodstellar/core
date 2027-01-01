@@ -66,6 +66,7 @@ struct Slot {
   index: u64
   finals: Vec<Final>
   agreed: Option<Agreed>
+  value: Option<stellar.xdr.StellarValue>
   done: bool
 }
 
@@ -276,17 +277,18 @@ fn Ear.settle(mut ear: Ear, node: stellar.xdr.PublicKey, index: u64, value: Vec<
   // nobody has a set for the ledgers that the network agreed to leave empty
   if agreed.ext is .EmptyTxSet(_) | .EmptyTxSetMs(_) {
     ear.slots[place].done = true
-    ear.news.push_back(.Closed(Ledger { sequence: index, close_time: agreed.close_time, transactions: [], waited: 0, at }))
+    ear.news.push_back(.Closed(Ledger { sequence: index, close_time: agreed.close_time, transactions: [], waited: 0, at, value: agreed, set: .None }))
     return
   }
   ear.slots[place].agreed = .Some(Agreed { set: agreed.tx_set_hash, close_time: agreed.close_time, at, asked: 0, tries: 0 })
+  ear.slots[place].value = .Some(agreed)
   ear.tick(at)
 }
 
 fn Ear.open(mut ear: Ear, index: u64) -> u64 {
   let place = ear.slots.count { slot => slot.index < index }
   if place < ear.slots.len() && ear.slots[place].index == index { return place }
-  ear.slots.insert(place, Slot { index, finals: [], agreed: .None, done: false }) ?? ()
+  ear.slots.insert(place, Slot { index, finals: [], agreed: .None, value: .None, done: false }) ?? ()
   if ear.slots.len() <= MOST_SLOTS || place == 0 { return place }
   let _ = ear.slots.try_remove(0)
   place - 1
@@ -298,6 +300,7 @@ fn Ear.close(mut ear: Ear, set: stellar.xdr.GeneralizedTransactionSet) {
   let hash = std.crypto.sha256(bytes)
   let place = ear.slots.find_index { slot => !slot.done && slot.agreed is .Some(agreed) && agreed.set == hash } ?? return
   let .Some(agreed) = ear.slots[place].agreed else { return }
+  let .Some(value) = std.mem.replace(mut ear.slots[place].value, .None) else { return }
   let transactions: Vec<Glimpse> = []
   let waited: u32 = 0
   for envelope in envelopes(set) {
@@ -318,6 +321,8 @@ fn Ear.close(mut ear: Ear, set: stellar.xdr.GeneralizedTransactionSet) {
     transactions,
     waited,
     at: agreed.at,
+    value,
+    set: .Some(set.clone()),
   }))
 }
 

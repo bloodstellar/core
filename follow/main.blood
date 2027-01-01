@@ -1,0 +1,103 @@
+namespace follow
+
+const ROOT: str = "https://history.stellar.org/dev/core-futurenet/core_futurenet_001"
+
+const MOST_FILE: u64 = 1 << 30
+const SECOND: u64 = 1_000_000_000
+
+// the archive gets new files every five minutes
+const ASK_ARCHIVE: u64 = 15 * SECOND
+
+// news comes all the time, and this is only how long it may take to notice that the time is over
+const PATIENCE: u64 = SECOND
+
+const NOT_FOUND: u16 = 404
+
+/// A history archive on the web.
+layer Web(root: str): stellar.node.Archive needs { http.Client } {
+  fn fetch(name: str) -> Option<Vec<u8>> fails { stellar.node.Problem } {
+    let path = stellar.node.path_of(name) ?? return .None
+    let answer = http.Client.execute(http.ClientRequest.get("$root/$path").with_max_response_bytes(MOST_FILE)) catch { why => fail stellar.node.Problem { text: why.describe(), passes: true } }
+    if answer.status == NOT_FOUND { return .None }
+    if !answer.is_ok() { fail stellar.node.Problem { text: "$name: the archive answers with status ${answer.status}", passes: true } }
+    .Some(answer.bytes().to_vec())
+  }
+}
+
+/// Follows futurenet: closes each of its ledgers here, and says if the network got the same.
+pub fn main() needs { std.os.Libc, std.sys.Env } {
+  let args = std.os.args()
+  let seconds = if args.len() == 2 { std.text.parse_u64(args[1]) ?? 0 } else { std.u32.MAX.to_u64() }
+  provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, Web(ROOT), stellar.machine.Machine } {
+    // the state of the other networks is too large to hold in memory
+    if args.is_empty() || args.len() > 2 || args[0] != "futurenet" || seconds == 0 {
+      std.sys.Stdio.eprintln("usage: follow futurenet [SECONDS]")
+      std.sys.Process.exit(2)
+    }
+    follow(seconds) catch {
+      why => {
+        std.sys.Stdio.eprintln(why.text)
+        std.sys.Process.exit(1)
+      },
+    }
+  }
+}
+
+fn follow(seconds: u64) needs { http.Client, stellar.node.Archive, stellar.apply.Contracts, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
+  let network = stellar.live.Network.Futurenet
+  // it listens first, so that what closes while the state comes in is not missed
+  let feed = stellar.live.Feed.open(network, [])
+  defer feed.close()
+  let began = std.perf.now_ns()
+  let newest = newest_checkpoint()?
+  say("fetching the state of ledger $newest")
+  let node = stellar.node.Node.at(network.id(), newest)?
+  say("has the state of ledger $newest after ${tenths(std.perf.now_ns() - began)} s")
+  let asked: u64 = 0
+  let confirmed: u32 = 0
+  while std.perf.now_ns() - began < seconds * SECOND {
+    if feed.next(PATIENCE) is .Some(news) {
+      match news {
+        .Joined(peer) => say("listens to ${peer.address}"),
+        .Lost(why) => say(why),
+        .Closed(ledger) => node.hear(stellar.node.Heard { sequence: ledger.sequence.to_u32(), value: ledger.value.clone(), set: ledger.set.clone() }),
+        _ => {},
+      }
+    }
+    if node.is_behind() && (asked == 0 || std.perf.now_ns() - asked >= ASK_ARCHIVE) {
+      asked = std.perf.now_ns()
+      let count = node.catch_up() catch {
+        why => {
+          if !why.passes { fail why }
+          say(why.text)
+          0
+        },
+      }
+      if count > 0 { say("closed $count ledgers from the archive, up to ${node.sequence()}") }
+    }
+    loop {
+      let start = std.perf.now_ns()
+      let .Some(closed) = node.advance()? else { break }
+      let took = std.perf.now_ns() - start
+      if node.confirmed > confirmed {
+        confirmed = node.confirmed
+        say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(node)} s after its time. The network has the same ledger $confirmed")
+      } else { say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us") }
+    }
+  }
+}
+
+fn age(node: stellar.node.Node) -> str needs { std.sys.Clock } {
+  let closed = node.ledger.header.scp_value.close_time * SECOND
+  tenths(std.sys.Clock.wall().ns.to_u64().saturating_sub(closed))
+}
+
+fn tenths(ns: u64) -> str { "${ns / SECOND}.${ns % SECOND / 100_000_000}" }
+
+fn newest_checkpoint() -> u32 needs { http.Client } fails { stellar.node.Problem } {
+  let answer = http.Client.get("$ROOT/.well-known/stellar-history.json") catch { why => fail stellar.node.Problem { text: why.describe() } }
+  let state = stellar.archive.HistoryState.read(answer.bytes()) catch { e => fail stellar.node.Problem { text: "the archive says what nobody can read: $e" } }
+  state.ledger
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }

@@ -35,9 +35,10 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.scp` | The Stellar Consensus Protocol |
 | `stellar.overlay` | Handshake and messages between nodes |
 | `stellar.live` | Listens to a node as a peer: waiting transactions, votes, and ledgers that the usual validators signed |
+| `stellar.node` | Follows a network: closes each new ledger by itself and checks it against the next one |
 | `stellar.archive` | Checks files of the history archive |
 
-And three programs: `rpc`, a server for the read side of Stellar's RPC, `live`, which shows mainnet in a terminal as one of its nodes tells of it, without an RPC server, and `watch`, which listens to the votes of a live node.
+And four programs: `rpc`, a server for the read side of Stellar's RPC, `follow`, which follows futurenet and closes its ledgers, `live`, which shows mainnet in a terminal as one of its nodes tells of it, without an RPC server, and `watch`, which listens to the votes of a live node.
 
 To see mainnet, with `q` to leave:
 

@@ -298,6 +298,8 @@ test "the validators of mainnet are ten organisations of three" {
   for inner in set.inner_sets { assert inner.threshold == 2 }
   assert trusted(.Testnet).validators.len() == 3
   assert trusted(.Testnet).threshold == 2
+  assert trusted(.Futurenet).validators.len() == 3
+  assert trusted(.Futurenet).threshold == 2
   assert validator_name("GCGB2S2KGYARPVIA37HYZXVRM2YZUEXA6S33ZU5BUDC6THSB62LZSTYH") == .Some("SDF 1")
 }
 
@@ -329,6 +331,9 @@ test "a ledger of mainnet closes with the transactions that it has" {
   assert at == bytes.len()
   let ledgers = closed(mut ear)
   assert ledgers.len() == 1
+  let .Some(set) = ledgers[0].set else { assert false; return }
+  assert hash_of(set) == ledgers[0].value.tx_set_hash
+  assert ledgers[0].value.close_time == ledgers[0].close_time
   assert ledgers[0].sequence == 66_284_198
   // the count and the hashes, sorted and hashed as one text, are those that Horizon has
   let hashes = ledgers[0].transactions.map { tx => std.enc.hex_str(tx.hash) }

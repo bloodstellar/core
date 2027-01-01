@@ -1,7 +1,5 @@
 namespace replays
 
-const CHECKPOINT: u32 = 64
-
 /// Builds a network anew from its first ledger, with nothing but the
 /// transactions and the decisions of the validators, and compares the header
 /// of every ledger with the one that the network has.
@@ -40,67 +38,16 @@ fn Replay.from_state(
   dir: str,
   seq: u32,
 ) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
-  let has = std.sys.Fs.read("$dir/history-${hex(seq)}.json") catch { _ => fail Problem { text: "no state of ledger $seq" } }
-  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
-  let packed = std.sys.Fs.read("$dir/ledger-${hex(seq)}.xdr.gz") catch { _ => fail Problem { text: "no header of ledger $seq" } }
-  let headers = unpacked(packed, "ledger-${hex(seq)}")?
-  let header = last_header(headers) catch { e => fail Problem { text: "the header of ledger $seq: $e" } }
-  let buckets = stellar.buckets.Buckets.new()
-  for i in 0..state.live.len() {
-    buckets.live.levels[i].curr = bucket_of(dir, state.live[i].curr)?
-    buckets.live.levels[i].snap = bucket_of(dir, state.live[i].snap)?
-    if state.next[i] is .Some(name) { buckets.live.expect(i, bucket_of(dir, name)?) }
-  }
-  for i in 0..state.hot.len() {
-    buckets.archive.levels[i].curr = bucket_of(dir, state.hot[i].curr)?
-    buckets.archive.levels[i].snap = bucket_of(dir, state.hot[i].snap)?
-  }
-  if buckets.hash(header.ledger_version) != header.bucket_list_hash {
-    fail Problem { text: "the state of ledger $seq is not the one that its header names" }
-  }
-  try {
-    buckets.live.resume(seq)?
-    buckets.archive.resume(seq)?
-  } catch { _ => fail Problem { text: "the merges of ledger $seq cannot be started again" } }
-  let ledger = stellar.apply.Ledger.new(network, header)
-  for step in 1..=stellar.buckets.LEVELS {
-    let level = stellar.buckets.LEVELS - step
-    try {
-      ledger.take_over(buckets.live.levels[level].snap)?
-      ledger.take_over(buckets.live.levels[level].curr)?
-      ledger.take_over_archive(buckets.archive.levels[level].snap)?
-      ledger.take_over_archive(buckets.archive.levels[level].curr)?
-    } catch { e => fail Problem { text: "a bucket of level $level: $e" } }
-  }
-  ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the state of ledger $seq: $why" } }
+  let (ledger, buckets) = provide { stellar.node.Folder(dir) } { stellar.node.state_of(network, seq) catch { why => fail Problem { text: why.text } } }
   Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new() }
-}
-
-fn bucket_of(dir: str, hash: [u8; 32]) -> stellar.buckets.Bucket needs { std.sys.Fs } fails { Problem } {
-  if hash == [0; 32] { return stellar.buckets.Bucket.new() }
-  let name = "bucket-${std.enc.hex_32(hash)}"
-  let packed = std.sys.Fs.read("$dir/$name.xdr.gz") catch { _ => fail Problem { text: "$name is missing" } }
-  let bytes = unpacked(packed, name)?
-  let bucket = stellar.buckets.Bucket.of(bytes) catch { e => fail Problem { text: "$name: $e" } }
-  if bucket.hash != hash { fail Problem { text: "$name holds something else" } }
-  bucket
-}
-
-fn last_header(raw: [u8]) -> stellar.xdr.LedgerHeader fails { stellar.xdr.Error } {
-  let at: u64 = 0
-  loop {
-    stellar.xdr.advance(raw, mut at, 4)?
-    let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
-    if at == raw.len() { return entry.header }
-  }
 }
 
 /// Goes on for as long as there are files in `dir`, or until `last` has closed.
 fn Replay.run(mut r: Replay, dir: str, last: u32) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
   let next = r.ledger.header.ledger_seq + 1
-  let end = next - next % CHECKPOINT + CHECKPOINT - 1
+  let end = stellar.node.checkpoint_at(next)
   while true {
-    let name = "${hex(end)}.xdr.gz"
+    let name = "${stellar.node.hex(end)}.xdr.gz"
     let .Some(headers) = (try std.sys.Fs.read("$dir/ledger-$name")).ok() else { return }
     let files = Files {
       headers: unpacked(headers, name)?,
@@ -112,7 +59,7 @@ fn Replay.run(mut r: Replay, dir: str, last: u32) needs { std.sys.Fs, stellar.ap
       e => fail Problem { text: "$name: $e" },
     }
     if !go_on { return }
-    end += CHECKPOINT
+    end += stellar.node.CHECKPOINT
   }
 }
 
@@ -123,15 +70,7 @@ struct Files {
   results: Vec<u8>
 }
 
-fn unpacked(packed: [u8], name: str) -> Vec<u8> fails { Problem } {
-  try { stellar.archive.gunzip(packed, MOST_BYTES)? } catch { e => fail Problem { text: "$name: $e" } }
-}
-
-fn hex(n: u32) -> str {
-  let bytes: Vec<u8> = []
-  stellar.xdr.put_u32(mut bytes, n)
-  std.enc.hex_str(bytes)
-}
+fn unpacked(packed: [u8], name: str) -> Vec<u8> fails { Problem } { stellar.node.unpacked(packed, name) catch { why => fail Problem { text: why.text } } }
 
 fn Replay.checkpoint(
   mut r: Replay,
@@ -145,26 +84,11 @@ fn Replay.checkpoint(
     let official = stellar.xdr.LedgerHeaderHistoryEntry.read(files.headers, mut at)?
     let seq = official.header.ledger_seq
     if seq > last { return false }
-    if seq > 1 { r.close(official.header, set_of(files.sets, mut set_at, seq)?, files.results)? }
+    if seq > 1 { r.close(official.header, stellar.node.set_of(files.sets, mut set_at, seq)?, files.results)? }
     if (try stellar.apply.header_hash(r.ledger.header)).ok() != .Some(official.hash) { fail Problem { text: "ledger $seq differs\n${difference(r.ledger.header, official.header)}" } }
     r.ledgers += 1
   }
   true
-}
-
-/// The transactions of a ledger. The archive says nothing about a ledger without any.
-fn set_of(sets: [u8], mut at: u64, seq: u32) -> Option<stellar.apply.TxSet> fails { stellar.xdr.Error } {
-  if at == sets.len() { return .None }
-  let next = at
-  let _ = stellar.xdr.read_u32(sets, mut next)?
-  let ahead = next
-  if stellar.xdr.read_u32(sets, mut ahead)? != seq { return .None }
-  let entry = stellar.xdr.TransactionHistoryEntry.read(sets, mut next)?
-  at = next
-  match entry.ext {
-    .V0 => .Some(.Old(entry.tx_set)),
-    .V1(set) => .Some(.General(set)),
-  }
 }
 
 fn Replay.close(

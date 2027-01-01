@@ -1,0 +1,60 @@
+namespace stellar.node
+
+/// The whole state after ledger `seq`, a checkpoint, as the archive keeps it. What its header says
+/// about the state is checked, but not the header itself: a `Node` does that with the next ledger.
+pub fn state_of(
+  network: [u8; 32],
+  seq: u32,
+) -> (stellar.apply.Ledger, stellar.buckets.Buckets) needs { Archive, stellar.apply.Contracts } fails { Problem } {
+  let .Some(has) = Archive.fetch("history-${hex(seq)}.json")? else { fail Problem { text: "no state of ledger $seq" } }
+  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
+  let name = "ledger-${hex(seq)}.xdr.gz"
+  let headers = unpacked(needed(name)?, name)?
+  let header = last_header(headers) catch { e => fail Problem { text: "the header of ledger $seq: $e" } }
+  if header.ledger_seq != seq { fail Problem { text: "$name ends with ledger ${header.ledger_seq}" } }
+  let buckets = stellar.buckets.Buckets.new()
+  for i in 0..state.live.len() {
+    buckets.live.levels[i].curr = bucket_of(state.live[i].curr)?
+    buckets.live.levels[i].snap = bucket_of(state.live[i].snap)?
+    if state.next[i] is .Some(hash) { buckets.live.expect(i, bucket_of(hash)?) }
+  }
+  for i in 0..state.hot.len() {
+    buckets.archive.levels[i].curr = bucket_of(state.hot[i].curr)?
+    buckets.archive.levels[i].snap = bucket_of(state.hot[i].snap)?
+  }
+  if buckets.hash(header.ledger_version) != header.bucket_list_hash { fail Problem { text: "the state of ledger $seq is not the one that its header names" } }
+  try {
+    buckets.live.resume(seq)?
+    buckets.archive.resume(seq)?
+  } catch { _ => fail Problem { text: "the merges of ledger $seq cannot be started again" } }
+  let ledger = stellar.apply.Ledger.new(network, header)
+  for step in 1..=stellar.buckets.LEVELS {
+    let level = stellar.buckets.LEVELS - step
+    try {
+      ledger.take_over(buckets.live.levels[level].snap)?
+      ledger.take_over(buckets.live.levels[level].curr)?
+      ledger.take_over_archive(buckets.archive.levels[level].snap)?
+      ledger.take_over_archive(buckets.archive.levels[level].curr)?
+    } catch { e => fail Problem { text: "a bucket of level $level: $e" } }
+  }
+  ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the state of ledger $seq: $why" } }
+  (ledger, buckets)
+}
+
+pub fn bucket_of(hash: [u8; 32]) -> stellar.buckets.Bucket needs { Archive } fails { Problem } {
+  if hash == [0; 32] { return stellar.buckets.Bucket.new() }
+  let name = "bucket-${std.enc.hex_32(hash)}.xdr.gz"
+  let bytes = unpacked(needed(name)?, name)?
+  let bucket = stellar.buckets.Bucket.of(bytes) catch { e => fail Problem { text: "$name: $e" } }
+  if bucket.hash != hash { fail Problem { text: "$name holds something else" } }
+  bucket
+}
+
+fn last_header(raw: [u8]) -> stellar.xdr.LedgerHeader fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  loop {
+    stellar.xdr.advance(raw, mut at, 4)?
+    let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
+    if at == raw.len() { return entry.header }
+  }
+}
