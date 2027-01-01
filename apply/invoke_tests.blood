@@ -25,7 +25,7 @@ fn told_after(instructions: u64, more: u64) -> stellar.xdr.InvokeHostFunctionRes
   let tx = stellar.xdr.Transaction { fee: 1_000_100, ext: .V1(data), ..e.tx.clone() }
   let call = read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [1])?)?
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: t.l.header.scp_value.close_time + 5, upgrades: [], ext: .Basic }
-  let results = provide { Weary(instructions, memory) } { t.l.close(mut t.buckets, value, [call])? }
+  let results = provide { Weary(instructions, memory), stellar.buckets.NoStore } { t.l.close(mut t.buckets, value, [call])? }
   if results[0].result.result is .TxFailed(ops) && ops[0] is .OpInner(answer) && answer is .InvokeHostFunction(said) { return said }
   fail .Broken("the call did not fail by itself")
 }

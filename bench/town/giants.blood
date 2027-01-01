@@ -93,7 +93,7 @@ fn Town.book(t: Town, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) -> 
   found
 }
 
-fn Town.has_pool(t: Town, a: stellar.xdr.Asset, b: stellar.xdr.Asset) -> bool {
+fn Town.has_pool(mut t: Town, a: stellar.xdr.Asset, b: stellar.xdr.Asset) -> bool {
   t.ledger.pools.has(stellar.apply.Name { hash: stellar.apply.pool_id(a, b) })
 }
 

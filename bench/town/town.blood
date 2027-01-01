@@ -42,7 +42,7 @@ struct Town {
 
 fn Town.new(dir: str, passphrase: str, seed: u32, files: Vec<File>) -> Town needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
   let network = std.crypto.sha256(passphrase)
-  let (ledger, buckets) = stellar.apply.genesis(network) catch { why => fail broken(why) }
+  let (ledger, buckets) = provide { stellar.buckets.NoStore } { stellar.apply.genesis(network)? } catch { why => fail broken(why) }
   let archive = Archive { dir: dir.clone(), passphrase: passphrase.clone() }
   archive.keep(ledger.header, .Old(stellar.xdr.TransactionSet { previous_ledger_hash: [0; 32], txs: [] }), [], buckets)?
   let people = everyone(network)
@@ -86,7 +86,7 @@ fn Town.close(mut t: Town, day: Day) needs { std.sys.Fs, stellar.apply.Contracts
   }
   let order = set.plan(t.network, t.ledger.header) catch { why => fail unwritable(why) }
   let value = stellar.xdr.StellarValue { tx_set_hash, close_time: t.now, upgrades, ext }
-  let results = t.ledger.close(mut t.buckets, value, order) catch { why => fail broken(why) }
+  let results = provide { stellar.buckets.NoStore } { t.ledger.close(mut t.buckets, value, order)? } catch { why => fail broken(why) }
   t.transactions += results.len()
   t.count(version, results)?
   t.archive.keep(t.ledger.header, set, results, t.buckets)?

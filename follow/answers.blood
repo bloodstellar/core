@@ -1,0 +1,349 @@
+namespace follow
+
+// the codes that all servers of this kind have for what is wrong with a question
+const NO_JSON: i64 = -32700
+const NO_QUESTION: i64 = -32600
+const NO_METHOD: i64 = -32601
+const NO_SENSE: i64 = -32602
+const NOT_READY: i64 = -32603
+
+const MOST_KEYS: u64 = 200
+const LEDGER_SECONDS: u64 = 5
+const MOST_AGE: u64 = 20
+
+// What is asked for beyond what a call used, in hundredths of it, and what it is at least. They are
+// those of the official server, so that programs pay the same here.
+const MORE_WORK: u64 = 104
+const LEAST_MORE_WORK: u64 = 50_000
+const MORE_BYTES: u64 = 110
+const LEAST_MORE_BYTES: u64 = 500
+const MORE_RENT: i64 = 115
+
+const MOST_SIGNATURES: u64 = 20
+
+// The official server leaves out the kind of the envelope, which takes four bytes.
+const KIND_BYTES: u64 = 4
+
+struct Refused { code: i64, why: str }
+
+/// The network refused a call that was tried.
+struct Refusal {
+  error: stellar.xdr.ScError
+  seen: Vec<stellar.xdr.DiagnosticEvent>
+}
+
+/// What a call would do and cost.
+struct Estimate {
+  value: Vec<u8> = []
+  seen: Vec<stellar.xdr.DiagnosticEvent> = []
+  auth: Vec<stellar.xdr.SorobanAuthorizationEntry> = []
+  data: stellar.xdr.SorobanTransactionData
+  changes: Vec<stellar.apply.Change> = []
+}
+
+fn senseless(why: str) -> Refused { Refused { code: NO_SENSE, why: why.clone() } }
+
+/// Answers a question in JSON-RPC, or a list of them, from the state after the last ledger.
+fn answer(mut n: stellar.node.Node, shelf: Shelf, question: str) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } {
+  let asked = std.json.Value.parse(question) catch { why => return refused("null", Refused { code: NO_JSON, why: "the question is no JSON from byte ${why.at} on" }) }
+  if !(asked is .List { .. }) { return answer_one(mut n, shelf, asked) }
+  let answers: Vec<str> = []
+  for i in 0..asked.len() { answers.push(answer_one(mut n, shelf, asked.at(i) ?? .Null)) }
+  list(answers)
+}
+
+fn answer_one(mut n: stellar.node.Node, shelf: Shelf, asked: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } {
+  let id = (asked.get("id") ?? .Null).encode()
+  try {
+    let method = (asked.get("method") ?? .Null).as_str() ?? fail Refused { code: NO_QUESTION, why: "`method` is missing" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{${look_up(mut n, shelf, method, asked.get("params") ?? .Null)?}}}"
+  } catch {
+    why => refused(id, why),
+  }
+}
+
+fn refused(id: str, why: Refused) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":${why.code},\"message\":${quoted(why.why)}}}" }
+
+fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn look_up(mut n: stellar.node.Node, shelf: Shelf, method: str, params: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } fails { Refused } {
+  if text_in(params, "xdrFormat")? is .Some(format) && format != "base64" { fail senseless("only the format `base64` is known here, not `$format`") }
+  let is_late = n.is_behind() || is_old(n)
+  let (seq, time, version) = (n.sequence(), n.ledger.header.scp_value.close_time, n.ledger.header.ledger_version)
+  try {
+    match method {
+      "getHealth" if is_late => fail Refused { code: NOT_READY, why: "the state is older than the network" },
+      "getHealth" => "\"status\":\"healthy\",\"latestLedger\":$seq,\"latestLedgerCloseTime\":\"$time\",\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":1",
+      "getLatestLedger" => "\"id\":\"${std.enc.hex_32(n.hash)}\",\"protocolVersion\":$version,\"sequence\":$seq,\"closeTime\":\"$time\"",
+      "getNetwork" => "\"passphrase\":${quoted(passphrase_of(n.network))},\"protocolVersion\":$version",
+      // only here, for programs that show what happens; it is known from the ledgers closed since the start
+      "getClosedLedger" => "\"ledger\":${shelf.find(number_in(params, "sequence")?) ?? fail senseless("this ledger is not kept here")},\"latestLedger\":$seq",
+      "getLedgerEntries" => entries(mut n, params)?,
+      "simulateTransaction" => simulate(mut n, params)?,
+      _ => fail Refused { code: NO_METHOD, why: "method not found" },
+    }
+  } catch {
+    Refused { code, why } => fail Refused { code, why },
+    stellar.node.Problem { text, .. } => fail senseless(text),
+    _ => fail senseless("something has no wire form"),
+  }
+}
+
+fn passphrase_of(id: [u8; 32]) -> str {
+  for network in [stellar.live.Network.Mainnet, .Testnet, .Futurenet] {
+    if network.id() == id { return network.passphrase() }
+  }
+  ""
+}
+
+// if several ledgers should have closed since
+fn is_old(n: stellar.node.Node) -> bool needs { std.sys.Clock } {
+  (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() > n.ledger.header.scp_value.close_time + MOST_AGE
+}
+
+/// The entry under a key, which comes from the store if nobody asked for it since.
+fn entry(mut n: stellar.node.Node, key: stellar.xdr.LedgerKey) -> Option<stellar.xdr.LedgerEntry> needs { stellar.buckets.Store } fails { stellar.node.Problem, stellar.xdr.Error } {
+  bring(mut n, [key.clone()])?
+  n.ledger.read(key)?
+}
+
+fn bring(mut n: stellar.node.Node, keys: Vec<stellar.xdr.LedgerKey>) needs { stellar.buckets.Store } fails { stellar.node.Problem, stellar.xdr.Error } {
+  let .Some(past) = n.past else { return }
+  for key in keys {
+    if n.ledger.knows_all(key)? { continue }
+    let (entry, archived) = past.find(key)?
+    n.ledger.supply(key, entry, archived)?
+  }
+}
+
+fn lasts_until(mut n: stellar.node.Node, key: stellar.xdr.LedgerKey) -> u32 needs { stellar.buckets.Store } fails { stellar.node.Problem, stellar.xdr.Error } {
+  let name = stellar.apply.piece_name(key)?
+  bring(mut n, [.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: name.hash })])?
+  n.ledger.lasts_until(name)
+}
+
+fn text_in(v: std.json.Value, name: str) -> Option<str> fails { Refused } {
+  let found = v.get(name) ?? .Null
+  if found.is_null() { return .None }
+  .Some(found.as_str() ?? fail senseless("`$name` has to be a text"))
+}
+
+fn number_in(v: std.json.Value, name: str) -> Option<u64> fails { Refused } {
+  let found = v.get(name) ?? .Null
+  if found.is_null() { return .None }
+  .Some(std.text.parse_u64(found.encode()) ?? fail senseless("`$name` has to be a whole number"))
+}
+
+fn bytes_of(text: str) -> Vec<u8> fails { Refused } { std.enc.base64_decode_vec(text, .Standard) ?? fail senseless("this is no base64: $text") }
+
+fn base64(write: (mut Vec<u8>) -> () fails E) -> str fails E {
+  let bytes: Vec<u8> = []
+  write(mut bytes)?
+  std.enc.base64_str(bytes, .Standard)
+}
+
+fn envelope_in(params: std.json.Value) -> stellar.xdr.TransactionEnvelope fails { Refused } {
+  let text = text_in(params, "transaction")? ?? fail senseless("`transaction` is missing")
+  let envelope = stellar.xdr.TransactionEnvelope.decode(bytes_of(text)?) catch { _ => fail senseless("`transaction` is no transaction") }
+  if stellar.tx.transaction(envelope).operations.is_empty() { fail senseless("the transaction has no operation") }
+  envelope
+}
+
+fn entries(mut n: stellar.node.Node, params: std.json.Value) -> str needs { stellar.buckets.Store } fails { Refused, stellar.node.Problem, stellar.xdr.Error } {
+  let keys = params.get("keys") ?? .Null
+  if keys.len() == 0 || keys.len() > MOST_KEYS { fail senseless("`keys` has to have 1 to $MOST_KEYS keys") }
+  let found: Vec<str> = []
+  for i in 0..keys.len() {
+    let text = (keys.at(i) ?? .Null).as_str() ?? fail senseless("a key has to be a text")
+    let key = stellar.xdr.LedgerKey.decode(bytes_of(text)?) catch { _ => fail senseless("this is no key of an entry: $text") }
+    let .Some(entry) = entry(mut n, key)? else { continue }
+    let until = if key is .ContractData(_) || key is .ContractCode(_) { lasts_until(mut n, key)? } else { 0 }
+    let lives = if until == 0 { "" } else { ",\"liveUntilLedgerSeq\":$until" }
+    let data = base64({ mut out => stellar.xdr.LedgerEntryData.write(entry.data, mut out)? })?
+    let ext = base64({ mut out => stellar.xdr.LedgerEntryExt.write(entry.ext, mut out) })
+    found.push("{\"key\":\"$text\",\"xdr\":\"$data\",\"lastModifiedLedgerSeq\":${entry.last_modified_ledger_seq}$lives,\"extXdr\":\"$ext\"}")
+  }
+  "\"entries\":${list(found)},\"latestLedger\":${n.sequence()}"
+}
+
+fn simulate(mut n: stellar.node.Node, params: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals } fails { Refused, stellar.node.Problem, stellar.xdr.Error } {
+  let envelope = envelope_in(params)?
+  let latest = n.sequence()
+  let consent = consent_of(envelope, text_in(params, "authMode")? ?? "")?
+  let spare = number_in(params.get("resourceConfig") ?? .Null, "instructionLeeway")? ?? 0
+  try {
+    let e = estimate(mut n, stellar.tx.transaction(envelope), consent, std.num.min(spare, std.u32.MAX.to_u64()).to_u32())?
+    let raw = base64({ mut out => stellar.xdr.SorobanTransactionData.write(e.data, mut out)? })?
+    let auth = ["\"${base64({ mut out => stellar.xdr.SorobanAuthorizationEntry.write(entry, mut out)? })?}\"" for entry in e.auth]
+    let result = "{\"auth\":${list(auth)},\"xdr\":\"${std.enc.base64_str(e.value, .Standard)}\"}"
+    let changes: Vec<str> = []
+    for change in e.changes { changes.push(show_change(mut n, change)?) }
+    let changed = if changes.is_empty() { "" } else { "\"stateChanges\":${list(changes)}," }
+    "\"transactionData\":\"$raw\",\"events\":${list(all_shown(e.seen)?)},\"minResourceFee\":\"${e.data.resource_fee}\",\"results\":[$result],$changed\"latestLedger\":$latest"
+  } catch {
+    Refusal { error, seen } => "\"error\":\"HostError: ${official(error)}\",\"events\":${list(all_shown(seen)?)},\"latestLedger\":$latest",
+    stellar.node.Problem { text, .. } => "\"error\":${quoted(text)},\"latestLedger\":$latest",
+    other => fail other,
+  }
+}
+
+/// Tries the call of a transaction. Nothing that is in it already counts, except for the
+/// permissions if `consent` says so. It asks for at least `spare` instructions more than the call
+/// used.
+fn estimate(
+  mut n: stellar.node.Node,
+  draft: stellar.xdr.Transaction,
+  consent: stellar.apply.Consent,
+  spare: u32,
+) -> Estimate needs { stellar.buckets.Store, stellar.apply.Rehearsals } fails { stellar.node.Problem, stellar.xdr.Error, Refusal } {
+  let terms = n.ledger.terms() catch { stellar.apply.Error.Broken(why) => fail stellar.node.Problem { text: why } }
+  let .Some(terms) = terms else { fail stellar.node.Problem { text: "this network has no contracts" } }
+  if draft.operations.len() != 1 || !(draft.operations[0].body is .InvokeHostFunction(_)) { fail stellar.node.Problem { text: "only a transaction that calls one contract can be tried here" } }
+  let most = terms.settings.compute.tx_max_instructions.to_u32()
+  let nothing = stellar.xdr.SorobanResources {
+    footprint: stellar.xdr.LedgerFootprint { read_only: [], read_write: [] },
+    instructions: most,
+    disk_read_bytes: 0,
+    write_bytes: 0,
+  }
+  let tx = as_sent(n, stellar.xdr.Transaction { ext: .V1(stellar.xdr.SorobanTransactionData { ext: .V0, resources: nothing, resource_fee: 0 }), ..draft.clone() })?
+  // what the draft names is fetched at once, and not piece by piece
+  let named = n.ledger.foresee([as_sent(n, draft)?]) catch {
+    stellar.apply.Error.Broken(why) => fail stellar.node.Problem { text: why },
+    _ => ?,
+  }
+  bring(mut n, named)?
+  let tried = rehearse(mut n, tx, consent)?
+  let resources = tried.resources.clone()
+  let work = more(resources.instructions.to_u64(), MORE_WORK, std.num.max(LEAST_MORE_WORK, spare.to_u64()))
+  resources.instructions = std.num.min(work, most.to_u64()).to_u32()
+  let size = tried.value.len()
+  for event in tried.events { size += event.len() }
+  let ext: stellar.xdr.SorobanTransactionDataExt = if tried.restored.is_empty() { .V0 } else {
+    .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: tried.restored.clone() })
+  }
+  let data = stellar.xdr.SorobanTransactionData { ext, resources, resource_fee: (tried.rent + terms.event_fee(size)) * MORE_RENT / 100 }
+  // whoever signs it may write more into it; what is left over of a fee is given back
+  let unpaid = largest(n, draft, data)?
+  unpaid.size = more(unpaid.size.to_u64() - KIND_BYTES, MORE_BYTES, LEAST_MORE_BYTES).to_u32()
+  data.resource_fee += terms.fixed_fee(unpaid, n.ledger.header.ledger_version)
+  Estimate { value: tried.value.clone(), seen: reports(tried.seen)?, auth: tried.auth.clone(), data, changes: tried.changes.clone() }
+}
+
+fn rehearse(mut n: stellar.node.Node, tx: stellar.apply.Tx, consent: stellar.apply.Consent) -> stellar.apply.Rehearsed needs { stellar.buckets.Store, stellar.apply.Rehearsals } fails { stellar.node.Problem, stellar.xdr.Error, Refusal } {
+  let time = n.ledger.header.scp_value.close_time + LEDGER_SECONDS
+  loop {
+    let attempt = n.ledger.rehearse(tx, time, consent) catch { stellar.apply.Error.Broken(why) => fail stellar.node.Problem { text: why } }
+    match move attempt {
+      .Good(tried) => return tried,
+      .Failed { error, seen } => fail Refusal { error, seen: reports(seen)? },
+      .Broken(why) => fail stellar.node.Problem { text: why },
+      .Missing(_) => {
+        let keys = n.ledger.lacks() catch { stellar.apply.Error.Broken(why) => fail stellar.node.Problem { text: why } }
+        bring(mut n, keys)?
+      },
+    }
+  }
+}
+
+// as long as it will be with a signature
+fn as_sent(n: stellar.node.Node, tx: stellar.xdr.Transaction) -> stellar.apply.Tx fails { stellar.xdr.Error } {
+  let signature = stellar.xdr.DecoratedSignature { hint: [0; 4], signature: Vec.filled(64, 0) }
+  stellar.apply.Tx.of(n.ledger.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [signature] }))?
+}
+
+fn more(used: u64, hundredths: u64, least: u64) -> u64 { std.num.max(used * hundredths / 100, used + least) }
+
+// The same call in the largest transaction that could still carry it.
+fn largest(n: stellar.node.Node, draft: stellar.xdr.Transaction, data: stellar.xdr.SorobanTransactionData) -> stellar.apply.Tx fails { stellar.xdr.Error } {
+  let source: stellar.xdr.MuxedAccount = .MuxedEd25519(stellar.xdr.MuxedAccountMed25519 { id: 0, ed25519: [0; 32] })
+  let signer: stellar.xdr.SignerKey = .Ed25519SignedPayload(stellar.xdr.SignerKeyEd25519SignedPayload { ed25519: [0; 32], payload: Vec.filled(64, 0) })
+  let signature = stellar.xdr.DecoratedSignature { hint: [0; 4], signature: Vec.filled(64, 0) }
+  let archived = match data.ext {
+    .V0 => [],
+    .V1(ext) => ext.archived_soroban_entries.clone(),
+  }
+  let tx = stellar.xdr.Transaction {
+    source_account: source,
+    cond: .V2(stellar.xdr.PreconditionsV2 {
+      time_bounds: .Some(stellar.xdr.TimeBounds { min_time: 0, max_time: 0 }),
+      ledger_bounds: .Some(stellar.xdr.LedgerBounds { min_ledger: 0, max_ledger: 0 }),
+      min_seq_num: .Some(0),
+      min_seq_age: 0,
+      min_seq_ledger_gap: 0,
+      extra_signers: [signer.clone(), signer],
+    }),
+    memo: .Hash([0; 32]),
+    operations: [stellar.xdr.Operation { source_account: .Some(source), body: draft.operations[0].body.clone() }],
+    ext: .V1(stellar.xdr.SorobanTransactionData { ext: .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: archived }), ..data.clone() }),
+    ..draft.clone()
+  }
+  stellar.apply.Tx.of(n.ledger.network, .Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: Vec.filled(MOST_SIGNATURES, signature) }))?
+}
+
+fn reports(seen: Vec<Vec<u8>>) -> Vec<stellar.xdr.DiagnosticEvent> fails { stellar.xdr.Error } { [stellar.xdr.DiagnosticEvent.decode(event)? for event in seen] }
+
+fn show_change(mut n: stellar.node.Node, change: stellar.apply.Change) -> str needs { stellar.buckets.Store } fails { stellar.node.Problem, stellar.xdr.Error } {
+  // what is archived is as good as gone
+  let is_there = !(change.key is .ContractData(_) || change.key is .ContractCode(_)) || lasts_until(mut n, change.key)? > n.sequence()
+  let before: Option<stellar.xdr.LedgerEntry> = if is_there { entry(mut n, change.key)? } else { .None }
+  let kind = if before is .None { "created" } else if change.after is .None { "deleted" } else { "updated" }
+  let key = base64({ mut out => stellar.xdr.LedgerKey.write(change.key, mut out)? })?
+  "{\"type\":\"$kind\",\"key\":\"$key\",\"before\":${entry_or_null(before)?},\"after\":${entry_or_null(change.after)?}}"
+}
+
+fn entry_or_null(entry: Option<stellar.xdr.LedgerEntry>) -> str fails { stellar.xdr.Error } {
+  let .Some(e) = entry else { return "null" }
+  "\"${base64({ mut out => stellar.xdr.LedgerEntry.write(e, mut out)? })?}\""
+}
+
+fn all_shown(seen: Vec<stellar.xdr.DiagnosticEvent>) -> Vec<str> fails { stellar.xdr.Error } {
+  ["\"${base64({ mut out => stellar.xdr.DiagnosticEvent.write(event, mut out)? })?}\"" for event in seen]
+}
+
+// permissions that are there already are the ones that count, unless someone wants otherwise
+fn consent_of(envelope: stellar.xdr.TransactionEnvelope, mode: str) -> stellar.apply.Consent fails { Refused } {
+  match mode {
+    "enforce" => .Given,
+    "record" => .FirstCall,
+    "record_allow_nonroot" => .AnyCall,
+    "" => {
+      let ops = stellar.tx.transaction(envelope).operations
+      if ops[0].body is .InvokeHostFunction(op) && !op.auth.is_empty() { .Given } else { .FirstCall }
+    },
+    _ => fail senseless("`authMode` has to be enforce, record or record_allow_nonroot, not `$mode`"),
+  }
+}
+
+// How the official host writes an error. Programs look for it in the text.
+fn official(why: stellar.xdr.ScError) -> str {
+  match why {
+    .Contract(code) => "Error(Contract, #$code)",
+    .WasmVm(code) => "Error(WasmVm, ${name_of(code)})",
+    .Context(code) => "Error(Context, ${name_of(code)})",
+    .Storage(code) => "Error(Storage, ${name_of(code)})",
+    .Object(code) => "Error(Object, ${name_of(code)})",
+    .Crypto(code) => "Error(Crypto, ${name_of(code)})",
+    .Events(code) => "Error(Events, ${name_of(code)})",
+    .Budget(code) => "Error(Budget, ${name_of(code)})",
+    .Value(code) => "Error(Value, ${name_of(code)})",
+    .Auth(code) => "Error(Auth, ${name_of(code)})",
+  }
+}
+
+fn name_of(code: stellar.xdr.ScErrorCode) -> str {
+  match code {
+    .ArithDomain => "ArithDomain",
+    .IndexBounds => "IndexBounds",
+    .InvalidInput => "InvalidInput",
+    .MissingValue => "MissingValue",
+    .ExistingValue => "ExistingValue",
+    .ExceededLimit => "ExceededLimit",
+    .InvalidAction => "InvalidAction",
+    .InternalError => "InternalError",
+    .UnexpectedType => "UnexpectedType",
+    .UnexpectedSize => "UnexpectedSize",
+  }
+}

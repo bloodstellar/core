@@ -1,0 +1,208 @@
+namespace stellar.node
+
+const DATA: i32 = 6
+// what a ledger holds in memory from the start: offers, pools, the code of contracts, settings
+const PINNED: [i32; 4] = [2, 5, 7, 8]
+
+// a ledger that still asks for more after so many tries will not end
+const MOST_TRIES: u32 = 200
+
+/// The state of a network after some ledger, for the most part in a store. It never changes:
+/// what happened since is in the ledger that gets its entries from here.
+pub struct Past {
+  // the newest first
+  live: Vec<stellar.buckets.Shelf>
+  archive: Vec<stellar.buckets.Shelf>
+}
+
+///
+/// What `older` knows of the same buckets is taken over from there.
+pub fn Past.of(buckets: stellar.buckets.Buckets, move older: Option<Past> = .None) -> Past needs { stellar.buckets.Store } fails { Problem } {
+  let known: Vec<stellar.buckets.Shelf> = []
+  if move older is .Some(past) {
+    known.append_move(move past.live)
+    known.append_move(move past.archive)
+  }
+  Past { live: shelves(buckets.live, mut known)?, archive: shelves(buckets.archive, mut known)? }
+}
+
+fn shelves(list: stellar.buckets.BucketList, mut known: Vec<stellar.buckets.Shelf>) -> Vec<stellar.buckets.Shelf> needs { stellar.buckets.Store } fails { Problem } {
+  let all: Vec<stellar.buckets.Shelf> = []
+  for level in list.levels {
+    for bucket in [level.curr.clone(), level.snap.clone()] {
+      if bucket.is_empty() { continue }
+      let at = known.find_index { shelf => shelf.bucket.hash == bucket.hash } ?? known.len()
+      if known.try_remove(at) is .Some(shelf) { all.push(shelf) } else { all.push(stellar.buckets.Shelf.of(bucket.clone()) catch { why => fail lost(why) }) }
+    }
+  }
+  all
+}
+
+fn lost(why: stellar.buckets.Lost) -> Problem { Problem { text: why.text.clone() } }
+
+/// The entry under a key, and the one that the archive has under it.
+pub fn Past.find(
+  p: Past,
+  key: stellar.xdr.LedgerKey,
+) -> (Option<stellar.xdr.LedgerEntry>, Option<stellar.xdr.LedgerEntry>) needs { stellar.buckets.Store } fails { Problem } {
+  let sorted = try {
+    let body: Vec<u8> = []
+    stellar.xdr.put_i32(mut body, GONE)
+    stellar.xdr.LedgerKey.write(key, mut body)?
+    stellar.buckets.sort_key_of(body)?
+  } catch { why => fail Problem { text: "a key cannot be written: $why" } }
+  let is_piece = key is .ContractData(_) || key is .ContractCode(_)
+  (newest(p.live, sorted)?, if is_piece { newest(p.archive, sorted)? } else { .None })
+}
+
+// how a bucket marks that an entry is not there, or not any more
+const GONE: i32 = 1
+
+fn newest(shelves: Vec<stellar.buckets.Shelf>, key: [u8]) -> Option<stellar.xdr.LedgerEntry> needs { stellar.buckets.Store } fails { Problem } {
+  for shelf in shelves {
+    let .Some(body) = shelf.find(key) catch { why => fail lost(why) } else { continue }
+    if stellar.xdr.load_i32(body, 0) == GONE { return .None }
+    return .Some(entry_of(body)?)
+  }
+  .None
+}
+
+fn entry_of(body: [u8]) -> stellar.xdr.LedgerEntry fails { Problem } {
+  stellar.xdr.LedgerEntry.decode(body[4..]) catch { why => fail Problem { text: "an entry of a bucket: $why" } }
+}
+
+/// Makes a ledger forget every entry that the buckets have as well.
+pub fn renew(mut ledger: stellar.apply.Ledger, buckets: stellar.buckets.Buckets, move older: Past) -> Past needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
+  let past = Past.of(buckets, .Some(older))?
+  let next = ledger.emptied()
+  past.begin(mut next)?
+  ledger = next
+  past
+}
+
+/// Gives a new ledger what it has to have from the start, and lets it ask for the rest.
+pub fn Past.begin(p: Past, mut ledger: stellar.apply.Ledger) needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
+  for kind in PINNED {
+    for entry in p.all(kind)? { ledger.put(entry.clone()) catch { why => fail Problem { text: "an entry of a bucket: $why" } } }
+  }
+  ledger.settle()
+  ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: why } }
+  ledger.make_partial(p.size_of_data()?)
+}
+
+/// Closes a ledger, and gives it the entries that it asks for on the way.
+pub fn Past.close(
+  p: Past,
+  mut ledger: stellar.apply.Ledger,
+  mut buckets: stellar.buckets.Buckets,
+  value: stellar.xdr.StellarValue,
+  order: Vec<stellar.apply.Tx>,
+) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
+  let seq = ledger.header.ledger_seq + 1
+  let keys = ledger.foresee(order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the transactions of ledger $seq: $why" } }
+  for _ in 0..MOST_TRIES {
+    for key in keys {
+      let (entry, archived) = p.find(key)?
+      ledger.supply(key, entry, archived) catch { why => fail Problem { text: "an entry for ledger $seq: $why" } }
+    }
+    return ledger.close(mut buckets, value.clone(), order) catch {
+      stellar.apply.Error.Broken(why) => {
+        if !ledger.is_lacking() { fail Problem { text: "ledger $seq cannot close: $why" } }
+        keys = ledger.lacks() catch { stellar.apply.Error.Broken(more) => fail Problem { text: "ledger $seq cannot close: $more" } }
+        continue
+      },
+    }
+  }
+  fail Problem { text: "ledger $seq asks for more each time, at last for ${keys.len()} entries" }
+}
+
+// the newest form of each entry of a kind
+fn Past.all(p: Past, kind: i32) -> Vec<stellar.xdr.LedgerEntry> needs { stellar.buckets.Store } fails { Problem } {
+  let found: Vec<stellar.xdr.LedgerEntry> = []
+  let walks = p.walks(kind)?
+  while next_of(walks) is .Some(at) {
+    if stellar.xdr.load_i32(walks[at].body(), 0) != GONE { found.push(entry_of(walks[at].body())?) }
+    pass(mut walks, at)?
+  }
+  found
+}
+
+fn Past.size_of_data(p: Past) -> u64 needs { stellar.buckets.Store } fails { Problem } {
+  let sum: u64 = 0
+  let walks = p.walks(DATA)?
+  while next_of(walks) is .Some(at) {
+    let body = walks[at].body()
+    if stellar.xdr.load_i32(body, 0) != GONE { sum += body.len() - 4 }
+    pass(mut walks, at)?
+  }
+  sum
+}
+
+fn Past.walks(p: Past, kind: i32) -> Vec<stellar.buckets.Walk> needs { stellar.buckets.Store } fails { Problem } {
+  let walks: Vec<stellar.buckets.Walk> = []
+  for shelf in p.live { walks.push(shelf.walk(kind) catch { why => fail lost(why) }) }
+  walks
+}
+
+// the newest bucket that is at the first key
+fn next_of(walks: Vec<stellar.buckets.Walk>) -> Option<u64> {
+  let first: Option<u64> = .None
+  for i in 0..walks.len() {
+    if walks[i].done { continue }
+    if first is .Some(other) && std.bytes.cmp(walks[i].key, walks[other].key) != .Less { continue }
+    first = .Some(i)
+  }
+  first
+}
+
+// leaves the key behind in every bucket that has it
+fn pass(mut walks: Vec<stellar.buckets.Walk>, at: u64) needs { stellar.buckets.Store } fails { Problem } {
+  let key = walks[at].key.clone()
+  for i in at..walks.len() {
+    if !walks[i].done && std.bytes.cmp(walks[i].key, key) == .Equal { walks[i].step() catch { why => fail lost(why) } }
+  }
+}
+
+/// A store that is a folder with unpacked buckets.
+///
+/// `room` is how large two buckets may be together that it leaves in memory.
+pub layer Unpacked(dir: str, room: u64): stellar.buckets.Store needs { std.sys.Fs } {
+  fn length(bucket: [u8; 32]) -> Option<u64> fails { stellar.buckets.Lost } {
+    let stat = std.sys.Fs.stat("$dir/bucket-${std.enc.hex_32(bucket)}.xdr") catch {
+      std.sys.IoError { kind: .NotFound, .. } => return .None,
+      why => fail stellar.buckets.Lost { text: "bucket ${std.enc.hex_32(bucket)} cannot be read: $why" },
+    }
+    .Some(stat.len)
+  }
+
+  fn read(bucket: [u8; 32], at: u64, length: u64) -> Vec<u8> fails { stellar.buckets.Lost } {
+    try {
+      let fd = std.sys.Fs.open("$dir/bucket-${std.enc.hex_32(bucket)}.xdr", .Read)?
+      defer std.sys.Fs.close_quiet(fd)
+      std.sys.Fs.read_exact_at(fd, at, length)?
+    } catch { why => fail stellar.buckets.Lost { text: "bucket ${std.enc.hex_32(bucket)} cannot be read: $why" } }
+  }
+
+  fn room() -> u64 { room }
+
+  fn begin() -> u64 fails { stellar.buckets.Lost } {
+    let id: u64 = 0
+    try {
+      while std.sys.Fs.exists("$dir/draft-$id.xdr")? { id += 1 }
+      std.sys.Fs.write_atomic("$dir/draft-$id.xdr", [])?
+    } catch { why => fail stellar.buckets.Lost { text: "no new bucket can be written: $why" } }
+    id
+  }
+
+  fn append(draft: u64, bytes: [u8]) fails { stellar.buckets.Lost } {
+    try {
+      let fd = std.sys.Fs.open("$dir/draft-$draft.xdr", .Append)?
+      defer std.sys.Fs.close_quiet(fd)
+      std.sys.Fs.write_all(fd, bytes)?
+    } catch { why => fail stellar.buckets.Lost { text: "a bucket cannot be written: $why" } }
+  }
+
+  fn keep(draft: u64, bucket: [u8; 32]) fails { stellar.buckets.Lost } {
+    std.sys.Fs.rename("$dir/draft-$draft.xdr", "$dir/bucket-${std.enc.hex_32(bucket)}.xdr") catch { why => fail stellar.buckets.Lost { text: "a bucket cannot be kept: $why" } }
+  }
+}

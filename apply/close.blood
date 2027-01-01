@@ -4,7 +4,7 @@ const FIRST_COINS: i64 = 1_000_000_000_000_000_000
 
 /// The first ledger of a network. One account owns everything, and the name of
 /// the network is its secret key.
-pub fn genesis(network: [u8; 32]) -> (Ledger, stellar.buckets.Buckets) needs { Contracts } fails { Error } {
+pub fn genesis(network: [u8; 32]) -> (Ledger, stellar.buckets.Buckets) needs { Contracts, stellar.buckets.Store } fails { Error } {
   let zero: [u8; 32] = [0; 32]
   let header = stellar.xdr.LedgerHeader {
     ledger_version: 0,
@@ -42,12 +42,36 @@ pub fn Ledger.wake(mut l: Ledger) needs { Contracts } fails { Error } {
 /// Closes the next ledger: everyone pays, everything runs, the validators have
 /// their upgrades, and what is left is hashed. Gives the results in the order
 /// in which the transactions ran.
+///
+/// A partial ledger fails if it lacks an entry, says in `lacks` which ones those are, and is as
+/// it was before.
 pub fn Ledger.close(
   mut l: Ledger,
   mut buckets: stellar.buckets.Buckets,
   move value: stellar.xdr.StellarValue,
   order: Vec<Tx>,
-) -> Vec<stellar.xdr.TransactionResultPair> needs { Contracts } fails { Error } {
+) -> Vec<stellar.xdr.TransactionResultPair> needs { Contracts, stellar.buckets.Store } fails { Error } {
+  if !l.is_partial() { return l.close_once(mut buckets, value, order)? }
+  let (header, size, code_size) = (l.header.clone(), l.size, l.code_size)
+  let level = l.enter()
+  l.close_once(mut buckets, value, order) catch {
+    Error.Broken(why) => {
+      l.undo(level)
+      l.header = header
+      l.size = size
+      l.code_size = code_size
+      l.stale = .None
+      fail .Broken(why)
+    },
+  }
+}
+
+priv fn Ledger.close_once(
+  mut l: Ledger,
+  mut buckets: stellar.buckets.Buckets,
+  move value: stellar.xdr.StellarValue,
+  order: Vec<Tx>,
+) -> Vec<stellar.xdr.TransactionResultPair> needs { Contracts, stellar.buckets.Store } fails { Error } {
   l.header.previous_ledger_hash = header_hash(l.header)?
   l.header.ledger_seq += 1
   let began = l.version()
@@ -209,7 +233,7 @@ priv fn Ledger.seal(
   whole: Level,
   began: u32,
   mut buckets: stellar.buckets.Buckets,
-) needs { Contracts } fails { Error } {
+) needs { Contracts, stellar.buckets.Store } fails { Error } {
   let version = l.version()
   if !is_sound(l.header) { fail .Broken("no node would keep this header") }
   if began >= CONTRACTS {
@@ -218,6 +242,8 @@ priv fn Ledger.seal(
     l.sample_size()?
   }
   if version >= TWO_LISTS { l.follow_size()? }
+  // what contracts learn cannot be taken back
+  if l.is_lacking() { fail .Broken("the ledger lacks entries") }
   if version == began { l.learn_new()? } else { l.learn_all()? }
   let batch = l.batch()?
   let archived = l.archive_batch()?

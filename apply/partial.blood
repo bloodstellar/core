@@ -1,0 +1,112 @@
+namespace stellar.apply
+
+/// Leaves it to someone else to bring most entries when they are needed. Offers, pools and
+/// settings have to be there from the start, and so has the code of contracts. `data_size` is how
+/// many bytes contracts take up other than with their code.
+pub fn Ledger.make_partial(mut l: Ledger, data_size: u64) {
+  l.code_size = l.size
+  l.size += data_size
+  l.mark_partial(true)
+}
+
+/// A ledger at the same point that knows no entry yet. It takes over the room of the contracts,
+/// so the older one cannot go on.
+pub fn Ledger.emptied(l: Ledger) -> Ledger {
+  let next = Ledger.new(l.network, l.header.clone())
+  next.room = l.room
+  next.repairs = l.repairs.clone()
+  next.watched = l.watched
+  next
+}
+
+priv fn Ledger.mark_partial(mut l: Ledger, partial: bool) {
+  l.accounts.partial = partial
+  l.lines.partial = partial
+  l.data.partial = partial
+  l.claims.partial = partial
+  l.pieces.partial = partial
+  l.lives.partial = partial
+  l.archived.partial = partial
+}
+
+pub fn Ledger.is_partial(l: Ledger) -> bool { l.accounts.partial }
+
+/// If something was looked up that nobody has brought yet.
+pub fn Ledger.is_lacking(l: Ledger) -> bool {
+  l.accounts.is_lacking() || l.lines.is_lacking() || l.data.is_lacking() || l.claims.is_lacking() ||
+    l.pieces.is_lacking() || l.lives.is_lacking() || l.archived.is_lacking()
+}
+
+/// The keys of what was looked up in vain. They are forgotten with this.
+pub fn Ledger.lacks(mut l: Ledger) -> Vec<stellar.xdr.LedgerKey> fails { Error } {
+  let keys: Vec<stellar.xdr.LedgerKey> = []
+  for id in l.accounts.take_missed() { keys.push(.Account(stellar.xdr.LedgerKeyAccount { account_id: id })) }
+  for key in l.lines.take_missed() { keys.push(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: key.owner, asset: key.asset })) }
+  for key in l.data.take_missed() { keys.push(.Data(stellar.xdr.LedgerKeyData { account_id: key.owner, data_name: key.name.clone() })) }
+  for name in l.claims.take_missed() { keys.push(.ClaimableBalance(stellar.xdr.LedgerKeyClaimableBalance { balance_id: .ClaimableBalanceIdTypeV0(name.hash) })) }
+  for name in l.lives.take_missed() { keys.push(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: name.hash })) }
+  let names = l.pieces.take_missed()
+  names.append_copy(l.archived.take_missed())
+  for name in names {
+    let .Some(raw) = l.wanted.get_view(name) else { fail .Broken("a piece is missing that no transaction names: ${std.enc.hex_32(name.hash)}") }
+    keys.push(stellar.xdr.LedgerKey.decode(raw[..]) catch { why => fail unreadable(why) })
+  }
+  keys
+}
+
+/// If nobody has to bring anything for a key.
+pub fn Ledger.knows_all(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } { l.is_listed(key)? && (!is_piece(key) || l.archived.is_listed(piece_name(key)?)) }
+
+priv fn Ledger.is_listed(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } {
+  match key {
+    .Account(k) => l.accounts.is_listed(k.account_id),
+    .Trustline(k) => l.lines.is_listed(LineKey { owner: k.account_id, asset: k.asset }),
+    .Data(k) => l.data.is_listed(DataKey { owner: k.account_id, name: k.data_name.clone() }),
+    .ClaimableBalance(k) => l.claims.is_listed(claim_name(k.balance_id)),
+    .Ttl(k) => l.lives.is_listed(Name { hash: k.key_hash }),
+    .ContractData(_) | .ContractCode(_) => l.pieces.is_listed(piece_name(key)?),
+    .Offer(_) | .LiquidityPool(_) | .ConfigSetting(_) => true,
+  }
+}
+
+/// Learns what there is under a key, and for a piece of a contract also what the archive has. What
+/// the ledger knows already is newer, and stays.
+pub fn Ledger.supply(
+  mut l: Ledger,
+  key: stellar.xdr.LedgerKey,
+  move entry: Option<stellar.xdr.LedgerEntry>,
+  move archived: Option<stellar.xdr.LedgerEntry>,
+) fails { stellar.xdr.Error } {
+  l.mark_partial(false)
+  defer l.mark_partial(true)
+  let is_known = l.is_listed(key)?
+  if !is_known {
+    match move entry {
+      .Some(found) => l.put(found)?,
+      .None => match key {
+        .Account(k) => l.accounts.learn_nothing(k.account_id),
+        .Trustline(k) => l.lines.learn_nothing(LineKey { owner: k.account_id, asset: k.asset }),
+        .Data(k) => l.data.learn_nothing(DataKey { owner: k.account_id, name: k.data_name.clone() }),
+        .ClaimableBalance(k) => l.claims.learn_nothing(claim_name(k.balance_id)),
+        .Ttl(k) => l.lives.learn_nothing(Name { hash: k.key_hash }),
+        .ContractData(_) | .ContractCode(_) => l.pieces.learn_nothing(piece_name(key)?),
+        .Offer(_) | .LiquidityPool(_) | .ConfigSetting(_) => (),
+      },
+    }
+  }
+  if is_piece(key) {
+    let name = piece_name(key)?
+    if !l.archived.is_listed(name) {
+      match move archived {
+        .Some(found) => l.archive(found)?,
+        .None => l.archived.learn_nothing(name),
+      }
+    }
+  }
+  l.settle()
+}
+
+priv fn claim_name(id: stellar.xdr.ClaimableBalanceId) -> Name {
+  let .ClaimableBalanceIdTypeV0(hash) = id
+  Name { hash }
+}

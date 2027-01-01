@@ -173,7 +173,7 @@ fn Desk.fee(
 /// If a transaction makes an account that may have been there all along.
 fn Desk.makes_stranger(
   mut d: Desk,
-  l: stellar.apply.Ledger,
+  mut l: stellar.apply.Ledger,
   tx: stellar.apply.Tx,
   recorded: Vec<Vec<stellar.xdr.LedgerEntryChange>>,
 ) -> bool fails { stellar.xdr.Error } {
@@ -206,7 +206,7 @@ fn Desk.transaction(
   for changes in done.operations { parts.push(changes.clone()) }
   parts.push(done.after.clone())
   d.show(mut l, parts)?
-  let strange = d.makes_stranger(l, tx, parts)?
+  let strange = d.makes_stranger(mut l, tx, parts)?
   let unknown = l.unknown()
   let level = l.enter()
   let effects = stellar.apply.Effects { wanted: true }

@@ -4,7 +4,7 @@ namespace stellar.apply
 @derive(Copy, Eq, Ord, Hash)
 pub struct Name { pub hash: [u8; 32] }
 
-@derive(Eq, Hash)
+@derive(Copy, Eq, Hash)
 pub struct LineKey {
   pub owner: stellar.xdr.PublicKey
   pub asset: stellar.xdr.TrustLineAsset
@@ -60,6 +60,8 @@ pub struct Ledger {
   /// the contracts alone.
   pub stored: u64
   pub size: u64
+  /// How many of those are code, which a partial ledger counts apart.
+  code_size: u64
   /// What went wrong in transactions that ended with an internal error, and in
   /// upgrades that could not be carried through, for people.
   pub troubles: Vec<str>
@@ -73,6 +75,8 @@ pub struct Ledger {
   pub effects: Vec<Effects>
   pub upgraded: Vec<stellar.xdr.UpgradeEntryMeta>
   pub evicted: Vec<stellar.xdr.LedgerKey>
+  /// The keys of pieces that a partial ledger may miss, by their names.
+  wanted: Map<Name, Vec<u8>>
   /// What mainnet has to put right in its archive when it goes to version 24.
   pub repairs: Vec<stellar.xdr.LedgerEntry>
   /// Where the host has its contracts, or 0 before it has any.
@@ -133,6 +137,7 @@ pub fn Ledger.new(network: [u8; 32], move header: stellar.xdr.LedgerHeader) -> L
     settings: Table.new(),
     stored: 0,
     size: 0,
+    code_size: 0,
     troubles: [],
     reasons: [],
     watched: false,
@@ -140,6 +145,7 @@ pub fn Ledger.new(network: [u8; 32], move header: stellar.xdr.LedgerHeader) -> L
     effects: [],
     upgraded: [],
     evicted: [],
+    wanted: Map.new(),
     repairs: [],
     room: 0,
     promises: [],
@@ -312,7 +318,7 @@ pub fn Ledger.offers_of(l: Ledger, seller: stellar.xdr.PublicKey, asset: stellar
 
 /// The pools with this asset that an account has shares of, in the order of
 /// their names.
-pub fn Ledger.pools_of(l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Vec<Name> {
+pub fn Ledger.pools_of(mut l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) -> Vec<Name> {
   let found: Vec<Name> = []
   let .Some(pools) = l.asset_pools.get_view(asset) else { return found }
   for id in pools {

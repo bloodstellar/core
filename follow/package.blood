@@ -1,0 +1,18 @@
+Package {
+  name: "follow"
+  version: "0.3.0"
+  entry: "follow.main"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.apply" },
+    Dep { name: "stellar.tx" },
+    Dep { name: "stellar.archive" },
+    Dep { name: "stellar.buckets" },
+    Dep { name: "stellar.machine" },
+    Dep { name: "stellar.node", caps: [.Fs] },
+    Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] },
+    Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    Dep { name: "tls", source: .Blood, caps: [.Fs] },
+  ]
+  ffi: Ffi {}
+}

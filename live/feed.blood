@@ -94,6 +94,20 @@ pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys
   }
 }
 
+/// A second feed of the same network, which begins with another peer if there is one.
+pub fn Feed.beside(feed: Feed, network: Network) -> Feed needs { std.sys.Random } {
+  let other = Feed.open(network, feed.peers.clone())
+  other.turn = feed.turn + feed.peers.len() / 2
+  other
+}
+
+/// Asks peers also for the ledgers from `since` on that have closed before, as far as they still
+/// have them. Nodes keep about the last twelve.
+pub fn Feed.look_back(mut feed: Feed, since: u32) { feed.ear.since = since }
+
+/// Asks the peer of the moment at once for ledgers from `since` on that were missed.
+pub fn Feed.ask_again(mut feed: Feed, since: u32) { if feed.phase is .Joined { feed.ear.ask_again(since) } }
+
 /// The next piece of news, or `.None` if there is none within `wait` nanoseconds. It connects
 /// and reconnects by itself. Only looking up the name of a peer can take longer than `wait`.
 pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.os.Libc, std.sys.Dns, std.sys.Random } {

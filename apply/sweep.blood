@@ -4,6 +4,8 @@ namespace stellar.apply
 /// newest form of them away.
 const TWO_LISTS: u32 = 23
 const PUTS_NEWEST: u32 = 24
+// how much of a bucket is looked at in one go
+const WINDOW: u64 = 256 << 10
 
 /// Something that nobody pays for, and where the search goes on behind it.
 priv struct Left {
@@ -29,7 +31,7 @@ fn Ledger.sweep(
   mut l: Ledger,
   live: stellar.buckets.BucketList,
   version: u32,
-) needs { Contracts } fails { Error } {
+) needs { Contracts, stellar.buckets.Store } fails { Error } {
   let .StateArchival(archival) = l.setting(.StateArchival)? else { fail odd_setting() }
   let .EvictionIterator(at) = l.setting(.EvictionIterator)? else { fail odd_setting() }
   let first = archival.starting_eviction_scan_level
@@ -44,15 +46,16 @@ fn Ledger.sweep(
   while true {
     let level = live.levels[search.at.bucket_list_level.to_u64()]
     let done = if search.at.is_curr_bucket {
-      search.go_through(l, level.curr, version)?
+      search.go_through(mut l, level.curr, version)?
     } else {
-      search.go_through(l, level.snap, version)?
+      search.go_through(mut l, level.snap, version)?
     }
     if done { break }
     let next = next_bucket(search.at, first)
     search.at = next
     if next.bucket_list_level == start.bucket_list_level && next.is_curr_bucket == start.is_curr_bucket { break }
   }
+  if l.is_lacking() { fail .Broken("pieces that nobody pays for are missing") }
   let room = archival.max_entries_to_archive
   let end = search.at
   for left in search.found {
@@ -79,21 +82,34 @@ priv fn next_bucket(at: stellar.xdr.EvictionIterator, first: u32) -> stellar.xdr
 /// Searches one bucket, and tells if that is enough for this ledger.
 priv fn Search.go_through(
   mut s: Search,
-  l: Ledger,
+  mut l: Ledger,
   bucket: stellar.buckets.Bucket,
   version: u32,
-) -> bool fails { Error } {
-  if bucket.bytes.is_empty() || bucket.version() < CONTRACTS { return false }
+) -> bool needs { stellar.buckets.Store } fails { Error } {
+  if bucket.is_empty() || bucket.version() < CONTRACTS { return false }
   if s.budget == 0 { return true }
   try {
-    while s.at.bucket_file_offset < bucket.bytes.len() {
-      let offset = s.at.bucket_file_offset
-      let entry = bucket.entry(mut offset)?
-      let size = offset - s.at.bucket_file_offset
-      s.at.bucket_file_offset = offset
+    let (bytes, from) = (bucket.part(s.at.bucket_file_offset, WINDOW)?, s.at.bucket_file_offset)
+    while s.at.bucket_file_offset < bucket.size() {
+      let offset = s.at.bucket_file_offset - from
+      if stellar.buckets.cut_off_at(bytes, offset) {
+        from = s.at.bucket_file_offset
+        bytes = bucket.part(from, WINDOW)?
+        if stellar.buckets.cut_off_at(bytes, 0) { bytes = bucket.part(from, stellar.buckets.length_at(bytes))? }
+        offset = 0
+      }
+      let start = offset
+      let entry = stellar.buckets.entry_at(bytes, mut offset)?
+      let size = offset - start
+      s.at.bucket_file_offset = from + offset
       if stale_piece(entry, version)? is .Some(form) {
         let name = Name { hash: std.crypto.sha256(form.value.key) }
-        if l.is_unpaid(name) && s.names.insert(name) { s.found.push(Left { name, form, then: s.at }) }
+        if !l.pieces.knows(name) || !l.archived.knows(name) { l.wanted.insert(name, form.value.key.clone()) }
+        if l.is_unpaid(name) && s.names.insert(name) {
+          // a partial ledger asks for all of them together, as each try costs a whole ledger
+          let _ = l.pieces.row_of(name)
+          s.found.push(Left { name, form, then: s.at })
+        }
       }
       if size >= s.budget {
         s.budget = 0
@@ -101,7 +117,10 @@ priv fn Search.go_through(
       }
       s.budget -= size
     }
-  } catch { why => fail unreadable(why) }
+  } catch {
+    stellar.buckets.Lost { text } => fail .Broken(text),
+    _ => fail .Broken("a bucket holds something that cannot be read"),
+  }
   false
 }
 
@@ -119,7 +138,7 @@ priv fn stale_piece(entry: [u8], version: u32) -> Option<Row<Piece>> fails { ste
 }
 
 /// If nobody paid for a piece, and nobody has touched it in this ledger.
-priv fn Ledger.is_unpaid(l: Ledger, name: Name) -> bool {
+priv fn Ledger.is_unpaid(mut l: Ledger, name: Name) -> bool {
   let .Some(at) = l.lives.row_of(name) else { return false }
   l.lives.rows[at].live && !l.lives.is_touched(at) &&
     l.lives.rows[at].value.live_until_ledger_seq < l.header.ledger_seq

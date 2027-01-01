@@ -22,7 +22,7 @@ fn muxed(n: u8) -> stellar.xdr.MuxedAccount { .Ed25519(key_of(n)) }
 fn usd(issuer: u8) -> stellar.xdr.Asset { issued_by(id(issuer), USD) }
 
 fn Town.new(version: u32) -> Town fails { Error } {
-  let (l, buckets) = provide { NoContracts } { genesis(TOWN)? }
+  let (l, buckets) = provide { NoContracts, stellar.buckets.NoStore } { genesis(TOWN)? }
   let t = Town { l, buckets }
   t.upgrade([.Version(version)])?
   t
@@ -47,25 +47,25 @@ fn Town.close_with(
 ) -> Vec<stellar.xdr.TransactionResultResult> fails { Error } {
   let close_time = 1_600_000_000 + t.l.header.ledger_seq.to_u64() * 5
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time, upgrades, ext: .Basic }
-  let results = provide { NoContracts } { t.l.close(mut t.buckets, value, txs)? }
+  let results = provide { NoContracts, stellar.buckets.NoStore } { t.l.close(mut t.buckets, value, txs)? }
   [pair.result.result.clone() for pair in results]
 }
 
-fn Town.account(t: Town, n: u8) -> Account fails { Error } {
+fn Town.account(mut t: Town, n: u8) -> Account fails { Error } {
   let .Some(at) = t.l.accounts.row_of(id(n)) else { fail .Broken("no such account") }
   t.l.accounts.rows[at].value.clone()
 }
 
 /// A transaction of account `source`, signed by everyone it runs for. `later`
 /// is how many of the same account come before it in the ledger.
-fn Town.tx(t: Town, source: u8, later: i64, ops: Vec<(u8, stellar.xdr.OperationBody)>) -> Tx fails { Error } {
+fn Town.tx(mut t: Town, source: u8, later: i64, ops: Vec<(u8, stellar.xdr.OperationBody)>) -> Tx fails { Error } {
   let signers: Vec<u8> = [source]
   for (by, _) in ops { if !signers.contains(by) { signers.push(by) } }
   read(signed(t.bare(source, later, ops)?, signers)?)?
 }
 
 /// The same without a signature.
-fn Town.bare(t: Town, source: u8, later: i64, ops: Vec<(u8, stellar.xdr.OperationBody)>) -> stellar.xdr.TransactionEnvelope fails { Error } {
+fn Town.bare(mut t: Town, source: u8, later: i64, ops: Vec<(u8, stellar.xdr.OperationBody)>) -> stellar.xdr.TransactionEnvelope fails { Error } {
   let seq_num = t.account(source)?.sequence + 1 + later
   let operations = [
     stellar.xdr.Operation { source_account: .Some(muxed(by)), body: body.clone() } for (by, body) in ops

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `follow` is a node that follows mainnet: it keeps the whole state on your disk, closes each ledger by itself as soon as the validators have agreed on it, and checks that the network got the same hash. Programs on the same computer can ask it for entries and try calls over JSON-RPC. It also follows futurenet, whose state is small enough for memory.
+- `stellar.node` is the package behind it.
+- `stellar.buckets` can leave large buckets in a store, find single entries in them and merge them there. What works with buckets now needs a `stellar.buckets.Store`. Programs that hold everything in memory provide `stellar.buckets.NoStore`.
+- `stellar.live` knows futurenet too, and can ask peers for ledgers that were missed. Its `Ledger` has what the validators agreed on and the set of transactions, in the new fields `value` and `set`. Code that makes a `Ledger` or matches on every `Network` has to name the new ones.
+
 ## 0.3.0 (2027-01-01)
 
 Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Nothing that you had stops working: `stellar.host` is still there.

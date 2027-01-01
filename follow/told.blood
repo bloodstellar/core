@@ -1,0 +1,116 @@
+namespace follow
+
+// as many as people look at, which are about six minutes
+const MOST_TOLD: u64 = 72
+
+/// A ledger as it is told to programs that show it.
+@derive(std.Json)
+struct Told {
+  sequence: u32
+  hash: str
+  time: u64
+  version: u32
+  base_fee: u32
+  fee_pool: i64
+  total_coins: i64
+  /// How many transactions, and how many of them failed.
+  count: u64
+  failed: u64
+  operations: u64
+  /// What they paid together, in stroops as all fees are.
+  fees: i64
+  transactions: Vec<Item>
+}
+
+@derive(std.Json)
+struct Item {
+  hash: str
+  source: str
+  /// Who pays the fee, if that is someone else.
+  payer: str
+  ok: bool
+  fee: i64
+  operations: u64
+  /// The first operation speaks for all.
+  kind: str
+  call: str
+  to: str
+  amount: str
+  asset: str
+}
+
+/// The newest ledgers, oldest first, already in JSON.
+struct Shelf {
+  first: u32 = 0
+  texts: Vec<str> = []
+}
+
+fn Shelf.put(mut s: Shelf, n: stellar.node.Node, closed: stellar.node.Closed) {
+  // after a gap it begins anew, so that the place of a ledger tells its number
+  if s.first.to_u64() + s.texts.len() != closed.sequence.to_u64() { s = Shelf { first: closed.sequence } }
+  s.texts.push(std.json.encode(told(n, closed)))
+  if s.texts.len() <= MOST_TOLD { return }
+  s.texts.drop_front(1)
+  s.first += 1
+}
+
+/// The ledger with this number, or the newest one.
+fn Shelf.find(s: Shelf, sequence: Option<u64>) -> Option<str> {
+  if s.texts.is_empty() { return .None }
+  let .Some(wanted) = sequence else { return .Some(s.texts[s.texts.len() - 1].clone()) }
+  let first = s.first.to_u64()
+  if wanted < first || wanted - first >= s.texts.len() { return .None }
+  .Some(s.texts[wanted - first].clone())
+}
+
+fn told(n: stellar.node.Node, closed: stellar.node.Closed) -> Told {
+  let h = n.ledger.header
+  let t = Told {
+    sequence: closed.sequence,
+    hash: std.enc.hex_32(n.hash),
+    time: h.scp_value.close_time,
+    version: h.ledger_version,
+    base_fee: h.base_fee,
+    fee_pool: h.fee_pool,
+    total_coins: h.total_coins,
+    count: closed.results.len(),
+    failed: 0,
+    operations: 0,
+    fees: 0,
+    transactions: [],
+  }
+  for i in 0..closed.results.len() {
+    let item = item_of(closed.transactions[i], closed.results[i].result)
+    if !item.ok { t.failed += 1 }
+    t.operations += item.operations
+    t.fees += item.fee
+    t.transactions.push(item)
+  }
+  t
+}
+
+fn item_of(tx: stellar.apply.Tx, result: stellar.xdr.TransactionResult) -> Item {
+  let operations = tx.body.operations
+  let deed = if operations.is_empty() { stellar.live.Deed { kind: "nothing" } } else { stellar.live.deed(operations[0].body) }
+  Item {
+    hash: std.enc.hex_32(tx.hash),
+    source: stellar.live.account(tx.body.source_account),
+    payer: if tx.bump is .Some(bump) { stellar.live.key(bump.source) } else { "" },
+    ok: result.result is .TxSuccess(_) || result.result is .TxFeeBumpInnerSuccess(_),
+    fee: result.fee_charged,
+    operations: operations.len(),
+    kind: deed.kind.clone(),
+    call: deed.call.clone(),
+    to: deed.to.clone(),
+    amount: deed.amount.clone(),
+    asset: deed.asset.clone(),
+  }
+}
+
+test "only the newest ledgers are kept, by their numbers" {
+  let s = Shelf { first: 10, texts: ["a", "b"] }
+  assert s.find(.None) == .Some("b")
+  assert s.find(.Some(10)) == .Some("a")
+  assert s.find(.Some(9)) is .None && s.find(.Some(12)) is .None
+  assert Shelf {}.find(.None) is .None
+}

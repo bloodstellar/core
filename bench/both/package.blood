@@ -7,6 +7,6 @@ Package {
     Dep { name: "stellar.apply" },
     Dep { name: "stellar.machine" },
     Dep { name: "stellar.host", allow_ffi: true },
-    Dep { name: "replays" },
+    Dep { name: "replays", caps: [.Fs] },
   ]
 }

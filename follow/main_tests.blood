@@ -1,0 +1,13 @@
+namespace follow
+
+test "a folder is made with those that it is in" {
+  provide { std.sys.Host } {
+    let root = "out/made-${std.sys.Clock.wall().ns}"
+    make("$root/a/b")?
+    make("$root/a/b/")?
+    assert std.sys.Fs.exists("$root/a/b")?
+    std.sys.Fs.remove("$root/a/b")?
+    std.sys.Fs.remove("$root/a")?
+    std.sys.Fs.remove(root)?
+  }
+}

@@ -20,7 +20,7 @@ const LOST_SELLER: [u8; 32] = [
 const LOST_FEES: i64 = 31_879_035
 
 /// If the ledger may take this upgrade.
-pub fn Ledger.accepts(l: Ledger, upgrade: stellar.xdr.LedgerUpgrade) -> bool {
+pub fn Ledger.accepts(mut l: Ledger, upgrade: stellar.xdr.LedgerUpgrade) -> bool {
   match upgrade {
     .Version(v) => v <= NEWEST && v > l.version(),
     .BaseFee(fee) => fee != 0,

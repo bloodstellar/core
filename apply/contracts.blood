@@ -78,13 +78,13 @@ fn piece_key(data: [u8]) -> Vec<u8> fails { stellar.xdr.Error } {
 }
 
 /// Until when a piece is paid for, or zero if it is not there.
-pub fn Ledger.lasts_until(l: Ledger, name: Name) -> u32 {
+pub fn Ledger.lasts_until(mut l: Ledger, name: Name) -> u32 {
   let .Some(at) = l.lives.row_of(name) else { return 0 }
   if l.lives.rows[at].live { l.lives.rows[at].value.live_until_ledger_seq } else { 0 }
 }
 
 /// If a piece is there and still paid for.
-fn Ledger.lasts(l: Ledger, name: Name) -> bool { l.lasts_until(name) >= l.header.ledger_seq }
+fn Ledger.lasts(mut l: Ledger, name: Name) -> bool { l.lasts_until(name) >= l.header.ledger_seq }
 
 /// Where a piece of a contract is.
 @derive(Copy)
@@ -96,7 +96,7 @@ enum Place {
   Archived(u64)
 }
 
-fn Ledger.place_of(l: Ledger, name: Name, lasting: bool) -> Place {
+fn Ledger.place_of(mut l: Ledger, name: Name, lasting: bool) -> Place {
   let until = l.lasts_until(name)
   if until > 0 && l.pieces.row_of(name) is .Some(at) {
     if until >= l.header.ledger_seq { return .Paid(at) }
@@ -186,15 +186,23 @@ priv fn needed(price: stellar.xdr.ContractCostParamEntry, input: u32) -> u64 {
 
 /// The size of all contracts after the ledger before this one, counted with the
 /// settings of now.
+///
+/// Of a partial ledger only code is counted anew, as the size of all else never depends on the
+/// version or on a setting.
 fn Ledger.size_before(l: Ledger) -> u64 fails { Error } {
+  if l.is_partial() { return l.size - l.code_size + l.weight_before(true)? }
+  l.weight_before(false)?
+}
+
+priv fn Ledger.weight_before(l: Ledger, only_code: bool) -> u64 fails { Error } {
   let .ContractCostParamsMemoryBytes(memory) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
   let version = std.num.max(l.version(), 23)
   let sum: u64 = 0
-  for row in l.pieces.rows { if row.live { sum += row.value.weight(memory, version)?.to_u64() } }
+  for row in l.pieces.rows { if row.live && (!only_code || row.value.is_code()) { sum += row.value.weight(memory, version)?.to_u64() } }
   for (at, note) in l.pieces.touched_in_all() {
     let row = l.pieces.rows[at]
-    if row.live { sum -= row.value.weight(memory, version)?.to_u64() }
-    if l.pieces.before(note) is .Some(old) { sum += old.value.weight(memory, version)?.to_u64() }
+    if row.live && (!only_code || row.value.is_code()) { sum -= row.value.weight(memory, version)?.to_u64() }
+    if l.pieces.before(note) is .Some(old) && (!only_code || old.value.is_code()) { sum += old.value.weight(memory, version)?.to_u64() }
   }
   sum
 }
@@ -204,10 +212,20 @@ fn Ledger.follow_size(mut l: Ledger) fails { Error } {
   let .ContractCostParamsMemoryBytes(memory) = l.setting(.ContractCostParamsMemoryBytes)? else { fail odd_setting() }
   let version = std.num.max(l.version(), 23)
   let size = l.size
+  let code_size = l.code_size
   for (at, note) in l.pieces.touched() {
     let row = l.pieces.rows[at]
-    if row.live { size += row.value.weight(memory, version)?.to_u64() }
-    if l.pieces.before(note) is .Some(old) { size -= old.value.weight(memory, version)?.to_u64() }
+    if row.live {
+      let weight = row.value.weight(memory, version)?.to_u64()
+      size += weight
+      if l.is_partial() && row.value.is_code() { code_size += weight }
+    }
+    if l.pieces.before(note) is .Some(old) {
+      let weight = old.value.weight(memory, version)?.to_u64()
+      size -= weight
+      if l.is_partial() && old.value.is_code() { code_size -= weight }
+    }
   }
   l.size = size
+  l.code_size = code_size
 }

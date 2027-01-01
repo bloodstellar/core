@@ -27,6 +27,37 @@ pub fn glimpse(envelope: stellar.xdr.TransactionEnvelope, hash: [u8; 32], at: u6
   }
 }
 
+/// The main facts of an operation, for programs. What does not apply is empty.
+pub struct Deed {
+  pub kind: str
+  /// The function that is called on a contract.
+  pub call: str = ""
+  /// Who or what it goes to.
+  pub to: str = ""
+  pub amount: str = ""
+  pub asset: str = ""
+}
+
+pub fn deed(body: stellar.xdr.OperationBody) -> Deed {
+  let kind = kind(body)
+  match body {
+    .CreateAccount(op) => Deed { kind, to: key(op.destination), amount: amount(op.starting_balance), asset: "XLM" },
+    .Payment(op) => Deed { kind, to: account(op.destination), amount: amount(op.amount), asset: asset(op.asset) },
+    .PathPaymentStrictReceive(op) => Deed { kind, to: account(op.destination), amount: amount(op.dest_amount), asset: asset(op.dest_asset) },
+    .PathPaymentStrictSend(op) => Deed { kind, to: account(op.destination), amount: amount(op.send_amount), asset: asset(op.send_asset) },
+    .ManageSellOffer(op) => Deed { kind, amount: amount(op.amount), asset: asset(op.selling) },
+    .CreatePassiveSellOffer(op) => Deed { kind, amount: amount(op.amount), asset: asset(op.selling) },
+    .ManageBuyOffer(op) => Deed { kind, amount: amount(op.buy_amount), asset: asset(op.buying) },
+    .AccountMerge(to) => Deed { kind, to: account(to) },
+    .CreateClaimableBalance(op) => Deed { kind, amount: amount(op.amount), asset: asset(op.asset) },
+    .Clawback(op) => Deed { kind, to: account(op.from_), amount: amount(op.amount), asset: asset(op.asset) },
+    .InvokeHostFunction(op) => {
+      if op.host_function is .InvokeContract(call) { Deed { kind, call: plain(call.function_name), to: stellar.values.show_address(call.contract_address) } } else { Deed { kind } }
+    },
+    _ => Deed { kind },
+  }
+}
+
 fn summary(operations: Vec<stellar.xdr.Operation>) -> str {
   if operations.is_empty() { return "nothing" }
   let kinds: Map<str, u64> = Map.new()
@@ -154,14 +185,15 @@ fn asset(asset: stellar.xdr.Asset) -> str {
   }
 }
 
-fn account(who: stellar.xdr.MuxedAccount) -> str {
+/// The address of the account behind it, without the number that some add to theirs.
+pub fn account(who: stellar.xdr.MuxedAccount) -> str {
   stellar.strkey.show(.Account(match who {
     .Ed25519(key) => key,
     .MuxedEd25519(one) => one.ed25519,
   }))
 }
 
-fn key(who: stellar.xdr.PublicKey) -> str {
+pub fn key(who: stellar.xdr.PublicKey) -> str {
   let .PublicKeyTypeEd25519(key) = who
   stellar.strkey.show(.Account(key))
 }

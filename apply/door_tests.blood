@@ -8,7 +8,7 @@ fn Town.with_two(version: u32) -> Town fails { Error } {
 }
 
 /// The first operations of account 1 after that, under conditions that it sets.
-fn Town.on(t: Town, move cond: stellar.xdr.Preconditions) -> Tx fails { Error } {
+fn Town.on(mut t: Town, move cond: stellar.xdr.Preconditions) -> Tx fails { Error } {
   let .Tx(e) = t.bare(1, 0, [(1, pay(2, .Native, 1))])? else { fail .Broken("an envelope of an old form") }
   read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx: stellar.xdr.Transaction { cond, ..e.tx.clone() }, signatures: [] }), [1])?)?
 }
@@ -44,7 +44,7 @@ test "a transaction has to be in time for a ledger that may take twice as long a
   assert t.l.refusal(from, last + 100)? is .Some(early) && early.result is .TxTooEarly
 }
 
-fn Town.bumped(t: Town, inner_fee: u32, fee: i64, signers: Vec<u8>) -> Tx fails { Error } {
+fn Town.bumped(mut t: Town, inner_fee: u32, fee: i64, signers: Vec<u8>) -> Tx fails { Error } {
   let .Tx(e) = t.bare(1, 0, [(1, pay(2, .Native, 1))])? else { fail .Broken("an envelope of an old form") }
   let cheap: stellar.xdr.TransactionEnvelope = .Tx(stellar.xdr.TransactionV1Envelope { tx: stellar.xdr.Transaction { fee: inner_fee, ..e.tx.clone() }, signatures: [] })
   let .Tx(inner) = signed(cheap, [1])? else { fail .Broken("an envelope of another form") }
@@ -89,7 +89,7 @@ test "nobody gets in with what the last vote has frozen" {
 }
 
 /// Account 1 uploads a contract without a single byte.
-fn Town.call_with(t: Town, ext: stellar.xdr.SorobanTransactionDataExt, read_only: Vec<stellar.xdr.LedgerKey>) -> Tx fails { Error } {
+fn Town.call_with(mut t: Town, ext: stellar.xdr.SorobanTransactionDataExt, read_only: Vec<stellar.xdr.LedgerKey>) -> Tx fails { Error } {
   let body: stellar.xdr.OperationBody = .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .UploadContractWasm([]), auth: [] })
   let .Tx(e) = t.bare(1, 0, [(1, body)])? else { fail .Broken("an envelope of an old form") }
   let resources = stellar.xdr.SorobanResources { footprint: stellar.xdr.LedgerFootprint { read_only: read_only.clone(), read_write: [] }, instructions: 0, disk_read_bytes: 0, write_bytes: 0 }
@@ -98,7 +98,7 @@ fn Town.call_with(t: Town, ext: stellar.xdr.SorobanTransactionDataExt, read_only
   read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [1])?)?
 }
 
-fn Town.call(t: Town, ext: stellar.xdr.SorobanTransactionDataExt) -> Tx fails { Error } { t.call_with(ext, [])? }
+fn Town.call(mut t: Town, ext: stellar.xdr.SorobanTransactionDataExt) -> Tx fails { Error } { t.call_with(ext, [])? }
 
 test "nobody can call a contract before there are any" {
   for version in 19u32..=20 {

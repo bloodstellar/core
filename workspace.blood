@@ -1,9 +1,8 @@
 Workspace {
-  members: ["xdr", "strkey", "values", "tx", "ledger", "rpc", "scp", "overlay", "live", "view", "watch", "archive", "state", "buckets", "apply", "host", "engine", "curves", "lattice", "machine", "bench/blood", "bench/live", "bench/scp", "bench/archive", "bench/apply", "bench/alone", "bench/both", "bench/town", "bench/engine", "bench/machine"]
+  members: ["xdr", "strkey", "values", "tx", "ledger", "rpc", "scp", "overlay", "live", "view", "watch", "archive", "state", "buckets", "apply", "node", "follow", "host", "engine", "curves", "lattice", "machine", "bench/blood", "bench/live", "bench/scp", "bench/archive", "bench/apply", "bench/alone", "bench/both", "bench/town", "bench/engine", "bench/machine", "bench/index"]
   toolchain: "0.0.30"
   grants: [
     Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
-    Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
     Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
   ]
 }

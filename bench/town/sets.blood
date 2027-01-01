@@ -104,7 +104,7 @@ fn Town.stages(mut t: Town, calls: Vec<stellar.xdr.TransactionEnvelope>) -> stel
 }
 
 /// How many clusters a stage may have.
-fn Town.most_clusters(t: Town) -> Option<u64> {
+fn Town.most_clusters(mut t: Town) -> Option<u64> {
   let found = (try t.ledger.read(.ConfigSetting(stellar.xdr.LedgerKeyConfigSetting { config_setting_id: .ContractParallelComputeV0 }))).ok()
   if found is .Some(.Some(entry)) && entry.data is .ConfigSetting(setting) && setting is .ContractParallelComputeV0(s) { .Some(s.ledger_max_dependent_tx_clusters.to_u64()) } else { .None }
 }

@@ -5,13 +5,18 @@ namespace stellar.live
 pub enum Network {
   Mainnet
   Testnet
+  Futurenet
 }
 
 /// What stands for the network in everything that is signed for it.
-pub fn Network.id(network: Network) -> [u8; 32] {
+pub fn Network.id(network: Network) -> [u8; 32] { std.crypto.sha256(network.passphrase()) }
+
+/// The text that a network is named by.
+pub fn Network.passphrase(network: Network) -> str {
   match network {
-    .Mainnet => std.crypto.sha256("Public Global Stellar Network ; September 2015"),
-    .Testnet => std.crypto.sha256("Test SDF Network ; September 2015"),
+    .Mainnet => "Public Global Stellar Network ; September 2015",
+    .Testnet => "Test SDF Network ; September 2015",
+    .Futurenet => "Test SDF Future Network ; October 2022",
   }
 }
 
@@ -84,6 +89,14 @@ fn organisations(network: Network) -> Vec<Vec<Validator>> {
         Validator { name: "SDF testnet 3", node: "GC2V2EFSXN6SQTWVYA5EPJPBWWIMSD2XQNKUOHGEKB535AQE2I6IXV2Z" },
       ],
     ],
+    // those of futurenet/core/etc/stellar-core.cfg in github.com/stellar/quickstart
+    .Futurenet => [
+      [
+        Validator { name: "SDF futurenet 1", node: "GBRIF2N52GVN3EXBBICD5F4L5VUFXK6S6VOUCF6T2DWPLOLGWEPPYZTF" },
+        Validator { name: "SDF futurenet 2", node: "GAQM2MF22BYOGIF47RZ2523YK7ZL7Z3CIIX6CCPZBWWLE6KJTXMD4SLO" },
+        Validator { name: "SDF futurenet 3", node: "GC2HLBHG4Z7KV73OPKZD6EWXIXM5QOIZVKN5OS4V2HISDOJC3TUORLY4" },
+      ],
+    ],
   }
 }
 
@@ -110,7 +123,7 @@ pub fn trusted(network: Network) -> stellar.xdr.ScpQuorumSet {
 
 /// What people call a validator, for those in the quorum sets of `trusted`.
 pub fn validator_name(node: str) -> Option<str> {
-  for network in [Network.Mainnet, Network.Testnet] {
+  for network in [Network.Mainnet, Network.Testnet, Network.Futurenet] {
     for organisation in organisations(network) {
       for validator in organisation {
         if validator.node == node { return .Some(validator.name.clone()) }
@@ -142,6 +155,11 @@ fn public_peers(network: Network) -> Vec<str> {
       "core-testnet1.stellar.org:11625",
       "core-testnet2.stellar.org:11625",
       "core-testnet3.stellar.org:11625",
+    ],
+    .Futurenet => [
+      "core-live-futurenet-a.stellar.org:11625",
+      "core-live-futurenet-b.stellar.org:11625",
+      "core-live-futurenet-c.stellar.org:11625",
     ],
   }
 }

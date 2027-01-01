@@ -1,6 +1,13 @@
 namespace replays
 
-const CHECKPOINT: u32 = 64
+// small, so that a few thousand ledgers of a test network also merge buckets outside of memory
+const LITTLE_ROOM: u64 = 64 << 10
+const ROOM: u64 = 64 << 20
+
+// how often a ledger that holds only what it needs begins anew
+const FORGETS: u64 = 150
+
+fn room_for(dir: str) -> u64 { if dir.contains("testnet") { LITTLE_ROOM } else { ROOM } }
 
 /// Builds a network anew from its first ledger, with nothing but the
 /// transactions and the decisions of the validators, and compares the header
@@ -14,10 +21,13 @@ struct Replay {
   counts: Map<str, u64>
   /// What someone else wrote down about the same ledgers, if there is anything.
   record: Record = Record {}
+  /// If the ledger holds only what it needs, the state that the rest comes from, and its folder.
+  past: Option<stellar.node.Past> = .None
+  open: str = ""
 }
 
 fn Replay.new(network: [u8; 32]) -> Replay needs { stellar.apply.Contracts } fails { Problem } {
-  let (ledger, buckets) = try { stellar.apply.genesis(network)? } catch { _ => fail Problem { text: "no first ledger" } }
+  let (ledger, buckets) = try { provide { stellar.buckets.NoStore } { stellar.apply.genesis(network)? } } catch { _ => fail Problem { text: "no first ledger" } }
   Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new() }
 }
 
@@ -40,67 +50,30 @@ fn Replay.from_state(
   dir: str,
   seq: u32,
 ) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
-  let has = std.sys.Fs.read("$dir/history-${hex(seq)}.json") catch { _ => fail Problem { text: "no state of ledger $seq" } }
-  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
-  let packed = std.sys.Fs.read("$dir/ledger-${hex(seq)}.xdr.gz") catch { _ => fail Problem { text: "no header of ledger $seq" } }
-  let headers = unpacked(packed, "ledger-${hex(seq)}")?
-  let header = last_header(headers) catch { e => fail Problem { text: "the header of ledger $seq: $e" } }
-  let buckets = stellar.buckets.Buckets.new()
-  for i in 0..state.live.len() {
-    buckets.live.levels[i].curr = bucket_of(dir, state.live[i].curr)?
-    buckets.live.levels[i].snap = bucket_of(dir, state.live[i].snap)?
-    if state.next[i] is .Some(name) { buckets.live.expect(i, bucket_of(dir, name)?) }
-  }
-  for i in 0..state.hot.len() {
-    buckets.archive.levels[i].curr = bucket_of(dir, state.hot[i].curr)?
-    buckets.archive.levels[i].snap = bucket_of(dir, state.hot[i].snap)?
-  }
-  if buckets.hash(header.ledger_version) != header.bucket_list_hash {
-    fail Problem { text: "the state of ledger $seq is not the one that its header names" }
-  }
-  try {
-    buckets.live.resume(seq)?
-    buckets.archive.resume(seq)?
-  } catch { _ => fail Problem { text: "the merges of ledger $seq cannot be started again" } }
-  let ledger = stellar.apply.Ledger.new(network, header)
-  for step in 1..=stellar.buckets.LEVELS {
-    let level = stellar.buckets.LEVELS - step
-    try {
-      ledger.take_over(buckets.live.levels[level].snap)?
-      ledger.take_over(buckets.live.levels[level].curr)?
-      ledger.take_over_archive(buckets.archive.levels[level].snap)?
-      ledger.take_over_archive(buckets.archive.levels[level].curr)?
-    } catch { e => fail Problem { text: "a bucket of level $level: $e" } }
-  }
-  ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the state of ledger $seq: $why" } }
+  let (ledger, buckets) = provide { stellar.node.Folder(dir), stellar.buckets.NoStore } { stellar.node.state_of(network, seq) catch { why => fail Problem { text: why.text } } }
   Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new() }
 }
 
-fn bucket_of(dir: str, hash: [u8; 32]) -> stellar.buckets.Bucket needs { std.sys.Fs } fails { Problem } {
-  if hash == [0; 32] { return stellar.buckets.Bucket.new() }
-  let name = "bucket-${std.enc.hex_32(hash)}"
-  let packed = std.sys.Fs.read("$dir/$name.xdr.gz") catch { _ => fail Problem { text: "$name is missing" } }
-  let bytes = unpacked(packed, name)?
-  let bucket = stellar.buckets.Bucket.of(bytes) catch { e => fail Problem { text: "$name: $e" } }
-  if bucket.hash != hash { fail Problem { text: "$name holds something else" } }
-  bucket
-}
-
-fn last_header(raw: [u8]) -> stellar.xdr.LedgerHeader fails { stellar.xdr.Error } {
-  let at: u64 = 0
-  loop {
-    stellar.xdr.advance(raw, mut at, 4)?
-    let entry = stellar.xdr.LedgerHeaderHistoryEntry.read(raw, mut at)?
-    if at == raw.len() { return entry.header }
+/// Goes on from such a state too, but leaves most of it in `open`, a folder with its buckets
+/// unpacked.
+fn Replay.from_past(
+  network: [u8; 32],
+  dir: str,
+  seq: u32,
+  open: str,
+) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
+  provide { stellar.node.Folder(dir), stellar.node.Unpacked(open, room_for(open)) } {
+    let (ledger, buckets, past) = stellar.node.state_in_store(network, seq) catch { why => fail Problem { text: why.text } }
+    Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new(), past: .Some(past), open: open.clone() }
   }
 }
 
 /// Goes on for as long as there are files in `dir`, or until `last` has closed.
 fn Replay.run(mut r: Replay, dir: str, last: u32) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
   let next = r.ledger.header.ledger_seq + 1
-  let end = next - next % CHECKPOINT + CHECKPOINT - 1
+  let end = stellar.node.checkpoint_at(next)
   while true {
-    let name = "${hex(end)}.xdr.gz"
+    let name = "${stellar.node.hex(end)}.xdr.gz"
     let .Some(headers) = (try std.sys.Fs.read("$dir/ledger-$name")).ok() else { return }
     let files = Files {
       headers: unpacked(headers, name)?,
@@ -112,7 +85,7 @@ fn Replay.run(mut r: Replay, dir: str, last: u32) needs { std.sys.Fs, stellar.ap
       e => fail Problem { text: "$name: $e" },
     }
     if !go_on { return }
-    end += CHECKPOINT
+    end += stellar.node.CHECKPOINT
   }
 }
 
@@ -123,21 +96,13 @@ struct Files {
   results: Vec<u8>
 }
 
-fn unpacked(packed: [u8], name: str) -> Vec<u8> fails { Problem } {
-  try { stellar.archive.gunzip(packed, MOST_BYTES)? } catch { e => fail Problem { text: "$name: $e" } }
-}
-
-fn hex(n: u32) -> str {
-  let bytes: Vec<u8> = []
-  stellar.xdr.put_u32(mut bytes, n)
-  std.enc.hex_str(bytes)
-}
+fn unpacked(packed: [u8], name: str) -> Vec<u8> fails { Problem } { stellar.node.unpacked(packed, name) catch { why => fail Problem { text: why.text } } }
 
 fn Replay.checkpoint(
   mut r: Replay,
   files: Files,
   last: u32,
-) -> bool needs { stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
+) -> bool needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
   let at: u64 = 0
   let set_at: u64 = 0
   while at < files.headers.len() {
@@ -145,26 +110,11 @@ fn Replay.checkpoint(
     let official = stellar.xdr.LedgerHeaderHistoryEntry.read(files.headers, mut at)?
     let seq = official.header.ledger_seq
     if seq > last { return false }
-    if seq > 1 { r.close(official.header, set_of(files.sets, mut set_at, seq)?, files.results)? }
+    if seq > 1 { r.close(official.header, stellar.node.set_of(files.sets, mut set_at, seq)?, files.results)? }
     if (try stellar.apply.header_hash(r.ledger.header)).ok() != .Some(official.hash) { fail Problem { text: "ledger $seq differs\n${difference(r.ledger.header, official.header)}" } }
     r.ledgers += 1
   }
   true
-}
-
-/// The transactions of a ledger. The archive says nothing about a ledger without any.
-fn set_of(sets: [u8], mut at: u64, seq: u32) -> Option<stellar.apply.TxSet> fails { stellar.xdr.Error } {
-  if at == sets.len() { return .None }
-  let next = at
-  let _ = stellar.xdr.read_u32(sets, mut next)?
-  let ahead = next
-  if stellar.xdr.read_u32(sets, mut ahead)? != seq { return .None }
-  let entry = stellar.xdr.TransactionHistoryEntry.read(sets, mut next)?
-  at = next
-  match entry.ext {
-    .V0 => .Some(.Old(entry.tx_set)),
-    .V1(set) => .Some(.General(set)),
-  }
 }
 
 fn Replay.close(
@@ -172,11 +122,22 @@ fn Replay.close(
   official: stellar.xdr.LedgerHeader,
   set: Option<stellar.apply.TxSet>,
   results: [u8],
-) needs { stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
+) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
   let seq = official.ledger_seq
   let order = if set is .Some(txs) { txs.plan(r.network, r.ledger.header)? } else { [] }
-  let ours = r.ledger.close(mut r.buckets, official.scp_value.clone(), order) catch {
-    stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" },
+  if r.ledgers % FORGETS == FORGETS - 1 && r.past.take() is .Some(older) {
+    provide { stellar.node.Unpacked(r.open, room_for(r.open)) } {
+      r.past = .Some(stellar.node.renew(mut r.ledger, r.buckets, older) catch { why => fail Problem { text: why.text } })
+    }
+  }
+  let ours = if r.past is .Some(past) {
+    provide { stellar.node.Unpacked(r.open, room_for(r.open)) } {
+      past.close(mut r.ledger, mut r.buckets, official.scp_value, order) catch { why => fail Problem { text: why.text } }
+    }
+  } else {
+    provide { stellar.buckets.NoStore } { r.ledger.close(mut r.buckets, official.scp_value.clone(), order)? } catch {
+      stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" },
+    }
   }
   r.transactions += order.len()
   for i in 0..order.len() {

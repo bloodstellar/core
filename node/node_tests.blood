@@ -1,0 +1,99 @@
+namespace stellar.node
+
+// the first two checkpoints of futurenet, from history.stellar.org
+const FUTURENET: str = "bench/apply/testdata/futurenet"
+
+fn network() -> [u8; 32] { std.crypto.sha256("Test SDF Future Network ; October 2022") }
+
+// What the validators agreed on for the ledgers of the second checkpoint.
+fn heard() -> Vec<Heard> needs { Archive } fails { Problem, stellar.xdr.Error } {
+  let headers = unpacked(needed("ledger-0000007f.xdr.gz")?, "ledger")?
+  let sets = unpacked(needed("transactions-0000007f.xdr.gz")?, "transactions")?
+  let all: Vec<Heard> = []
+  let (at, set_at) = (0u64, 0u64)
+  while at < headers.len() {
+    let _ = stellar.xdr.read_u32(headers, mut at)?
+    let header = stellar.xdr.LedgerHeaderHistoryEntry.read(headers, mut at)?.header
+    let set: Option<stellar.xdr.GeneralizedTransactionSet> = match set_of(sets, mut set_at, header.ledger_seq)? {
+      .Some(.General(set)) => .Some(set),
+      _ => .None,
+    }
+    all.push(Heard { sequence: header.ledger_seq, value: header.scp_value, set })
+  }
+  all
+}
+
+test "a node catches up with an archive" {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
+    let n = Node.first(network())?
+    assert n.catch_up()? == 62 && n.sequence() == 63
+    assert n.catch_up()? == 64 && n.sequence() == 127
+    assert n.catch_up()? == 0 && n.sequence() == 127
+  }
+}
+
+test "a node closes what it hears, in order" {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
+    let whole = Node.first(network())?
+    let _ = whole.catch_up()?
+    let _ = whole.catch_up()?
+
+    let n = Node.first(network())?
+    let _ = n.catch_up()?
+    let all = heard()?
+    assert !n.is_behind()
+    for i in 1..all.len() { n.hear(all[all.len() - i].clone()) }
+    assert n.is_behind() && n.advance()? is .None
+    n.hear(all[0].clone())
+    n.hear(all[0].clone())
+    assert !n.is_behind()
+    let count: u64 = 0
+    while n.advance()? is .Some(closed) {
+      count += 1
+      assert closed.sequence == 63 + count.to_u32()
+      assert closed.transactions.len() == closed.results.len()
+      for i in 0..closed.results.len() { assert closed.transactions[i].hash == closed.results[i].transaction_hash }
+    }
+    assert count == 64 && n.hash == whole.hash && !n.is_behind()
+    n.hear(all[3].clone())
+    assert n.advance()? is .None
+  }
+}
+
+test "a node goes on with what it heard once the archive has the ledgers before" {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
+    let n = Node.first(network())?
+    for ledger in heard()? { n.hear(ledger.clone()) }
+    assert n.is_behind()
+    assert n.catch_up()? == 62 && !n.is_behind()
+    while n.advance()? is .Some(_) {}
+    assert n.sequence() == 127
+  }
+}
+
+test "a node stops when the network has another ledger" {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
+    let n = Node.first(network())?
+    let _ = n.catch_up()?
+    let all = heard()?
+    let found = all.find_index { ledger => ledger.set is .Some(_) } ?? fail Problem { text: "no set" }
+    let set = all[found].set.clone() ?? fail Problem { text: "no set" }
+    let .V1(content) = set
+    for i in 0..found { n.hear(all[i].clone()) }
+    while n.advance()? is .Some(_) {}
+    assert n.hash == content.previous_ledger_hash && n.confirmed < n.sequence()
+    n.hear(Heard { set: .Some(.V1(stellar.xdr.TransactionSetV1 { previous_ledger_hash: [7; 32], ..content.clone() })), ..all[found].clone() })
+    let why = try {
+      let _ = n.advance()?
+      ""
+    } catch { why => why.text }
+    assert why.contains("here, and 0707") && n.sequence() == all[found].sequence - 1
+    n.hear(all[found].clone())
+    assert n.advance()? is .Some(_) && n.confirmed == n.sequence() - 1
+  }
+}
+
+test "only names of an archive have a path there" {
+  assert path_of("ledger-0009abff.xdr.gz") == .Some("ledger/00/09/ab/ledger-0009abff.xdr.gz")
+  for name in ["", "ledger", "ledger-", "ledger-00", "a-b-c"] { assert path_of(name) is .None }
+}

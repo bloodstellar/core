@@ -89,7 +89,7 @@ fn Story.close(mut t: Story) -> stellar.live.Ledger {
   t.opened = at
   t.closes = at + t.dice.range_u64(5200, 6100) * MILLI
   t.plan_votes()
-  stellar.live.Ledger { sequence, close_time: 1_000_000_000 + (sequence - 1_000_000) * 5, transactions: inside, waited: waited.to_u32(), at }
+  stellar.live.Ledger { sequence, close_time: 1_000_000_000 + (sequence - 1_000_000) * 5, transactions: inside, waited: waited.to_u32(), at, value: stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: 0, upgrades: [], ext: .Basic }, set: .None }
 }
 
 fn Story.plan_votes(mut t: Story) {

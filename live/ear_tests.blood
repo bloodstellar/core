@@ -235,6 +235,38 @@ test "a set that does not come is asked for again, by and by not any more, and a
   assert closed(mut ear).is_empty()
 }
 
+test "a ledger that was given up can still be had" {
+  let set = set_of([])
+  let ear = listener()
+  agree(mut ear, 7, value(hash_of(set), .Basic), 5)
+  for i in 1u64..100 { ear.tick(i * ASK_AGAIN) }
+  ear.replies.clear()
+
+  ear.ask_again(7)
+  let .Some(.GetScpState(from)) = ear.replies.pop_front() else { assert false; return }
+  assert from == 7
+  ear.tick(200 * ASK_AGAIN)
+  let .Some(.GetTxSet(_)) = ear.replies.pop_front() else { assert false; return }
+  ear.hear(.GeneralizedTxSet(set.clone()), 500, 7)
+  assert closed(mut ear).len() == 1
+
+  // what was told already is not told twice
+  ear.ask_again(7)
+  ear.hear(.GeneralizedTxSet(set), 500, 7)
+  assert closed(mut ear).is_empty()
+}
+
+test "the first peer is asked for older ledgers only if they are wanted" {
+  let ear = listener()
+  ear.greet()
+  assert ear.replies.len() == 1
+  ear.since = 1
+  ear.greet()
+  let _ = ear.replies.pop_front()
+  let .Some(.GetScpState(from)) = ear.replies.pop_front() else { assert false; return }
+  assert from == 1
+}
+
 test "the peer gets back what it used up" {
   let ear = listener()
   let nothing: stellar.xdr.StellarMessage = .FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [] })
@@ -298,6 +330,8 @@ test "the validators of mainnet are ten organisations of three" {
   for inner in set.inner_sets { assert inner.threshold == 2 }
   assert trusted(.Testnet).validators.len() == 3
   assert trusted(.Testnet).threshold == 2
+  assert trusted(.Futurenet).validators.len() == 3
+  assert trusted(.Futurenet).threshold == 2
   assert validator_name("GCGB2S2KGYARPVIA37HYZXVRM2YZUEXA6S33ZU5BUDC6THSB62LZSTYH") == .Some("SDF 1")
 }
 
@@ -329,6 +363,9 @@ test "a ledger of mainnet closes with the transactions that it has" {
   assert at == bytes.len()
   let ledgers = closed(mut ear)
   assert ledgers.len() == 1
+  let .Some(set) = ledgers[0].set else { assert false; return }
+  assert hash_of(set) == ledgers[0].value.tx_set_hash
+  assert ledgers[0].value.close_time == ledgers[0].close_time
   assert ledgers[0].sequence == 66_284_198
   // the count and the hashes, sorted and hashed as one text, are those that Horizon has
   let hashes = ledgers[0].transactions.map { tx => std.enc.hex_str(tx.hash) }

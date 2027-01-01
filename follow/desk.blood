@@ -1,0 +1,108 @@
+namespace follow
+
+/// The node, for all who have to do with it.
+service Desk {
+  fn hear(heard: stellar.node.Heard)
+
+  /// Closes what can be closed.
+  fn tend() fails { stellar.node.Problem }
+
+  /// The first missing ledger, if it is time to ask peers for it.
+  fn missing() -> Option<u32>
+
+  /// Answers a question in JSON-RPC.
+  fn ask(question: str) -> str
+}
+
+/// A node with the state of ledger `newest`, which stays in `folder` if there is one.
+layer Desk.Open(
+  network: [u8; 32],
+  newest: u32,
+  folder: str,
+): Desk needs { stellar.node.Archive, stellar.apply.Contracts, stellar.apply.Rehearsals, stellar.buckets.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  let node: std.sync.Shared<std.sync.Mutex<Follower>> = opened(network, newest, folder)?
+  defer closed(move node)
+
+  fn hear(heard: stellar.node.Heard) { std.sync.Shared.with_mutex(node, { mut f => f.node.hear(heard.clone()) }) }
+
+  fn tend() fails { stellar.node.Problem } { std.sync.Shared.with_mutex(node, { mut f => f.tend()? }) }
+
+  fn missing() -> Option<u32> { std.sync.Shared.with_mutex(node, { mut f => f.missing() }) }
+
+  fn ask(question: str) -> str { std.sync.Shared.with_mutex(node, { mut f => answer(mut f.node, f.shelf, question) }) }
+}
+
+fn opened(network: [u8; 32], newest: u32, folder: str) -> std.sync.Shared<std.sync.Mutex<Follower>> needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  std.sync.Shared.new_mutex(Follower.start(network, newest, folder)?)
+}
+
+fn closed(move node: std.sync.Shared<std.sync.Mutex<Follower>>) { std.sync.Shared.release_mutex(move node) }
+
+struct Follower {
+  node: stellar.node.Node
+  // where its buckets are, or nothing if they are in memory
+  folder: str
+  // the ledger with which the memory was last empty
+  renewed: u32
+  // when the archive was last asked
+  asked: u64 = 0
+  // when peers were last asked for a missing ledger, and how often for the same one
+  called: u64 = 0
+  lacks: u32 = 0
+  calls: u32 = 0
+  confirmed: u32 = 0
+  shelf: Shelf = Shelf {}
+}
+
+fn Follower.start(network: [u8; 32], newest: u32, folder: str) -> Follower needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  let began = std.perf.now_ns()
+  say("fetching the state of ledger $newest")
+  let node = if !folder.is_empty() { stellar.node.Node.from_store(network, newest)? } else { stellar.node.Node.at(network, newest)? }
+  let renewed = node.sequence()
+  say("has the state of ledger $newest after ${tenths(std.perf.now_ns() - began)} s")
+  Follower { node, folder: folder.clone(), renewed }
+}
+
+fn Follower.missing(mut f: Follower) -> Option<u32> needs { std.sys.Stdio } {
+  if !f.node.is_behind() || f.called != 0 && std.perf.now_ns() - f.called < ASK_PEERS { return .None }
+  let next = f.node.sequence() + 1
+  if f.lacks != next {
+    f.lacks = next
+    f.calls = 0
+  }
+  f.called = std.perf.now_ns()
+  f.calls += 1
+  if f.calls == MOST_CALLS { say("ledger $next is missing, and the peers do not have it any more. The archive gets it after the next checkpoint, in about five minutes") }
+  if f.calls < MOST_CALLS { .Some(next) } else { .None }
+}
+
+fn Follower.tend(mut f: Follower) needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  if f.node.is_behind() && (f.asked == 0 || std.perf.now_ns() - f.asked >= ASK_ARCHIVE) {
+    f.asked = std.perf.now_ns()
+    let count = f.node.catch_up() catch {
+      why => {
+        if !why.passes { fail why }
+        say(why.text)
+        0
+      },
+    }
+    if count > 0 { say("closed $count ledgers from the archive, up to ${f.node.sequence()}") }
+  }
+  loop {
+    let start = std.perf.now_ns()
+    let .Some(closed) = f.node.advance()? else { break }
+    let took = std.perf.now_ns() - start
+    f.shelf.put(f.node, closed)
+    if f.node.confirmed > f.confirmed {
+      f.confirmed = f.node.confirmed
+      say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(f.node)} s after its time. The network has the same ledger ${f.confirmed}")
+    } else { say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us") }
+  }
+  if !f.folder.is_empty() && f.node.sequence() - f.renewed >= FORGETS && !f.node.is_behind() {
+    let start = std.perf.now_ns()
+    f.node.forget()?
+    clear(f.folder, f.node.buckets_in_use())?
+    f.renewed = f.node.sequence()
+    say("began anew with ledger ${f.renewed} in ${tenths(std.perf.now_ns() - start)} s")
+  }
+}

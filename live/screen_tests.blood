@@ -9,7 +9,7 @@ fn tale(n: u64, at: u64) -> Glimpse {
 }
 
 fn ledger(sequence: u64, inside: Vec<u64>, at: u64) -> Ledger {
-  Ledger { sequence, close_time: 0, transactions: [tale(n, at) for n in inside], waited: 0, at }
+  Ledger { sequence, close_time: 0, transactions: [tale(n, at) for n in inside], waited: 0, at, value: stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: 0, upgrades: [], ext: .Basic }, set: .None }
 }
 
 fn vote(n: u64, slot: u64, good: bool) -> Vote { Vote { node: "GNODE$n", slot, stage: "nominate", good, at: A_SECOND } }

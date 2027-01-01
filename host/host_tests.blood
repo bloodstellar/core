@@ -25,7 +25,7 @@ fn owner() -> [u8; 32] { std.crypto.ed25519_public(PLACE) }
 fn Place.new(
   version: u32,
 ) -> Place needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
-  let (l, buckets) = stellar.apply.genesis(PLACE)?
+  let (l, buckets) = provide { stellar.buckets.NoStore } { stellar.apply.genesis(PLACE)? }
   let p = Place { l, buckets }
   let raw: Vec<u8> = []
   stellar.xdr.LedgerUpgrade.write(.Version(version), mut raw)
@@ -54,7 +54,7 @@ fn Place.close(
 ) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.apply.Contracts } fails { stellar.apply.Error } {
   let close_time = 1_600_000_000 + p.l.header.ledger_seq.to_u64() * 5
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time, upgrades, ext: .Basic }
-  p.l.close(mut p.buckets, value, txs)?
+  provide { stellar.buckets.NoStore } { p.l.close(mut p.buckets, value, txs)? }
 }
 
 /// What a contract may look at and what it may change.
@@ -110,7 +110,7 @@ fn call(function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthori
 }
 
 /// Until when an entry is paid for.
-fn Place.lasts(p: Place, key: stellar.xdr.LedgerKey) -> u32 fails { stellar.xdr.Error } {
+fn Place.lasts(mut p: Place, key: stellar.xdr.LedgerKey) -> u32 fails { stellar.xdr.Error } {
   let life = stellar.xdr.LedgerKeyTtl { key_hash: stellar.apply.piece_name(key)?.hash }
   let .Some(entry) = p.l.read(.Ttl(life))? else { return 0 }
   if entry.data is .Ttl(life) { life.live_until_ledger_seq } else { 0 }

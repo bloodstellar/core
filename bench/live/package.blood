@@ -2,6 +2,9 @@ Package {
   name: "live_demo"
   version: "0.3.0"
   entry: "live_demo.main"
-  deps: [Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] }]
+  deps: [
+    Dep { name: "stellar.xdr" }
+    Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] }
+  ]
   ffi: Ffi {}
 }

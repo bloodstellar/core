@@ -1,0 +1,39 @@
+namespace follow
+
+// enough for the largest contract, as with the official server
+const MOST_BODY: u64 = 524_288
+
+// how long news may wait for the server
+const TURN_MS: u64 = 5
+
+/// The questions that programs ask over the web, all of them under one address.
+layer Counter: http.App needs { Desk } {
+  fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
+
+  fn handle(mut req: http.Request) -> http.Response {
+    if req.route_id() == http.NO_ROUTE { return http.Response.status(req.match_status) }
+    let question = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+    http.Response.text(200, Desk.ask(question)).with_content_type("application/json")
+  }
+}
+
+/// Answers programs on this computer, and follows the network in between.
+fn serve(mut feed: stellar.live.Feed, mut other: stellar.live.Feed, end: u64, port: u16) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
+  let trouble: Option<stellar.node.Problem> = .None
+  provide { Counter } {
+    try {
+      let door = http.listen(port)?
+      defer std.sys.Net.close_quiet(move door)
+      say("answers at http://localhost:$port")
+      let options = http.ServeOptions { config: http.Config { max_body: MOST_BODY }, tick_ms: .Some(TURN_MS) }
+      http.serve_on(door, options, { _ =>
+        listen(mut feed, 0)
+        listen(mut other, 0)
+        try { Desk.tend()? } catch { why => { trouble = .Some(why) } }
+        ask_again(mut feed, mut other)
+        if trouble is .Some(_) || std.perf.now_ns() >= end { .Stop } else { .Continue }
+      })?
+    } catch { _ => fail stellar.node.Problem { text: "cannot answer on port $port" } }
+  }
+  if trouble is .Some(why) { fail why }
+}
