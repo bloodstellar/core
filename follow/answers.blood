@@ -9,6 +9,7 @@ const NOT_READY: i64 = -32603
 
 const MOST_KEYS: u64 = 200
 const LEDGER_SECONDS: u64 = 5
+const MOST_AGE: u64 = 20
 const SPARE_BYTES: u32 = 500
 
 struct Refused { code: i64, why: str }
@@ -31,7 +32,7 @@ struct Estimate {
 fn senseless(why: str) -> Refused { Refused { code: NO_SENSE, why: why.clone() } }
 
 /// Answers a question in JSON-RPC, or a list of them, from the state after the last ledger.
-fn answer(mut n: stellar.node.Node, question: str) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals } {
+fn answer(mut n: stellar.node.Node, question: str) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } {
   let asked = std.json.Value.parse(question) catch { why => return refused("null", Refused { code: NO_JSON, why: "the question is no JSON from byte ${why.at} on" }) }
   if !(asked is .List { .. }) { return answer_one(mut n, asked) }
   let answers: Vec<str> = []
@@ -39,7 +40,7 @@ fn answer(mut n: stellar.node.Node, question: str) -> str needs { stellar.bucket
   list(answers)
 }
 
-fn answer_one(mut n: stellar.node.Node, asked: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals } {
+fn answer_one(mut n: stellar.node.Node, asked: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } {
   let id = (asked.get("id") ?? .Null).encode()
   try {
     let method = (asked.get("method") ?? .Null).as_str() ?? fail Refused { code: NO_QUESTION, why: "`method` is missing" }
@@ -55,12 +56,13 @@ fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode(
 
 fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
 
-fn look_up(mut n: stellar.node.Node, method: str, params: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals } fails { Refused } {
+fn look_up(mut n: stellar.node.Node, method: str, params: std.json.Value) -> str needs { stellar.buckets.Store, stellar.apply.Rehearsals, std.sys.Clock } fails { Refused } {
   if text_in(params, "xdrFormat")? is .Some(format) && format != "base64" { fail senseless("only the format `base64` is known here, not `$format`") }
+  let is_late = n.is_behind() || is_old(n)
   let (seq, time, version) = (n.sequence(), n.ledger.header.scp_value.close_time, n.ledger.header.ledger_version)
   try {
     match method {
-      "getHealth" if n.is_behind() => fail Refused { code: NOT_READY, why: "the state is older than the network" },
+      "getHealth" if is_late => fail Refused { code: NOT_READY, why: "the state is older than the network" },
       "getHealth" => "\"status\":\"healthy\",\"latestLedger\":$seq,\"latestLedgerCloseTime\":\"$time\",\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":1",
       "getLatestLedger" => "\"id\":\"${std.enc.hex_32(n.hash)}\",\"protocolVersion\":$version,\"sequence\":$seq,\"closeTime\":\"$time\"",
       "getLedgerEntries" => entries(mut n, params)?,
@@ -72,6 +74,11 @@ fn look_up(mut n: stellar.node.Node, method: str, params: std.json.Value) -> str
     stellar.node.Problem { text, .. } => fail senseless(text),
     _ => fail senseless("something has no wire form"),
   }
+}
+
+// if several ledgers should have closed since
+fn is_old(n: stellar.node.Node) -> bool needs { std.sys.Clock } {
+  (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() > n.ledger.header.scp_value.close_time + MOST_AGE
 }
 
 /// The entry under a key, which comes from the store if nobody asked for it since.

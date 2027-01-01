@@ -18,7 +18,7 @@ layer Counter: http.App needs { Desk } {
 }
 
 /// Answers programs on this computer, and follows the network in between.
-fn serve(mut feed: stellar.live.Feed, end: u64, port: u16) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
+fn serve(mut feed: stellar.live.Feed, mut other: stellar.live.Feed, end: u64, port: u16) needs { Desk, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
   let trouble: Option<stellar.node.Problem> = .None
   provide { Counter } {
     try {
@@ -28,6 +28,7 @@ fn serve(mut feed: stellar.live.Feed, end: u64, port: u16) needs { Desk, std.os.
       let options = http.ServeOptions { config: http.Config { max_body: MOST_BODY }, tick_ms: .Some(TURN_MS) }
       http.serve_on(door, options, { _ =>
         listen(mut feed, 0)
+        listen(mut other, 0)
         try { Desk.tend()? } catch { why => { trouble = .Some(why) } }
         if trouble is .Some(_) || std.perf.now_ns() >= end { .Stop } else { .Continue }
       })?
