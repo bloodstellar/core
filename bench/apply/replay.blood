@@ -1,7 +1,10 @@
 namespace replays
 
-// small, so that a few thousand ledgers also merge buckets outside of memory
-const ROOM: u64 = 64 << 10
+// small, so that a few thousand ledgers of a test network also merge buckets outside of memory
+const LITTLE_ROOM: u64 = 64 << 10
+const ROOM: u64 = 64 << 20
+
+fn room_for(dir: str) -> u64 { if dir.contains("testnet") { LITTLE_ROOM } else { ROOM } }
 
 /// Builds a network anew from its first ledger, with nothing but the
 /// transactions and the decisions of the validators, and compares the header
@@ -56,7 +59,7 @@ fn Replay.from_past(
   seq: u32,
   open: str,
 ) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
-  provide { stellar.node.Folder(dir), stellar.node.Unpacked(open, ROOM) } {
+  provide { stellar.node.Folder(dir), stellar.node.Unpacked(open, room_for(open)) } {
     let (ledger, buckets, past) = stellar.node.state_in_store(network, seq) catch { why => fail Problem { text: why.text } }
     Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new(), past: .Some(past), open: open.clone() }
   }
@@ -120,7 +123,7 @@ fn Replay.close(
   let seq = official.ledger_seq
   let order = if set is .Some(txs) { txs.plan(r.network, r.ledger.header)? } else { [] }
   let ours = if r.past is .Some(past) {
-    provide { stellar.node.Unpacked(r.open, ROOM) } {
+    provide { stellar.node.Unpacked(r.open, room_for(r.open)) } {
       past.close(mut r.ledger, mut r.buckets, official.scp_value, order) catch { why => fail Problem { text: why.text } }
     }
   } else {
