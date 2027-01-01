@@ -1,0 +1,80 @@
+namespace index_bench
+
+const PIECE: u64 = 4 << 20
+const MILLISECOND: u64 = 1_000_000
+
+/// Indexes a bucket that lies unpacked on disk, then looks up entries all over it and compares
+/// each with the one that was there.
+pub fn main() needs { std.sys.Env } {
+  let args = std.os.args()
+  provide { std.sys.Host } {
+    let wanted = if args.len() == 2 { std.text.parse_u64(args[1]) ?? 0 } else { 0 }
+    if wanted == 0 {
+      std.sys.Stdio.eprintln("usage: index-bench BUCKET LOOKUPS")
+      std.sys.Process.exit(2)
+    }
+    try {
+      run(args[0], wanted) catch {
+        std.sys.IoError { kind, .. } => stop("the bucket cannot be read: $kind"),
+        _ => ?,
+      }
+    } catch { why => stop("this is not a bucket: $why") }
+  }
+}
+
+fn stop(why: str) needs { std.sys.Stdio, std.sys.Process } {
+  std.sys.Stdio.eprintln(why)
+  std.sys.Process.exit(1)
+}
+
+fn run(path: str, wanted: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, stellar.xdr.Error } {
+  let fd = std.sys.Fs.open(path, .Read)?
+  defer std.sys.Fs.close_quiet(fd)
+  let size = std.sys.Fs.size(fd)?
+  let began = std.sys.Clock.now()
+  let index = stellar.buckets.Index {}
+  let piece = PIECE
+  while index.length < size {
+    let bytes = std.sys.Fs.read_exact_at(fd, index.length, std.num.min(piece, size - index.length))?
+    if index.feed(bytes)? > 0 { continue }
+    if piece >= size - index.length { fail stellar.xdr.Error.End }
+    piece *= 2
+  }
+  let took = (std.sys.Clock.now() - began) / MILLISECOND
+  let seed: u64 = 1
+  let times: Vec<u64> = []
+  let wrong: u64 = 0
+  for _ in 0..wanted {
+    seed = next(seed)
+    let (from, to) = index.span((seed >> 20) % index.blocks())
+    let block = std.sys.Fs.read_exact_at(fd, from, to - from)?
+    let body = any_of(block, (seed >> 8) % 64)?
+    let key = stellar.buckets.sort_key_of(body)?
+    let start = std.sys.Clock.now()
+    let same = if index.block_of(key) is .Some(place) {
+      let (from, to) = index.span(place)
+      let again = std.sys.Fs.read_exact_at(fd, from, to - from)?
+      if stellar.buckets.find_in(again, key)? is .Some(found) { std.bytes.cmp(found, body) == .Equal } else { false }
+    } else { false }
+    times.push(std.sys.Clock.now() - start)
+    if !same { wrong += 1 }
+  }
+  times.sort()
+  std.sys.Stdio.write_out("${size / 1_000_000} MB: index of ${index.blocks()} blocks, ${index.weight() / 1_000_000} MB, in $took ms; $wanted lookups, $wrong wrong, half under ${times[wanted / 2] / 1000} us, 99% under ${times[wanted * 99 / 100] / 1000} us\n")?
+  if wrong > 0 { std.sys.Process.exit(1) }
+}
+
+/// The entry number `n` of a block, or its last one.
+fn any_of(block: [u8], n: u64) -> [u8] from { block } fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  let left = n
+  loop {
+    let length = (stellar.xdr.read_u32(block, mut at)? ^ 0x8000_0000).to_u64()
+    let body = stellar.xdr.take(block, mut at, length)?
+    if left == 0 || at == block.len() { return body }
+    left -= 1
+  }
+}
+
+@overflow(wrap)
+fn next(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }

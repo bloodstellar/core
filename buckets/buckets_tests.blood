@@ -178,3 +178,39 @@ test "ledgers can be left out in the rhythm of the buckets" {
   }
   assert ahead > 5_000
 }
+
+test "an index finds what a bucket says about each entry" {
+  let made = [note(n.to_u8(), "a", "some value $n", 5) for n in 0..250]
+  let bucket = fresh(23, Batch { made, gone: [note_key(3, "b"), note_key(251, "a")] })
+  let index = Index {}
+  // in pieces that cut entries in two
+  let from: u64 = 0
+  let size: u64 = 1000
+  while from < bucket.bytes.len() {
+    let used = index.feed(bucket.bytes[from..std.num.min(from + size, bucket.bytes.len())])?
+    assert used > 0
+    from += used
+  }
+  assert index.length == bucket.bytes.len()
+  assert index.blocks() > 1
+  let at: u64 = 0
+  let count: u64 = 0
+  while at < bucket.bytes.len() {
+    let body = bucket.entry(mut at)?
+    if stellar.xdr.load_i32(body, 0) == META { continue }
+    let key = sort_key_of(body)?
+    let .Some(block) = index.block_of(key) else { assert false; return }
+    let (first, last) = index.span(block)
+    let .Some(found) = find_in(bucket.bytes[first..last], key)? else { assert false; return }
+    assert std.bytes.cmp(found, body) == .Equal
+    count += 1
+  }
+  assert count == 252
+  let body: Vec<u8> = []
+  stellar.xdr.put_i32(mut body, GONE)
+  stellar.xdr.LedgerKey.write(note_key(7, "b"), mut body)?
+  let key = sort_key_of(body)?
+  let .Some(block) = index.block_of(key) else { assert false; return }
+  let (first, last) = index.span(block)
+  assert find_in(bucket.bytes[first..last], key)? is .None
+}

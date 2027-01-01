@@ -1,0 +1,94 @@
+namespace stellar.buckets
+
+/// How many bytes of a bucket stand behind one key of its index, or a little more.
+pub const BLOCK: u64 = 16 << 10
+
+/// Finds entries in a bucket that stays on disk. It knows the first key of each block, and
+/// which block an entry is in follows from that, as buckets are sorted.
+pub struct Index {
+  /// How long the bucket is.
+  pub length: u64 = 0
+  starts: Vec<u64> = []
+  keys: Vec<u8> = []
+  // where each key ends in `keys`
+  ends: Vec<u64> = []
+}
+
+/// Takes in the next piece of the bucket, which begins where the last one was left. Gives how
+/// many of its bytes were used: an entry that is cut off has to come again, whole.
+pub fn Index.feed(mut x: Index, piece: [u8]) -> u64 fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  let key: Vec<u8> = []
+  while piece.len() - at >= 4 {
+    let next = at
+    let length = (stellar.xdr.read_u32(piece, mut next)? ^ LAST_PART).to_u64()
+    if length > piece.len() - next { break }
+    let place = x.length + at
+    let is_due = x.starts.is_empty() || place - x.starts[x.starts.len() - 1] >= BLOCK
+    if is_due {
+      let body = stellar.xdr.take(piece, mut next, length)?
+      if stellar.xdr.load_i32(body, 0) != META {
+        sort_key(body, mut key)?
+        x.starts.push(place)
+        x.keys.push_bytes(key)
+        x.ends.push(x.keys.len())
+      }
+    }
+    at = next_entry(at, length)
+  }
+  x.length += at
+  at
+}
+
+priv fn next_entry(at: u64, length: u64) -> u64 { at + 4 + length }
+
+pub fn Index.blocks(x: Index) -> u64 { x.starts.len() }
+
+/// How many bytes the index itself takes up.
+pub fn Index.weight(x: Index) -> u64 { x.keys.len() + 8 * (x.starts.len() + x.ends.len()) }
+
+priv fn Index.key(x: Index, block: u64) -> [u8] from { x } {
+  let from = if block == 0 { 0 } else { x.ends[block - 1] }
+  x.keys[from..x.ends[block]]
+}
+
+/// Where a block begins and ends.
+pub fn Index.span(x: Index, block: u64) -> (u64, u64) {
+  (x.starts[block], if block + 1 < x.starts.len() { x.starts[block + 1] } else { x.length })
+}
+
+/// The only block that can have something to say about the entry with this sort key.
+pub fn Index.block_of(x: Index, key: [u8]) -> Option<u64> {
+  let low: u64 = 0
+  let high = x.starts.len()
+  while low < high {
+    let middle = low + (high - low) / 2
+    if std.bytes.cmp(x.key(middle), key) == .Greater { high = middle } else { low = middle + 1 }
+  }
+  if low == 0 { .None } else { .Some(low - 1) }
+}
+
+/// What a block says about the entry with this sort key: the kind of change, then the entry,
+/// or only its key if it is gone.
+pub fn find_in(block: [u8], key: [u8]) -> Option<[u8]> from { block } fails { stellar.xdr.Error } {
+  let at: u64 = 0
+  let other: Vec<u8> = []
+  while at < block.len() {
+    let length = (stellar.xdr.read_u32(block, mut at)? ^ LAST_PART).to_u64()
+    let body = stellar.xdr.take(block, mut at, length)?
+    sort_key(body, mut other)?
+    match std.bytes.cmp(other, key) {
+      .Equal => return .Some(body),
+      .Greater => return .None,
+      .Less => (),
+    }
+  }
+  .None
+}
+
+/// The sort key of an entry as it stands in a bucket.
+pub fn sort_key_of(body: [u8]) -> Vec<u8> fails { stellar.xdr.Error } {
+  let key: Vec<u8> = []
+  sort_key(body, mut key)?
+  key
+}
