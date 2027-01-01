@@ -1,0 +1,82 @@
+namespace stellar.machine
+
+// A call that is only tried does not say which entries it needs. Every entry that it asks for is taken out of
+// those that came along, and its key is noted.
+
+/// The entries that came along, by the wire form of their keys.
+struct Found {
+  held: Vec<stellar.apply.Held>
+  places: Map<Vec<u8>, u64>
+  sequence: u32
+  // until when something lasts that comes back from the archive
+  renewed_until: u32
+  // the first key that was asked for and is not among them
+  missing: Option<stellar.xdr.LedgerKey> = .None
+}
+
+/// What came along for a key. The call ends here if nothing is known about it.
+fn Store.original(mut s: Store, key: stellar.xdr.LedgerKey) -> stellar.apply.Held fails { Fault } {
+  let wire: Vec<u8> = []
+  stellar.xdr.LedgerKey.write(key, mut wire) catch { _ => fail HOST_FAILED }
+  let .Some(found) = s.found else { fail HOST_FAILED }
+  if found.places.get_view(wire) is .Some(i) { return found.held[i].clone() }
+  if s.found.take() is .Some(found) { s.found = .Some(Found { missing: .Some(found.missing ?? key.clone()), ..found }) }
+  fail HOST_FAILED
+}
+
+/// Notes that a key is used.
+fn Store.note(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, use: Access) fails { Fault } {
+  if s.reach.find(mut b, key)? is .Some(at) && (s.writable[at] || use == .Read) { return }
+  let (at, is_new) = s.reach.put(mut b, key)?
+  if is_new { slip_in(mut s.writable, at, use == .Write) } else { s.writable[at] = use == .Write }
+}
+
+/// Makes sure that an entry which is to be read has its place.
+fn Store.fetch(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  check_kind(key)?
+  s.note(mut b, key, .Read)?
+  if s.names.seek(mut b, key)? is .Err(_) {
+    let held = s.original(key)?
+    let spot: Option<Spot> = .None
+    if !held.entry.is_empty() {
+      let live_until: Option<u32> = if held.live_until > 0 { .Some(held.live_until) } else { .None }
+      // the network reads an entry only when someone looks at it since version 28
+      spot = .Some(if b.version < 28 {
+        Spot { raw: [], entry: .Some(stellar.xdr.LedgerEntry.decode(held.entry) catch { _ => fail HOST_FAILED }), live_until }
+      } else {
+        Spot { raw: held.entry, entry: .None, live_until }
+      })
+    }
+    let at = s.place(mut b, key)?
+    s.spots[at] = move spot
+  }
+  s.note(mut b, key, .Read)?
+  s.renew(mut b, key)?
+}
+
+/// Takes care of an entry that nobody has paid for any more: it is gone, or comes back from the archive.
+fn Store.renew(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  let .Some(at) = s.names.find(mut b, key)? else { return }
+  let .Some(until) = s.lifetime(at) else {
+    if s.spots[at].is_some() && lasts(key) { fail HOST_FAILED }
+    return
+  }
+  let .Some(found) = s.found else { return }
+  if until >= found.sequence { return }
+  let renewed_until = found.renewed_until
+  if !is_lasting(key) {
+    let at = s.place(mut b, key)?
+    return s.set(at, .None)
+  }
+  s.note(mut b, key, .Write)?
+  s.prolong(mut b, key, renewed_until)?
+}
+
+/// If an entry goes to the archive when nobody pays for it any more.
+fn is_lasting(key: stellar.xdr.LedgerKey) -> bool {
+  match key {
+    .ContractData(data) => data.durability is .Persistent,
+    .ContractCode(_) => true,
+    _ => false,
+  }
+}

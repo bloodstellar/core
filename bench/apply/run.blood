@@ -1,23 +1,14 @@
-namespace apply_bench
+namespace replays
 
 // more than the largest bucket, low enough to stop a file that unpacks forever
 const MOST_BYTES: u64 = 16 << 30
 const TESTNET: str = "Test SDF Network ; September 2015"
 const FUTURENET: str = "Test SDF Future Network ; October 2022"
 
-struct Problem { text: str }
+pub struct Problem { pub text: str }
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-  let args = std.os.args()
-  try { provide { stellar.host.Native, stellar.host.Hosts } { if !args.is_empty() && args[0] == "both" { on_both(args)? } else { run(args)? } } } catch {
-    e => {
-      std.sys.Stdio.eprintln(e.text)
-      std.sys.Process.exit(1)
-    },
-  }
-}
-
-fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+/// Does what the arguments say, with the contracts run by whatever is provided for them.
+pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
   if args.len() < 2 { fail usage() }
   match args[0] {
     "check" => check(args)?,
@@ -31,7 +22,7 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contract
 
 fn usage() -> Problem {
   let text = "usage:"
-  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE", "both FORM..."] {
+  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
     text.push("\n  apply-bench $form")
   }
   Problem { text }
@@ -78,7 +69,7 @@ fn check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contra
   say_counts(desk.counts, desk.report)?
 }
 
-fn say_counts(counts: Map<str, u64>, lines: Vec<str>) needs { std.sys.Stdio } fails { Problem } {
+pub fn say_counts(counts: Map<str, u64>, lines: Vec<str>) needs { std.sys.Stdio } fails { Problem } {
   let names = [name.clone() for name in counts.keys_view()]
   names.sort()
   let out = ""
@@ -100,7 +91,7 @@ fn load(path: str, mut scratch: std.compress.zstd.DecompressScratch) -> Vec<u8> 
   raw
 }
 
-fn bump(mut counts: Map<str, u64>, move name: str) {
+pub fn bump(mut counts: Map<str, u64>, move name: str) {
   let n = counts.get(name) ?? 0
   counts.insert(name, n + 1)
 }

@@ -24,7 +24,7 @@ struct Frame {
 }
 
 /// Where everything was before a call, to go back there if it fails.
-struct Mark { changes: u64, events: u64, auth: AuthMark }
+struct Mark { changes: u64, events: u64, reports: u64, auth: AuthMark }
 
 const MOST_CALLS: u64 = 100
 
@@ -37,17 +37,26 @@ fn Host.enter_frame(mut h: Host, move frame: Frame) -> Mark fails { Fault } {
   h.store.pay_copy(mut h.vs.b)?
   h.vs.b.pay_list(LIST, h.vs.b.sizes.context, 1)?
   h.callers.push(std.mem.replace(mut h.frame, move frame))
-  Mark { changes: h.store.changes.len(), events: h.events.len(), auth }
+  Mark { changes: h.store.changes.len(), events: h.events.len(), reports: if h.reports is .Some(all) { all.len() } else { 0 }, auth }
 }
 
 /// Ends a call. What it has done stays only if it went well.
-fn Host.leave_frame(mut h: Host, mark: Mark, end: Result<u64, Fault>) -> u64 fails { Fault } {
+fn Host.leave_frame(mut h: Host, shop: Shop, mark: Mark, end: Result<u64, Fault>) -> u64 fails { Fault } {
   let result = try { h.keep_work(end?)? }
   let caller = (try h.callers.pop()).ok() ?? Frame {}
   let frame = std.mem.replace(mut h.frame, move caller)
+  if h.callers.is_empty() && h.auth.noted.is_some() {
+    // what failed may have left off deep inside of something
+    h.vs.b.depth = 0
+    h.act_as_signers(shop)?
+  }
   if result is .Err(_) {
     h.store.undo(mark.changes)
     for i in mark.events..h.events.len() { h.events[i].is_undone = true }
+    if h.reports.take() is .Some(all) {
+      for i in mark.reports..all.len() { all[i].is_undone = true }
+      h.reports = .Some(move all)
+    }
     h.undo_auth(mark.auth)?
   }
   h.leave_auth()
@@ -57,7 +66,12 @@ fn Host.leave_frame(mut h: Host, mark: Mark, end: Result<u64, Fault>) -> u64 fai
 
 /// Makes what a call has done count, if it did not end with an error.
 fn Host.keep_work(mut h: Host, end: u64) -> u64 fails { Fault } {
-  let result = no_error(end)?
+  let result = no_error(end) catch {
+    Fault.Of(error) => {
+      if error is .Contract(_) { h.report_error(error, "escalating Ok(ScErrorType::Contract) frame-exit to Err", []) }
+      fail Fault.Of(error)
+    },
+  }
   // up to version 24 a call of the same contract that still runs goes on with what it had before
   if h.save_own()? && h.vs.b.version >= 25 { h.refresh_callers()? }
   result
@@ -108,7 +122,10 @@ fn Host.call_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, mo
     // before that a contract that asked itself did not see what it had just stored
     if h.vs.b.version >= 25 { h.save_own()? }
   }
-  h.run_contract(shop, contract, name, text, move args, way)?
+  h.report_call(contract, name, args)
+  let result = h.run_contract(shop, contract, name, text, move args, way)?
+  h.report_return(contract, name, result)
+  result
 }
 
 /// How many other contracts have been called since one that still runs.

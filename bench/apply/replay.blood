@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 const CHECKPOINT: u32 = 64
 

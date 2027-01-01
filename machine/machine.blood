@@ -66,9 +66,20 @@ pub fn call(
   let .V1(data) = tx.body.ext else { return .Done(broken("the call has no resources")) }
   let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Done(broken("the transaction calls no contract")) }
   let lengths = lengths_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
-  let budget = Budget.new(version, terms, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
-  let job = Job {
-    b: move budget,
+  let job = job_of(terms, header, version, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
+  let yield = job.run(shop, lengths, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
+    Fault.Of(error) => {
+      let end: stellar.apply.End = if looks_broken(error, version) { .Broken(words(error)) } else { .Failed(words(error)) }
+      return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
+    },
+  }
+  .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak })
+}
+
+/// A call by the rules of a version, which can only differ from that of the ledger if the call is just tried.
+fn job_of(terms: stellar.apply.Terms, header: stellar.xdr.LedgerHeader, version: u32, instructions: u32) -> Job fails { stellar.xdr.Error } {
+  Job {
+    b: Budget.new(version, terms, instructions)?,
     archival: terms.settings.archival,
     sequence: header.ledger_seq,
     time: header.scp_value.close_time,
@@ -83,13 +94,6 @@ pub fn call(
       temporary: terms.settings.archival.temp_rent_rate_denominator,
     },
   }
-  let yield = job.run(shop, lengths, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
-    Fault.Of(error) => {
-      let end: stellar.apply.End = if looks_broken(error, version) { .Broken(words(error)) } else { .Failed(words(error)) }
-      return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
-    },
-  }
-  .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak })
 }
 
 fn key_of_account(account: stellar.xdr.MuxedAccount) -> [u8; 32] {
@@ -133,6 +137,20 @@ struct Job {
 fn Job.until(j: Job, ttl: u32) -> Option<u32> {
   let last = j.sequence.to_u64() + ttl.saturating_sub(1).to_u64()
   if last > std.u32.MAX.to_u64() { .None } else { .Some(last.to_u32()) }
+}
+
+/// The host for a call. The budget goes with it while the contract runs, and has to come back after that.
+fn Job.host(mut j: Job, move store: Store, scene: stellar.apply.Scene, persistent_until: Option<u32>) -> Host {
+  let empty = Budget { work_prices: [], memory_prices: [], most_work: 0, most_memory: 0 }
+  Host {
+    vs: Values { b: std.mem.replace(mut j.b, move empty), things: [] },
+    store: move store,
+    auth: Auth {},
+    now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl, reserve: j.reserve },
+    temporary_until: j.until(j.archival.min_temporary_ttl),
+    persistent_until,
+    source: Stream.of_call(scene.seed),
+  }
 }
 
 const SOURCE_SIZE: u64 = 36
@@ -181,17 +199,7 @@ fn Job.run(
   j.b.pay(READ, lengths.function)?
   if is_doubtful(lengths.function, j.b.version) { need_function(ask, j.b.version)? }
   j.b.pay(READ, SOURCE_SIZE)?
-  // the budget goes with the host while the contract runs, and comes back in any case
-  let empty = Budget { work_prices: [], memory_prices: [], most_work: 0, most_memory: 0 }
-  let h = Host {
-    vs: Values { b: std.mem.replace(mut j.b, move empty), things: [] },
-    store: move store,
-    auth: Auth {},
-    now: Now { network: scene.network, sequence: j.sequence, time: j.time, most_ttl: j.archival.max_entry_ttl, reserve: j.reserve },
-    temporary_until: j.until(j.archival.min_temporary_ttl),
-    persistent_until,
-    source: Stream.of_call(scene.seed),
-  }
+  let h = j.host(move store, scene, persistent_until)
   let value = try {
     h.learn_permissions(auth, source)?
     h.vs.b.pay_for(SHA256, 2, SEED_SIZE)?

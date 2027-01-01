@@ -9,7 +9,7 @@ const FORBIDDEN: Fault = .Of(.Context(.InvalidAction))
 fn Host.invoke(mut h: Host, shop: Shop, ask: stellar.xdr.HostFunction) -> stellar.xdr.ScVal fails { Fault } {
   let mark = h.enter_frame(Frame {})?
   let end = try { h.answer(shop, ask)? }
-  let end = h.leave_frame(mark, end)?
+  let end = h.leave_frame(shop, mark, end)?
   h.vs.give_out(end, .Other)?
 }
 
@@ -91,7 +91,7 @@ fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, tex
       h.vs.b.pay(COPY, HASH)?
       let mark = h.enter_frame(Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone() })?
       let end = try { h.run_asset(shop)? }
-      return h.leave_frame(mark, end)?
+      return h.leave_frame(shop, mark, end)?
     },
     .ExternalRef(code) => h.follow(code)?,
   }
@@ -111,6 +111,13 @@ fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, tex
 /// Whether code is ready to start, and what its start costs then.
 fn Host.kept_ready(mut h: Host, shop: Shop, hash: [u8; 32]) -> Option<Inputs> fails { Fault } {
   let version = h.vs.b.version
+  if h.store.found.is_some() {
+    h.vs.b.pay(COPY, HASH)?
+    let spent = h.vs.b.pause()
+    let inputs = try { h.would_be_ready(shop, hash)? }
+    h.vs.b.go_on(spent)
+    return inputs?
+  }
   if version == 21 || version == 22 { h.fill_shelf(shop)? }
   h.vs.b.pay(COPY, HASH)?
   // nothing was kept in version 20
@@ -122,6 +129,22 @@ fn Host.kept_ready(mut h: Host, shop: Shop, hash: [u8; 32]) -> Option<Inputs> fa
   let .Ok(at) = h.vs.b.seek_code(shelf, hash)? else { return .None }
   h.vs.b.pay(COPY, SHELVED)?
   .Some(shelf[at].inputs)
+}
+
+/// The same for a call that is only tried: code that somebody still pays for will be ready by then.
+fn Host.would_be_ready(mut h: Host, shop: Shop, hash: [u8; 32]) -> Option<Inputs> fails { Fault } {
+  let version = h.vs.b.version
+  let key = h.vs.b.code_key(hash)?
+  let held = h.store.original(key)?
+  // version 23 did not look whether it was still paid for
+  if held.entry.is_empty() || version > 23 && held.live_until < h.now.sequence { return .None }
+  let (code, inputs) = h.code(hash)?
+  if version == 23 { return .Some(inputs) }
+  if version < 27 { return .Some(.Bytes(code.len())) }
+  if shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) { return .Some(Inputs.of(ready.module, code.len(), version)) }
+  let ready = make(code, version)?
+  if !ready.module.can_be_counted() { fail BAD_CODE }
+  .Some(Inputs.of(ready.module, code.len(), version))
 }
 
 /// Gets code ready that the ledger does not keep so. `kept` is there if that has been paid for.
@@ -263,7 +286,7 @@ fn Host.run(
   h.frame.memory = before
   let mark = h.enter_frame(move frame)?
   let end = try { h.go(shop, module, mut state, text)? }
-  h.leave_frame(mark, end)?
+  h.leave_frame(shop, mark, end)?
 }
 
 fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: stellar.engine.Instance, text: [u8]) -> u64 fails { Fault } {
@@ -292,8 +315,16 @@ fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: st
   paid?
   let result = match end {
     .Ok(result) => result,
-    .Err(.Host) => { fail std.mem.take(mut h.fault) ?? fault_of(.Host) },
-    .Err(trap) => { fail fault_of(trap) },
+    .Err(.Host) => {
+      let .Of(error) = std.mem.take(mut h.fault) ?? fault_of(.Host)
+      h.report(h.frame.contract, [word("log")], [.Plain(.String(std.bytes.of_str("VM call trapped with HostError"))), .Value(h.frame.name), .Plain(.SError(error))])
+      fail .Of(error)
+    },
+    .Err(trap) => {
+      let .Of(error) = fault_of(trap)
+      h.report_error(error, "VM call trapped: ${official_trap(trap)}", [.Value(h.frame.name)])
+      fail .Of(error)
+    },
   }
   if !module.gives_long(function) || !is_good(result, h.vs.b.version) { fail BAD_TYPE }
   h.known(result)?
@@ -306,6 +337,22 @@ fn function_named(module: stellar.engine.Module, text: [u8]) -> u64 fails { Faul
     return export.index
   }
   fail NO_SUCH
+}
+
+fn official_trap(trap: stellar.engine.Trap) -> str {
+  match trap {
+    .Unreachable => "UnreachableCodeReached",
+    .MemoryOutOfBounds => "MemoryOutOfBounds",
+    .TableOutOfBounds => "TableOutOfBounds",
+    .CallToNull => "IndirectCallToNull",
+    .BadSignature => "BadSignature",
+    .DivisionByZero => "IntegerDivisionByZero",
+    .IntegerOverflow => "IntegerOverflow",
+    .StackOverflow => "StackOverflow",
+    .OutOfFuel => "OutOfFuel",
+    .GrowthLimited => "GrowthOperationLimited",
+    .Host => "",
+  }
 }
 
 fn fault_of(trap: stellar.engine.Trap) -> Fault {

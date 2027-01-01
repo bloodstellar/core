@@ -166,7 +166,14 @@ fn Host.construct(mut h: Host, shop: Shop, id: [u8; 32], move args: Vec<u64>) fa
   }
   let name = h.name(CONSTRUCTOR)?
   let way: Way = if args.is_empty() { .Optional } else { .Helper }
-  let result = h.call_contract(shop, id, name, move args, way) catch { fault => fail if can_go_on(fault) { FORBIDDEN } else { fault } }
+  let result = h.call_contract(shop, id, name, move args, way) catch {
+    fault => {
+      if !can_go_on(fault) { fail fault }
+      let .Of(error) = fault
+      h.report_error(.Context(.InvalidAction), "constructor invocation has failed with error", [.Plain(.SError(error))])
+      fail FORBIDDEN
+    },
+  }
   if result != VOID { fail BAD_TYPE }
 }
 

@@ -1,4 +1,14 @@
-namespace apply_bench
+namespace both
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { provide { stellar.host.Native, stellar.host.Hosts } { on_both(args)? } } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}
 
 /// How many calls went which way.
 service Tally {
@@ -9,14 +19,14 @@ service Tally {
 layer Counted: Tally {
   let counts: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new<Map<str, u64>>(Map.new())
 
-  fn note(what: str) { counts.with({ mut all => bump(mut all, what.clone()) }) }
+  fn note(what: str) { counts.with({ mut all => replays.bump(mut all, what.clone()) }) }
 
   fn lines() -> Map<str, u64> { counts.with({ mut all => all.clone() }) }
 }
 
 const DIFFERS: str = "calls that differ"
 
-/// The official host, and beside it the machine in Blood for every call that it can do by now.
+/// The official host, and beside it the machine in Blood.
 /// A call that ends differently is broken, so that nothing after it looks right.
 layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
   let shops: std.sync.Mutex<Map<u64, stellar.machine.Shop>> = std.sync.Mutex.new<Map<u64, stellar.machine.Shop>>(Map.new())
@@ -75,17 +85,17 @@ fn is_same(a: stellar.apply.Ran, b: stellar.apply.Ran) -> bool {
   ends && a.instructions == b.instructions && a.memory == b.memory
 }
 
-/// Does what the other arguments say, on both machines at once.
-fn on_both(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { Problem } {
+/// Does what out/apply-bench does with these arguments, on both machines at once.
+fn on_both(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contracts } fails { replays.Problem } {
   provide { Counted } {
     let problem: Option<str> = try {
-      provide { Both } { run(args.view_of()[1..].to_vec())? }
+      provide { Both } { replays.run(args)? }
       Option<str>.None
     } catch { e => .Some(e.text) }
-    say_counts(Tally.lines(), [])?
-    if problem is .Some(text) { fail Problem { text: text.clone() } }
+    replays.say_counts(Tally.lines(), [])?
+    if problem is .Some(text) { fail replays.Problem { text: text.clone() } }
     // what cannot be judged by the record of the network may hide this from the rest
     let n = Tally.lines().get(DIFFERS) ?? 0
-    if n > 0 { fail Problem { text: "the machines differ in $n calls" } }
+    if n > 0 { fail replays.Problem { text: "the machines differ in $n calls" } }
   }
 }

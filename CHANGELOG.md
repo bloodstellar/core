@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `stellar.machine.Trials` tries calls without the official host: it finds out which entries, permissions and work a call needs, and says why it fails. With `stellar.machine.Machine`, a program can now try calls and close ledgers in Blood alone.
+- `apply-bench` and `town` no longer need Rust. They run contracts on `stellar.machine`, and close all 602,239 ledgers of futurenet with the headers that the network has.
+- `apply-bench both` is now a program of its own, `both`. It is what still needs the official host.
+
 ## 0.2.0 (2027-01-01)
 
 For Blood 0.0.30, and still the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood` and `toolchain` to `0.0.30`, then run `blood pkg update`.

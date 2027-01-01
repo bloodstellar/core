@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 const MOST: i64 = std.i64.MAX
 /// What comes out where an offer cannot be worked out.

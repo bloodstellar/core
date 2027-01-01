@@ -1,0 +1,187 @@
+namespace machine_bench
+
+/// The machine in Blood as the one that tries calls.
+fn try_here(c: Case, scene: stellar.apply.Scene, keys: Vec<stellar.xdr.LedgerKey>, consent: stellar.apply.Consent) -> stellar.apply.Attempt { provide { stellar.machine.Trials } { stellar.apply.Rehearsals.rehearse(c.terms, c.header, c.tx, scene, keys, consent) } }
+
+const MOST_MEMORY: u32 = 200_000_000
+const MOST_TRIES: u64 = 2000
+
+/// Tries a call on both machines, and shows them another entry for as long as they ask for one.
+fn try_rehearsal(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>, tells_all: bool) needs { stellar.apply.Contracts, stellar.apply.Rehearsals, std.sys.Stdio } {
+  let d = Dice { state: seed, version: b.net.header.ledger_version }
+  let c = d.any_case(mut b, wanted) catch {
+    e => {
+      std.sys.Stdio.eprintln("$seed: cannot be made: $e")
+      return
+    },
+  }
+  // some of these contracts take all the memory that they can get
+  c.terms.settings.compute.tx_memory_limit = std.num.min(c.terms.settings.compute.tx_memory_limit, MOST_MEMORY)
+  let .V1(data) = c.tx.body.ext else { return }
+  let all = data.resources.footprint.read_only.clone()
+  for key in data.resources.footprint.read_write { all.push(key.clone()) }
+  let known = c.scene.held.clone()
+  // some of it was not paid for any more
+  for i in 0..known.len() { if known[i].live_until > 0 && c.header.ledger_seq > 3 && d.below(8) == 0 { known[i].live_until = c.header.ledger_seq - 1 - d.below(3).to_u32() } }
+  let knows_all = d.below(3) > 0
+  let keys: Vec<stellar.xdr.LedgerKey> = if knows_all { all.clone() } else { [] }
+  let scene = stellar.apply.Scene { held: if knows_all { known.clone() } else { [] }, restored: [], ..c.scene.clone() }
+  let consent: stellar.apply.Consent = [stellar.apply.Consent.FirstCall, .AnyCall, .AnyCall, .Given][d.below(4)]
+  if tells_all { show_case(c) }
+  for _ in 0..MOST_TRIES {
+    let theirs = stellar.apply.Rehearsals.rehearse(c.terms, c.header, c.tx, scene, keys, consent)
+    let ours = try_here(c, scene, keys, consent)
+    if is_over(theirs) && !is_over(ours) {
+      t.calls += 1
+      add_one(mut t.ends, "the official host gave up, which also counts work that nobody pays for")
+      return
+    }
+    let what = other_attempt(ours, theirs, tells_all)
+    if !what.is_empty() {
+      t.calls += 1
+      t.wrong += 1
+      std.sys.Stdio.eprintln("$seed: $what")
+      return
+    }
+    let .Missing(key) = theirs else {
+      t.calls += 1
+      add_one(mut t.ends, match theirs { .Good(_) => "good", .Failed { error, .. } => error_text(error), .Broken(why) => why, .Missing(_) => "" })
+      if theirs is .Good(_) { t.good += 1 }
+      return
+    }
+    let held = stellar.apply.Held { name: stellar.apply.Name { hash: [0; 32] } }
+    for i in 0..all.len() { if key_text(all[i]) == key_text(key) { held = known[i].clone() } }
+    scene.held.push(held)
+    keys.push(key.clone())
+  }
+  std.sys.Stdio.eprintln("$seed: always wants more")
+}
+
+fn is_over(a: stellar.apply.Attempt) -> bool { a is .Failed { error: .Budget(.ExceededLimit), .. } }
+
+/// What is not the same about two attempts.
+fn other_attempt(ours: stellar.apply.Attempt, theirs: stellar.apply.Attempt, tells_all: bool) -> str needs { std.sys.Stdio } {
+  let what = ""
+  if tells_all { tell_reports(theirs) }
+  match (ours, theirs) {
+    (.Good(a), .Good(b)) => {
+      if a.value != b.value { what.push("another value. ") }
+      if a.events != b.events { what.push("other events. ") }
+      if footprint_text(a.resources.footprint) != footprint_text(b.resources.footprint) { what.push("another footprint. ") }
+      if a.resources.instructions != b.resources.instructions { what.push("instructions ${a.resources.instructions} in place of ${b.resources.instructions}. ") }
+      if a.resources.disk_read_bytes != b.resources.disk_read_bytes { what.push("reads ${a.resources.disk_read_bytes} in place of ${b.resources.disk_read_bytes}. ") }
+      if a.resources.write_bytes != b.resources.write_bytes { what.push("writes ${a.resources.write_bytes} in place of ${b.resources.write_bytes}. ") }
+      if a.restored != b.restored { what.push("restores ${a.restored} in place of ${b.restored}. ") }
+      if auth_text(a.auth) != auth_text(b.auth) { what.push("other permissions, ${a.auth.len()} in place of ${b.auth.len()}. ") }
+      if a.rent != b.rent { what.push("rent ${a.rent} in place of ${b.rent}. ") }
+      if said_of(a.changes) != said_of(b.changes) { what.push("other changes, ${a.changes.len()} in place of ${b.changes.len()}. ") }
+      what.push(other_reports(a.seen, b.seen, tells_all))
+    },
+    (.Failed { error: a, seen: x }, .Failed { error: b, seen: y }) => {
+      if error_text(a) != error_text(b) { what.push("${error_text(a)} in place of ${error_text(b)}. ") }
+      // the official host leaves out all reports once there is too much work that nobody pays for
+      if !y.is_empty() { what.push(other_reports(x, y, tells_all)) }
+    },
+    (.Missing(a), .Missing(b)) => { if key_text(a) != key_text(b) { what.push("wants ${key_text(a)} in place of ${key_text(b)}. ") } },
+    // what the official host cannot even read, because it came with a later version
+    (_, .Broken(_)) => {},
+    _ => what.push("${kind_of_attempt(ours)} in place of ${kind_of_attempt(theirs)}. "),
+  }
+  what
+}
+
+fn key_text(v: stellar.xdr.LedgerKey) -> str {
+  let wire: Vec<u8> = []
+  stellar.xdr.LedgerKey.write(v, mut wire) catch { e => return "no wire form: $e" }
+  hex(wire)
+}
+
+fn entry_text(v: stellar.xdr.LedgerEntry) -> str {
+  let wire: Vec<u8> = []
+  stellar.xdr.LedgerEntry.write(v, mut wire) catch { e => return "no wire form: $e" }
+  hex(wire)
+}
+
+fn footprint_text(v: stellar.xdr.LedgerFootprint) -> str {
+  let wire: Vec<u8> = []
+  stellar.xdr.LedgerFootprint.write(v, mut wire) catch { e => return "no wire form: $e" }
+  hex(wire)
+}
+
+fn permission_text(v: stellar.xdr.SorobanAuthorizationEntry) -> str {
+  let wire: Vec<u8> = []
+  stellar.xdr.SorobanAuthorizationEntry.write(v, mut wire) catch { e => return "no wire form: $e" }
+  hex(wire)
+}
+
+fn auth_text(list: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> str { std.text.join([permission_text(p) for p in list], " ") }
+
+fn error_text(e: stellar.xdr.ScError) -> str { stellar.values.show(.SError(e)) }
+
+fn said_of(changes: Vec<stellar.apply.Change>) -> str { std.text.join(["${key_text(c.key)} ${if c.after is .Some(entry) { entry_text(entry) } else { "gone" }}" for c in changes], "\n") }
+
+fn kind_of_attempt(a: stellar.apply.Attempt) -> str {
+  match a {
+    .Good(_) => "good",
+    .Failed { error, .. } => "failed: ${error_text(error)}",
+    .Missing(key) => "wants ${key_text(key)}",
+    .Broken(why) => "broken: $why",
+  }
+}
+
+const TOLD_ERRORS: [str; 5] = [
+  "constructor invocation has failed with error",
+  "failed account authentication with error",
+  "failing with contract error",
+  "escalating ",
+  "VM call trapped",
+]
+
+/// The reports that both machines make. The official one also explains its errors, in words of its own.
+fn common_reports(seen: Vec<Vec<u8>>) -> Vec<str> {
+  let out: Vec<str> = []
+  for wire in seen {
+    let event = stellar.xdr.DiagnosticEvent.decode(wire) catch {
+      e => {
+        out.push("unreadable: $e")
+        continue
+      },
+    }
+    let .V0(body) = event.event.body
+    if event.event.type_ is .Diagnostic && !body.topics.is_empty() && body.topics[0] is .Symbol(name) {
+      let first: str = match body.data {
+        .String(text) => std.text.from_utf8_lossy(text),
+        .Vec(.Some(several)) => if !several.is_empty() && several[0] is .String(text) { std.text.from_utf8_lossy(text) } else { "" },
+        _ => "",
+      }
+      if name == b"error" && !TOLD_ERRORS[0..].any({ start => first.starts_with(start) }) { continue }
+    }
+    out.push("${event.in_successful_contract_call} ${hex(wire)}")
+  }
+  out
+}
+
+/// Prints what the official host says about a call.
+fn tell_reports(a: stellar.apply.Attempt) needs { std.sys.Stdio } {
+  let .Failed { seen, .. } = a else { return }
+  for wire in seen {
+    if (try stellar.xdr.DiagnosticEvent.decode(wire)) is .Ok(event) {
+      let .V0(body) = event.event.body
+      std.sys.Stdio.eprintln("  officially ${std.text.join([stellar.values.show(t) for t in body.topics], " ")}: ${stellar.values.show(body.data)}")
+    }
+  }
+}
+
+fn other_reports(ours: Vec<Vec<u8>>, theirs: Vec<Vec<u8>>, tells_all: bool) -> str needs { std.sys.Stdio } {
+  let (a, b) = (common_reports(ours), common_reports(theirs))
+  if a == b { return "" }
+  if tells_all {
+    for i in 0..std.num.max(a.len(), b.len()) {
+      let (x, y): (str, str) = (if i < a.len() { a[i].clone() } else { "nothing" }, if i < b.len() { b[i].clone() } else { "nothing" })
+      if x == y { continue }
+      std.sys.Stdio.eprintln("  report $i $x\n  officially $y")
+      break
+    }
+  }
+  "other reports, ${a.len()} in place of ${b.len()}. "
+}

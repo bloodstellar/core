@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 /// What the official stellar-core wrote down while it went through an archive.
 struct Record {

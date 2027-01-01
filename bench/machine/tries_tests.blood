@@ -1,0 +1,12 @@
+namespace machine_bench
+
+test "calls that are only tried need the same on both machines" {
+  provide { stellar.host.Native, stellar.host.Hosts, stellar.host.Trials, std.sys.SystemStdio } {
+    for version in [20u32, 23, 24, 26, 27, 28, stellar.machine.VERSION] {
+      let b = Bench.new(network(version)?)
+      let t = Tally {}
+      for seed in 1..101 { try_rehearsal(mut t, mut b, seed, .None, false) }
+      assert t.wrong == 0 && t.good > 40
+    }
+  }
+}

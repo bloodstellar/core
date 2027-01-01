@@ -322,7 +322,15 @@ fn Host.payload(mut h: Host, permission: u64) -> [u8; 32] fails { Fault } {
 fn Host.wire_of_tree(mut h: Host, permission: u64, at: u64) -> stellar.xdr.SorobanAuthorizedInvocation fails { Fault } {
   let asked = h.auth.permissions[permission].tree.nodes[at].asked.clone()
   let below = h.auth.permissions[permission].tree.nodes[at].below.clone()
-  let function: stellar.xdr.SorobanAuthorizedFunction = match asked {
+  let function = h.wire_of_asked(asked)?
+  h.vs.b.pay_list(OUTCOME_LIST, h.vs.b.sizes.allowed + OUTCOME, below.len())?
+  let sub_invocations: Vec<stellar.xdr.SorobanAuthorizedInvocation> = Vec.with_capacity(below.len())
+  for place in below { sub_invocations.push(h.wire_of_tree(permission, place)?) }
+  stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations }
+}
+
+fn Host.wire_of_asked(mut h: Host, asked: Asked) -> stellar.xdr.SorobanAuthorizedFunction fails { Fault } {
+  match asked {
     .Call { address, name, args } => {
       if is_object(name) {
         h.vs.b.visit(1)?
@@ -341,10 +349,6 @@ fn Host.wire_of_tree(mut h: Host, permission: u64, at: u64) -> stellar.xdr.Sorob
       }
     },
   }
-  h.vs.b.pay_list(OUTCOME_LIST, h.vs.b.sizes.allowed + OUTCOME, below.len())?
-  let sub_invocations: Vec<stellar.xdr.SorobanAuthorizedInvocation> = Vec.with_capacity(below.len())
-  for place in below { sub_invocations.push(h.wire_of_tree(permission, place)?) }
-  stellar.xdr.SorobanAuthorizedInvocation { function, sub_invocations }
 }
 
 fn Budget.write_making(mut b: Budget, preimage: stellar.xdr.ContractIdPreimage, code: stellar.xdr.ContractExecutable) fails { Fault } {

@@ -1,0 +1,159 @@
+namespace stellar.machine
+
+// Finds out whose permission a call needs, by letting everything pass that somebody is asked for.
+
+struct FoundOut {
+  // whether only the contract that is called may ask for permissions
+  only_first: bool
+  source: [u8; 32]
+  // which permission was last found with an address as a contract has it
+  by_address: Map<u64, u64> = Map.new()
+  nonces: Stream
+}
+
+/// Notes that an address has to allow what the contract that runs does.
+fn Host.note_permission(mut h: Host, address: u64, move asked: Asked) fails { Fault } {
+  let .Some(noted) = h.auth.noted else { fail AUTH_FAILED }
+  let only_first = noted.only_first
+  if noted.by_address.get_view(address) is .Some(i) {
+    if h.auth.permissions[i].tree.is_going() { return h.note_below(i, asked)? }
+    h.point_to(address, .None)
+  }
+  for i in 0..h.auth.permissions.len() {
+    if !(h.vs.order(h.auth.permissions[i].address, address)? is .Equal) { continue }
+    if h.auth.permissions[i].tree.is_going() && !h.auth.permissions[i].tree.is_matched() { return h.note_below(i, asked)? }
+  }
+  let n = h.auth.calls.len()
+  if only_first && n != 1 {
+    if h.vs.b.version >= 24 { for i in 0..n - 1 { if h.auth.calls[i] is .Call { address: caller, .. } && h.vs.order(caller, address)? is .Equal { break } } }
+    fail NOT_ALLOWED
+  }
+  let permission = h.new_permission(address, move asked, n)?
+  h.auth.permissions.push(move permission)
+  h.point_to(address, .Some(h.auth.permissions.len() - 1))
+}
+
+fn Host.point_to(mut h: Host, address: u64, permission: Option<u64>) {
+  let .Some(noted) = h.auth.noted.take() else { return }
+  match permission {
+    .Some(i) => noted.by_address.insert(address, i),
+    .None => { let _ = noted.by_address.remove(address) },
+  }
+  h.auth.noted = .Some(move noted)
+}
+
+fn Host.new_permission(mut h: Host, address: u64, move asked: Asked, n: u64) -> Permission fails { Fault } {
+  let .Some(noted) = h.auth.noted.take() else { fail AUTH_FAILED }
+  let source = noted.source
+  h.auth.noted = .Some(move noted)
+  h.vs.b.pay(COPY, HASH)?
+  let own = h.vs.add_address(.Account(.PublicKeyTypeEd25519(source)))?
+  let matches: Vec<Match> = Vec.filled(n, .None)
+  matches[n - 1] = .Root
+  let tree = Tree { nodes: [Node { asked, below: [], is_used: true }], matches, root_at: .Some(n - 1) }
+  if h.vs.order(own, address)? is .Equal { return Permission { address, tree, signature: VOID, proof: .Source, is_verified: true } }
+  let nonce: i64 = 0
+  if h.auth.noted.take() is .Some(noted) {
+    nonce = noted.nonces.nonce()
+    h.auth.noted = .Some(move noted)
+  }
+  // the rent for the nonce is that of a signature which lasts as long as it can
+  h.use_nonce(address, nonce, h.now.last_ledger()?)?
+  Permission { address, tree, signature: VOID, proof: if h.vs.b.version < 27 { .Plain } else { .Bound }, nonce, is_verified: true }
+}
+
+/// A number that is not negative.
+fn Stream.nonce(mut s: Stream) -> i64 {
+  loop {
+    let x = s.long()
+    if x & 1 == 0 { break (x >> 1).to_i64() }
+  }
+}
+
+/// If a call still runs that the tree has allowed.
+fn Tree.is_going(t: Tree) -> bool { for m in t.matches { if m != .None { break true } } else { false } }
+
+/// Notes a call below those that an address has already allowed.
+fn Host.note_below(mut h: Host, i: u64, move asked: Asked) fails { Fault } {
+  if h.auth.permissions[i].tree.is_matched() { fail .Of(.Auth(.ExistingValue)) }
+  // the network compares what is asked for with what was allowed, which is the same here
+  if h.vs.b.version >= 24 {
+    let wire = h.wire_of_asked(asked)?
+    let same = h.learn_asked(wire)?
+    let _ = h.vs.is_same(asked, same)?
+  }
+  let above: u64 = 0
+  for m in h.auth.permissions[i].tree.matches { if m is .Below(at) { above = at } }
+  let at = h.auth.permissions[i].tree.nodes.len()
+  h.auth.permissions[i].tree.nodes.push(Node { asked, below: [], is_used: true })
+  h.auth.permissions[i].tree.nodes[above].below.push(at)
+  let last = h.auth.permissions[i].tree.matches.len() - 1
+  h.auth.permissions[i].tree.matches[last] = .Below(at)
+}
+
+/// Does about the work that it will take to check the signatures, which are not there yet.
+fn Host.act_as_signers(mut h: Host, shop: Shop) fails { Fault } {
+  for i in 0..h.auth.permissions.len() {
+    if h.auth.permissions[i].proof == .Source { continue }
+    match h.address_of(h.auth.permissions[i].address)? {
+      .Account(.PublicKeyTypeEd25519(key)) => {
+        let public_key = h.vs.copy_bytes(key.to_vec())?
+        let signature = h.vs.copy_bytes(Vec.filled(2 * HASH, 0))?
+        let pairs: Vec<(str, u64)> = [("public_key", public_key), ("signature", signature)]
+        let one = h.new_table(pairs)?
+        h.auth.permissions[i].signature = h.vs.new_list([one])?
+        let depth = h.vs.b.depth
+        // the signature is wrong, but that takes as much work
+        let _ = try { h.authenticate(shop, i)? }
+        h.vs.b.depth = depth
+        h.vs.b.pay(COPY, HASH)?
+      },
+      .Contract(contract) => h.look_at_account(contract)?,
+      _ => { fail .Of(.Object(.InternalError)) },
+    }
+  }
+}
+
+/// Looks at all that is needed to ask a contract for its permission.
+fn Host.look_at_account(mut h: Host, contract: [u8; 32]) fails { Fault } {
+  let key = h.instance_key(contract)?
+  let .Some(at) = h.store.look(mut h.vs.b, key)? else { return }
+  if !(h.store.data(at)?.val is .ContractInstance(_)) { return }
+  let hash = match h.vs.b.pay_instance(h.store.data(at)?)?.executable {
+    .Wasm(hash) => hash,
+    .StellarAsset => return,
+    .ExternalRef(code) => {
+      let name = h.vs.b.tag_key(code)?
+      let .Some(at) = h.store.look(mut h.vs.b, name)? else { return }
+      let .Bytes(bytes) = h.store.data(at)?.val else { return }
+      let from: u64 = 0
+      if bytes.len() != HASH { return }
+      h.vs.b.pay(COPY, HASH)?
+      let hash = stellar.xdr.read_array32(bytes, mut from) catch { _ => fail HOST_FAILED }
+      let _ = h.vs.b.code_key(hash)?
+      // the official host still holds its storage here, and gives up when it wants it once more
+      fail .Of(.Context(.InternalError))
+    },
+  }
+  let code = h.vs.b.code_key(hash)?
+  let _ = h.store.look(mut h.vs.b, code)?
+}
+
+/// The permissions that were found, as they go into a transaction. Nobody has signed them yet.
+fn Host.found_permissions(mut h: Host) -> Vec<stellar.xdr.SorobanAuthorizationEntry> fails { Fault } {
+  let spent = h.vs.b.pause()
+  let list = try {
+    let out: Vec<stellar.xdr.SorobanAuthorizationEntry> = []
+    for i in 0..h.auth.permissions.len() {
+      let root_invocation = h.wire_of_tree(i, 0)?
+      let credentials: stellar.xdr.SorobanCredentials = if h.auth.permissions[i].proof == .Source { .SourceAccount } else {
+        let address = h.address_of(h.auth.permissions[i].address)?
+        .Address(stellar.xdr.SorobanAddressCredentials { address, nonce: h.auth.permissions[i].nonce, signature_expiration_ledger: 0, signature: .Void })
+      }
+      out.push(stellar.xdr.SorobanAuthorizationEntry { credentials, root_invocation })
+    }
+    out
+  }
+  h.vs.b.go_on(spent)
+  list?
+}

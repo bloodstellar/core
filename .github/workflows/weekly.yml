@@ -13,7 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
-      - run: sh host/native/build.sh
       - run: |
           blood build town.main -o out/town --release
           blood build apply_bench.main -o out/apply-bench --release --opt 2
@@ -35,7 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
-      - run: sh host/native/build.sh
       - run: blood build apply_bench.main -o out/apply-bench --release --opt 2
       - run: sh bench/history.sh data/futurenet 602239
       - run: out/apply-bench replay data/futurenet

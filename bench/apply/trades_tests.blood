@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 test "trades give the same as in stellar-core" {
   // what bench/apply/official/trades.cpp prints for these blocks

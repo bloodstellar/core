@@ -53,7 +53,7 @@ say engine "$out/engine.txt" $?
 town() {
   name=$1
   shift
-  out/town "$out/towns/$name" "$@" > "$out/$name-made.txt" 2>&1 && out/apply-bench both replay "$out/towns/$name" > "$out/$name.txt" 2>&1
+  out/town "$out/towns/$name" "$@" > "$out/$name-made.txt" 2>&1 && out/both replay "$out/towns/$name" > "$out/$name.txt" 2>&1
   say "$name" "$out/$name.txt" $?
 }
 n=1
@@ -76,13 +76,13 @@ if [ -n "${DATA:-}" ]; then
   for dir in "$DATA"/calls/[0-9]*; do
     last=$(basename "$dir")
     [ "$(version_of "$last")" = "$version" ] || continue
-    out/apply-bench both calls "$dir" "$last" > "$out/mainnet-$last.txt" 2>&1
+    out/both calls "$dir" "$last" > "$out/mainnet-$last.txt" 2>&1
     say "mainnet $last" "$out/mainnet-$last.txt" $?
   done
   if [ "$form" != quick ]; then
-    [ "$version" != 24 ] || { out/apply-bench both replay "$DATA/testnet" 100000 > "$out/testnet.txt" 2>&1; say testnet "$out/testnet.txt" $?; }
-    [ "$version" != 25 ] || { out/apply-bench both resume "$DATA/testnet" 365119 > "$out/testnet.txt" 2>&1; say testnet "$out/testnet.txt" $?; }
-    [ "$version" != 30 ] || { out/apply-bench both replay "$DATA/futurenet" > "$out/futurenet.txt" 2>&1; say futurenet "$out/futurenet.txt" $?; }
+    [ "$version" != 24 ] || { out/both replay "$DATA/testnet" 100000 > "$out/testnet.txt" 2>&1; say testnet "$out/testnet.txt" $?; }
+    [ "$version" != 25 ] || { out/both resume "$DATA/testnet" 365119 > "$out/testnet.txt" 2>&1; say testnet "$out/testnet.txt" $?; }
+    [ "$version" != 30 ] || { out/both replay "$DATA/futurenet" > "$out/futurenet.txt" 2>&1; say futurenet "$out/futurenet.txt" $?; }
   fi
 fi
 exit $bad

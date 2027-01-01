@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 /// One transaction of a closed ledger, with everything the network recorded
 /// about it.

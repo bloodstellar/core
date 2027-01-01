@@ -1,0 +1,327 @@
+namespace stellar.machine
+
+/// Tries calls with nothing but Blood, to find out what they need.
+pub layer Trials: stellar.apply.Rehearsals {
+  let shops: std.sync.Mutex<Map<u32, Shop>> = std.sync.Mutex.new<Map<u32, Shop>>(Map.new())
+
+  fn rehearse(
+    terms: stellar.apply.Terms,
+    header: stellar.xdr.LedgerHeader,
+    tx: stellar.apply.Tx,
+    scene: stellar.apply.Scene,
+    keys: Vec<stellar.xdr.LedgerKey>,
+    consent: stellar.apply.Consent,
+  ) -> stellar.apply.Attempt {
+    // what the versions before that needed is a good guess by the rules of the newest one
+    let version = if header.ledger_version < stellar.apply.FIRST_REHEARSED { VERSION } else { header.ledger_version }
+    if version > VERSION { return .Broken("only versions up to $VERSION of the protocol are built yet") }
+    shops.with({ mut shops =>
+      if !shops.contains(version) { shops.insert(version, Shop.new(version)) }
+      let _ = shops.modify(version, { mut shop => shop.learn_all(scene.held, keys) })
+      match shops.get_view(version) {
+        .Some(shop) => rehearse(shop, terms, header, tx, scene, keys, consent),
+        .None => .Broken("no place for the contracts"),
+      }
+    })
+  }
+}
+
+// how many contracts stay ready from one call to the next
+const MOST_READY: u64 = 64
+
+fn Shop.learn_all(mut shop: Shop, held: Vec<stellar.apply.Held>, keys: Vec<stellar.xdr.LedgerKey>) {
+  for i in 0..std.num.min(keys.len(), held.len()) {
+    let .ContractCode(key) = keys[i] else { continue }
+    if held[i].entry.is_empty() || shop.ready.contains(stellar.apply.Name { hash: key.hash }) { continue }
+    if (try stellar.xdr.LedgerEntry.decode(held[i].entry)) is .Ok(entry) && entry.data is .ContractCode(code) {
+      if shop.ready.len() >= MOST_READY { shop.ready = Map.new() }
+      shop.learn(code.code)
+    }
+  }
+}
+
+/// Tries a call on its own. `keys` are those of the entries in `scene`, and the shop is for the version by
+/// whose rules it is tried.
+fn rehearse(
+  shop: Shop,
+  terms: stellar.apply.Terms,
+  header: stellar.xdr.LedgerHeader,
+  tx: stellar.apply.Tx,
+  scene: stellar.apply.Scene,
+  keys: Vec<stellar.xdr.LedgerKey>,
+  consent: stellar.apply.Consent,
+) -> stellar.apply.Attempt {
+  let .V1(data) = tx.body.ext else { return .Broken("the call has no resources") }
+  let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Broken("the transaction calls no contract") }
+  let places: Map<Vec<u8>, u64> = Map.new()
+  for i in 0..keys.len() {
+    let wire: Vec<u8> = []
+    stellar.xdr.LedgerKey.write(keys[i], mut wire) catch { e => return .Broken("a key has no wire form: $e") }
+    places.insert(wire, i)
+  }
+  let job = job_of(terms, header, shop.version, data.resources.instructions) catch { e => return .Broken("the prices cannot be read: $e") }
+  let .Some(renewed_until) = job.until(job.archival.min_persistent_ttl) else { return .Failed { error: .Context(.InternalError), seen: [] } }
+  let store = Store { found: .Some(Found { held: scene.held.clone(), places, sequence: job.sequence, renewed_until }), ..Store.new() }
+  let trace = Trace {}
+  let done = job.rehearse(shop, move store, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene, renewed_until, consent, mut trace) catch {
+    Fault.Of(error) => return if trace.missing is .Some(key) { .Missing(key.clone()) } else { .Failed { error, seen: trace.seen } },
+  }
+  .Good(move done)
+}
+
+/// What is known of a call however it ends.
+struct Trace { seen: Vec<Vec<u8>> = [], missing: Option<stellar.xdr.LedgerKey> = .None }
+
+fn Trace.note_missing(mut t: Trace, store: Store) fails { Fault } {
+  let .Some(found) = store.found else { return }
+  let .Some(key) = found.missing else { return }
+  t.missing = .Some(key.clone())
+  fail HOST_FAILED
+}
+
+// the network reserves so much for a signature that it does not know yet
+const LATER_SIGNATURE: u64 = 512
+
+fn Job.rehearse(
+  mut j: Job,
+  shop: Shop,
+  move store: Store,
+  ask: stellar.xdr.HostFunction,
+  auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
+  source: [u8; 32],
+  scene: stellar.apply.Scene,
+  persistent_until: u32,
+  consent: stellar.apply.Consent,
+  mut trace: Trace,
+) -> stellar.apply.Rehearsed fails { Fault } {
+  let wire: Vec<u8> = []
+  stellar.xdr.HostFunction.write(ask, mut wire) catch { _ => fail OVER }
+  j.b.pay(READ, wire.len())?
+  if is_doubtful(wire.len(), j.b.version) && (try { need_function(ask, j.b.version)? }) is .Err(_) { fail BAD_VALUE }
+  j.b.pay(READ, SOURCE_SIZE)?
+  j.b.pay_for(SHA256, 2, SEED_SIZE)?
+  let h = j.host(move store, scene, .Some(persistent_until))
+  h.reports = .Some([])
+  let is_given = consent is .Given
+  if is_given { h.learn_permissions(auth, source)? } else {
+    h.auth.noted = .Some(FoundOut { only_first: consent is .FirstCall, source, nonces: Stream.of_nonces(scene.seed) })
+  }
+  let value = try { h.invoke(shop, ask)? }
+  h.vs.b.depth = 0
+  trace.note_missing(h.store)?
+  if value is .Ok(value) { h.vs.b.write_value(value, MOST_STEPS)? }
+  let permissions = if is_given { auth.clone() } else { h.found_permissions()? }
+  h.take_in_again(permissions, is_given, source)?
+  let footprint = h.store.footprint()
+  // a contract can do away with an entry without looking at it
+  let again = try { h.store.start_again(mut h.vs.b, footprint, j.sequence)? }
+  trace.note_missing(h.store)?
+  let original: Store = again?
+  let (read, restored, back) = h.store.reading(mut h.vs.b, footprint, j.sequence)?
+  let resources = stellar.xdr.SorobanResources { footprint: footprint.clone(), instructions: 0, disk_read_bytes: read, write_bytes: 0 }
+  wire.clear()
+  stellar.xdr.SorobanResources.write(resources, mut wire) catch { _ => fail OVER }
+  if is_doubtful(wire.len(), h.vs.b.version) {
+    for keys in [footprint.read_only, footprint.read_write] { if (try { need_keys(keys, h.vs.b.version)? }) is .Err(_) { fail BAD_VALUE } }
+  }
+  h.vs.b.pay(READ, wire.len())?
+  if value is .Err(.Of(error)) { h.report_end(error) }
+  let said = h.tell_all()?
+  trace.seen = h.all_reports(said)?
+  let value = value?
+  std.mem.swap(mut j.b, mut h.vs.b)
+  let done = j.found_changes(mut h.store, original, resources.footprint, restored, persistent_until)?
+  let events: Vec<Vec<u8>> = []
+  for one in said {
+    if one.is_undone { continue }
+    j.b.write_event(one.event)?
+    let wire: Vec<u8> = []
+    stellar.xdr.ContractEvent.write(one.event, mut wire) catch { _ => fail OVER }
+    events.push(move wire)
+  }
+  j.b.pay_list(LIST, LIST, events.len())?
+  let wire: Vec<u8> = []
+  stellar.xdr.ScVal.write(value, mut wire) catch { _ => fail OVER }
+  resources.instructions = most_u32(j.b.work)
+  resources.write_bytes = done.written
+  stellar.apply.Rehearsed { value: wire, events, seen: trace.seen.clone(), resources, restored: back, auth: permissions, rent: done.rent, changes: done.changes }
+}
+
+/// The numbers for the nonces of permissions, which are apart from those that contracts get.
+fn Stream.of_nonces(seed: [u8; 32]) -> Stream {
+  let s = Stream { key: even_out(seed) }
+  let key: [u8; 32] = [0; 32]
+  let _ = std.slice.copy_from(mut key, s.take(SEED))
+  Stream { key }
+}
+
+/// Pays for reading the permissions once more, this time as they would come with the transaction.
+fn Host.take_in_again(mut h: Host, permissions: Vec<stellar.xdr.SorobanAuthorizationEntry>, is_given: bool, source: [u8; 32]) fails { Fault } {
+  let entries: Vec<stellar.xdr.SorobanAuthorizationEntry> = Vec.with_capacity(permissions.len())
+  for entry in permissions {
+    let entry = entry.clone()
+    if !is_given && entry.credentials is .Address(c) { entry.credentials = .Address(stellar.xdr.SorobanAddressCredentials { signature: .Bytes(Vec.filled(LATER_SIGNATURE, 0)), ..c }) }
+    entries.push(entry)
+  }
+  h.vs.b.pay_list(OUTCOME_LIST, h.vs.b.sizes.permission + OUTCOME, entries.len())?
+  for entry in entries {
+    let wire: Vec<u8> = []
+    stellar.xdr.SorobanAuthorizationEntry.write(entry, mut wire) catch { _ => fail BAD_VALUE }
+    h.vs.b.pay(READ, wire.len())?
+    if is_doubtful(wire.len(), h.vs.b.version) && (try { need_permission(entry, h.vs.b.version)? }) is .Err(_) { fail BAD_VALUE }
+  }
+  if is_given { return }
+  h.auth = Auth {}
+  h.learn_permissions(entries, source)?
+}
+
+/// The keys of all entries that the call has used.
+fn Store.footprint(s: Store) -> stellar.xdr.LedgerFootprint {
+  let (read_only, read_write) = (Vec.new<stellar.xdr.LedgerKey>(), Vec.new<stellar.xdr.LedgerKey>())
+  for i in 0..s.reach.list.len() { if s.writable[i] { read_write.push(s.reach.list[i].clone()) } else { read_only.push(s.reach.list[i].clone()) } }
+  stellar.xdr.LedgerFootprint { read_only, read_write }
+}
+
+/// Pays for what comes before a call when its entries are known.
+fn Store.start_again(mut s: Store, mut b: Budget, footprint: stellar.xdr.LedgerFootprint, sequence: u32) -> Store fails { Fault } {
+  let again = Store { takes_unpaid: true, ..Store.new() }
+  for key in s.reach.list.clone() {
+    let held = s.original(key)?
+    // no ledger has an entry that is too deep, but whoever asks may send one along
+    if key is .ContractCode(_) || !is_doubtful(held.entry.len(), VERSION) { continue }
+    let spent = b.pause()
+    let entry = try { b.read_entry(held.entry)? }
+    b.go_on(spent)
+    if entry is .Err(_) { fail BAD_VALUE }
+  }
+  for key in footprint.read_write { again.allow(mut b, key, .Write)? }
+  for key in footprint.read_only { again.allow(mut b, key, .Read)? }
+  if b.version < 28 {
+    let all: Vec<stellar.apply.Held> = Vec.with_capacity(s.reach.list.len())
+    for i in 0..s.reach.list.len() { all.push(s.original(s.reach.list[i].clone())?) }
+    again.bring_all(mut b, all, sequence)?
+  } else {
+    for key in footprint.read_only { again.bring(mut b, key, s.original(key)?, sequence)? }
+    for key in footprint.read_write { again.bring(mut b, key, s.original(key)?, sequence)? }
+  }
+  again.pay_copy(mut b)?
+  again
+}
+
+/// How many bytes come from the disk, and which entries come back from the archive.
+fn Store.reading(mut s: Store, mut b: Budget, footprint: stellar.xdr.LedgerFootprint, sequence: u32) -> (u32, Names, Vec<u32>) fails { Fault } {
+  let (read, restored, back) = (0u64, Names.new(RESTORED_SIZE), Vec.new<u32>())
+  for key in footprint.read_only { if !lasts(key) { read += s.original(key)?.entry.len() } }
+  let at: u32 = 0
+  for key in footprint.read_write {
+    let held = s.original(key)?
+    if !held.entry.is_empty() {
+      if !lasts(key) { read += held.entry.len() } else if held.live_until < sequence && is_lasting(key) {
+        read += held.entry.len()
+        back.push(at)
+        let _ = restored.put(mut b, key)?
+      }
+    }
+    // version 23 left out the entries that are not there
+    if !held.entry.is_empty() || b.version > 23 { at += 1 }
+  }
+  (most_u32(read), restored, back)
+}
+
+/// All that was said and reported, in the order in which it happened.
+fn Host.all_reports(h: Host, said: Vec<Said>) -> Vec<Vec<u8>> fails { Fault } {
+  let out: Vec<Vec<u8>> = []
+  let .Some(reports) = h.reports else { return out }
+  let next: u64 = 0
+  for i in 0..=said.len() {
+    while next < reports.len() && reports[next].before == i {
+      // once a name in the ledger had a shared address in it, the network wrote down no others
+      if !h.vs.is_naming || !has_shared(reports[next].event.body) { out.push(diagnostic(reports[next].event, reports[next].is_undone)?) }
+      next += 1
+    }
+    if i < said.len() { out.push(diagnostic(said[i].event, said[i].is_undone)?) }
+  }
+  out
+}
+
+fn has_shared(body: stellar.xdr.ContractEventBody) -> bool {
+  let .V0(said) = body
+  for topic in said.topics { if has_shared_in(topic) { return true } }
+  has_shared_in(said.data)
+}
+
+fn has_shared_in(v: stellar.xdr.ScVal) -> bool {
+  match v {
+    .Address(.MuxedAccount(_)) | .Address(.MuxedContract(_)) => return true,
+    .Vec(.Some(items)) => { for item in items { if has_shared_in(item) { return true } } },
+    .Map(.Some(entries)) => { for e in entries { if has_shared_in(e.key) || has_shared_in(e.val) { return true } } },
+    _ => {},
+  }
+  false
+}
+
+fn diagnostic(event: stellar.xdr.ContractEvent, is_undone: bool) -> Vec<u8> fails { Fault } {
+  let wire: Vec<u8> = []
+  stellar.xdr.DiagnosticEvent.write(stellar.xdr.DiagnosticEvent { in_successful_contract_call: !is_undone, event: event.clone() }, mut wire) catch { _ => fail OVER }
+  wire
+}
+
+/// What a call that was tried would do to the ledger.
+struct Effects { changes: Vec<stellar.apply.Change>, rent: i64, written: u32 }
+
+fn Job.found_changes(
+  mut j: Job,
+  mut store: Store,
+  original: Store,
+  footprint: stellar.xdr.LedgerFootprint,
+  restored: Names,
+  persistent_until: u32,
+) -> Effects fails { Fault } {
+  let is_early = j.b.version < 28
+  let keys: Vec<stellar.xdr.LedgerKey> = if is_early { store.names.list.clone() } else { footprint.read_only.clone() }
+  if is_early { j.b.pay(COPY, SPOT_SIZE * keys.len())? } else { for key in footprint.read_write { keys.push(key.clone()) } }
+  let changes: Vec<stellar.apply.Change> = []
+  let leases: Vec<Lease> = []
+  let written: u64 = 0
+  for i in 0..keys.len() {
+    let key = keys[i].clone()
+    let at = i
+    if !is_early {
+      let .Some(place) = store.names.find(mut j.b, key)? else { continue }
+      at = place
+    }
+    j.b.write_key(key)?
+    let keeps = lasts(key)
+    let name = stellar.apply.Name { hash: [0; 32] }
+    if keeps && (!is_early || original.lives.find(mut j.b, key)?.is_none()) { name = j.name_of(key)? }
+    let held = store.original(key)?
+    let lease = Lease.of(key)
+    if !held.entry.is_empty() && (keeps || is_early) {
+      let old = stellar.xdr.LedgerEntry.decode(held.entry) catch { _ => fail HOST_FAILED }
+      if is_early { j.b.write_entry(old)? }
+      // what nobody pays for any more is as good as gone
+      if keeps && held.live_until >= j.sequence {
+        lease.old_size = most_u32(held.entry.len() + j.memory_of_code(old))
+        lease.old_until = held.live_until
+      }
+    }
+    let is_writable = i >= footprint.read_only.len()
+    if is_early {
+      let .Some(place) = store.reach.find(mut j.b, key)? else { fail HOST_FAILED }
+      is_writable = store.writable[place]
+    }
+    if is_writable {
+      let wires: Vec<Vec<u8>> = []
+      j.write_new(mut store, at, key, restored, persistent_until, mut lease, mut wires)?
+      for wire in wires { written += wire.len() }
+      changes.push(stellar.apply.Change { key: key.clone(), after: if store.spots[at].is_some() { .Some(store.entry(at)?.to_owned()) } else { .None } })
+    }
+    let lives: Vec<Vec<u8>> = []
+    if keeps { j.note_life(store, at, is_writable, name, mut lease, mut leases, mut lives)? }
+  }
+  // what only a call has used that failed without ending the whole
+  let spent = j.b.pause()
+  for key in footprint.read_write { if store.names.seek(mut j.b, key)? is .Err(_) { changes.push(stellar.apply.Change { key: key.clone(), after: .None }) } }
+  j.b.go_on(spent)
+  Effects { changes, rent: j.prices.of(leases, j.sequence), written: most_u32(written) }
+}

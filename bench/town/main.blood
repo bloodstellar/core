@@ -13,7 +13,7 @@ fn broken(why: stellar.apply.Error) -> Problem {
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
   let args = std.os.args()
-  try { provide { stellar.host.Native, stellar.host.Hosts, stellar.host.Trials } { run(args)? } } catch {
+  try { provide { stellar.machine.Machine, stellar.machine.Trials } { run(args)? } } catch {
     e => {
       std.sys.Stdio.eprintln(e.text)
       std.sys.Process.exit(1)

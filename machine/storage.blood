@@ -51,11 +51,17 @@ fn Names.put(mut names: Names, mut b: Budget, key: stellar.xdr.LedgerKey) -> (u6
       (at, true)
     },
   }
+  let paid = try { names.pay_new(mut b)? }
+  if paid is .Err(_) && is_new { slip_out(mut names.list, at) }
+  paid?
+  (at, is_new)
+}
+
+fn Names.pay_new(names: Names, mut b: Budget) fails { Fault } {
   let n = names.list.len()
   b.pay_list(LIST, names.size, n)?
   b.pay(COPY, names.size * n)?
   for i in 1..n { if !(b.order_keys(names.list[i - 1], names.list[i])? is .Less) { fail .Of(.Object(.InvalidInput)) } }
-  (at, is_new)
 }
 
 /// An entry that is there. It stays in its wire form until someone looks at it.
@@ -76,12 +82,18 @@ struct Store {
   lives: Names = Names.new(LIFE_SIZE)
   // what has been done since the call began, so that a part of it can be taken back
   changes: Vec<Change> = []
+  // where entries come from that nobody has named before, if the call is only tried
+  found: Option<Found> = .None
+  // if entries may come in that nobody pays for any more
+  takes_unpaid: bool = false
 }
 
 /// How an entry was before something was done with it.
 enum Change {
   Spot { at: u64, was: Option<Spot> }
   Life { at: u64, until: Option<u32> }
+  /// A place that was not there.
+  Place { at: u64 }
 }
 
 fn Store.set(mut s: Store, at: u64, move spot: Option<Spot>) {
@@ -95,6 +107,10 @@ fn Store.undo(mut s: Store, n: u64) {
     match (try s.changes.pop()) {
       .Ok(.Spot { at, was }) => { s.spots[at] = was },
       .Ok(.Life { at, until }) => s.live(at, until),
+      .Ok(.Place { at }) => {
+        slip_out(mut s.names.list, at)
+        slip_out(mut s.spots, at)
+      },
       .Err(_) => return,
     }
   }
@@ -130,8 +146,9 @@ fn Store.bring(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, held: st
   if !held.entry.is_empty() {
     b.pay_items(1, held.entry.len())?
     b.pay(ALLOC, HELD_ENTRY)?
-    if lasts(key) != (held.live_until > 0) || lasts(key) && held.live_until < sequence { fail HOST_FAILED }
-    spot = .Some(Spot { raw: held.entry.clone(), entry: .None, live_until: if lasts(key) { .Some(held.live_until) } else { .None } })
+    let is_unpaid = lasts(key) && held.live_until < sequence
+    if lasts(key) != (held.live_until > 0) || is_unpaid && !s.takes_unpaid { fail HOST_FAILED }
+    if !is_unpaid || is_lasting(key) { spot = .Some(Spot { raw: held.entry.clone(), entry: .None, live_until: if lasts(key) { .Some(held.live_until) } else { .None } }) }
   }
   let (at, is_new) = s.names.put(mut b, key)?
   if is_new { slip_in(mut s.spots, at, move spot) } else { s.spots[at] = move spot }
@@ -152,6 +169,7 @@ fn Store.bring_all(mut s: Store, mut b: Budget, all: Vec<stellar.apply.Held>, se
       b.pay(ALLOC, LIFE)?
       // versions 23 to 27 meant to check this too, but the check was left out of what the network runs
       if b.version < 23 && held.live_until < sequence { fail HOST_FAILED }
+      if s.takes_unpaid && held.live_until < sequence && !is_lasting(key) { continue }
       let _ = s.lives.put(mut b, key)?
     }
     if s.reach.seek(mut b, key)? is .Err(_) { fail HOST_FAILED }
@@ -183,13 +201,13 @@ fn lasts(key: stellar.xdr.LedgerKey) -> bool { key is .ContractData(_) | .Contra
 fn Store.pay_copy(s: Store, mut b: Budget) fails { Fault } { b.pay_list(LIST, SPOT_SIZE, s.names.list.len())? }
 
 /// Where an entry that may be read is, if it is in the ledger at all.
-fn Store.reach_for(s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
-  if s.reach.find(mut b, key)?.is_none() { fail NOT_IN_REACH }
+fn Store.reach_for(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
+  if s.found.is_some() { s.fetch(mut b, key)? } else if s.reach.find(mut b, key)?.is_none() { fail NOT_IN_REACH }
   let .Some(at) = s.names.find(mut b, key)? else { return .None }
   if s.spots[at].is_some() { .Some(at) } else { .None }
 }
 
-fn Store.has(s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> bool fails { Fault } { s.reach_for(mut b, key)?.is_some() }
+fn Store.has(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> bool fails { Fault } { s.reach_for(mut b, key)?.is_some() }
 
 /// Where an entry is, ready to be looked at.
 fn Store.get(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> u64 fails { Fault } {
@@ -276,20 +294,36 @@ fn key_of(mut b: Budget, entry: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerKe
 }
 
 fn Store.put(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, move entry: stellar.xdr.LedgerEntry, live_until: Option<u32>) fails { Fault } {
-  let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
-  if !s.writable[at] { fail NOT_IN_REACH }
+  s.need_to_write(mut b, key)?
   if b.version >= 28 { b.pay(ALLOC, HELD_ENTRY)? }
-  // all that is in reach has its place since the call began
-  let (at, _) = s.names.put(mut b, key)?
+  let at = s.place(mut b, key)?
   s.set(at, .Some(Spot { raw: [], entry: .Some(move entry), live_until }))
 }
 
 /// Takes an entry out of the ledger.
 fn Store.drop(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  s.need_to_write(mut b, key)?
+  let at = s.place(mut b, key)?
+  s.set(at, .None)
+}
+
+fn Store.need_to_write(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
+  if s.found.is_some() {
+    s.renew(mut b, key)?
+    return s.note(mut b, key, .Write)?
+  }
   let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
   if !s.writable[at] { fail NOT_IN_REACH }
-  let (at, _) = s.names.put(mut b, key)?
-  s.set(at, .None)
+}
+
+/// The place of an entry. All that is in reach has one since the call began, unless it is only tried.
+fn Store.place(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> u64 fails { Fault } {
+  let (at, is_new) = s.names.put(mut b, key)?
+  if is_new {
+    slip_in(mut s.spots, at, Option<Spot>.None)
+    s.changes.push(.Place { at })
+  }
+  at
 }
 
 /// Lets an entry last until another ledger.
