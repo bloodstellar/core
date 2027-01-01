@@ -118,9 +118,12 @@ fn Job.rehearse(
   trace.note_missing(h.store)?
   let original: Store = again?
   let (read, restored, back) = h.store.reading(mut h.vs.b, footprint, j.sequence)?
-  let resources = stellar.xdr.SorobanResources { footprint, instructions: 0, disk_read_bytes: read, write_bytes: 0 }
+  let resources = stellar.xdr.SorobanResources { footprint: footprint.clone(), instructions: 0, disk_read_bytes: read, write_bytes: 0 }
   wire.clear()
   stellar.xdr.SorobanResources.write(resources, mut wire) catch { _ => fail OVER }
+  if is_doubtful(wire.len(), h.vs.b.version) {
+    for keys in [footprint.read_only, footprint.read_write] { if (try { need_keys(keys, h.vs.b.version)? }) is .Err(_) { fail BAD_VALUE } }
+  }
   h.vs.b.pay(READ, wire.len())?
   let said = h.tell_all()?
   trace.seen = h.all_reports(said)?
@@ -181,6 +184,15 @@ fn Store.footprint(s: Store) -> stellar.xdr.LedgerFootprint {
 /// Pays for what comes before a call when its entries are known.
 fn Store.start_again(mut s: Store, mut b: Budget, footprint: stellar.xdr.LedgerFootprint, sequence: u32) -> Store fails { Fault } {
   let again = Store { takes_unpaid: true, ..Store.new() }
+  for key in s.reach.list.clone() {
+    let held = s.original(key)?
+    // no ledger has an entry that is too deep, but whoever asks may send one along
+    if key is .ContractCode(_) || !is_doubtful(held.entry.len(), VERSION) { continue }
+    let spent = b.pause()
+    let entry = try { b.read_entry(held.entry)? }
+    b.go_on(spent)
+    if entry is .Err(_) { fail BAD_VALUE }
+  }
   for key in footprint.read_write { again.allow(mut b, key, .Write)? }
   for key in footprint.read_only { again.allow(mut b, key, .Read)? }
   if b.version < 28 {

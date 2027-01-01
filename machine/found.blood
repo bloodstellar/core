@@ -39,7 +39,7 @@ fn Store.fetch(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { 
     let held = s.original(key)?
     let spot: Option<Spot> = .None
     if !held.entry.is_empty() {
-      let live_until: Option<u32> = if lasts(key) { .Some(held.live_until) } else { .None }
+      let live_until: Option<u32> = if held.live_until > 0 { .Some(held.live_until) } else { .None }
       // the network reads an entry only when someone looks at it since version 28
       spot = .Some(if b.version < 28 {
         Spot { raw: [], entry: .Some(stellar.xdr.LedgerEntry.decode(held.entry) catch { _ => fail HOST_FAILED }), live_until }
@@ -57,9 +57,11 @@ fn Store.fetch(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { 
 /// Takes care of an entry that nobody has paid for any more: it is gone, or comes back from the archive.
 fn Store.renew(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
   let .Some(at) = s.names.find(mut b, key)? else { return }
-  let .Some(until) = s.lifetime(at) else { return }
+  let .Some(until) = s.lifetime(at) else {
+    if s.spots[at].is_some() && lasts(key) { fail HOST_FAILED }
+    return
+  }
   let .Some(found) = s.found else { return }
-  if until == 0 { fail HOST_FAILED }
   if until >= found.sequence { return }
   let renewed_until = found.renewed_until
   if !is_lasting(key) {
