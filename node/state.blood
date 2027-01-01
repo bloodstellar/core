@@ -61,7 +61,7 @@ pub fn state_in_store(
     stellar.buckets.Error.Broken(why) => fail Problem { text: "the merges of ledger $seq: $why" },
     stellar.buckets.Error.Wire(why) => fail Problem { text: "the merges of ledger $seq: $why" },
   }
-  let past = Past.of(state)?
+  let past = Past.of(buckets)?
   let ledger = stellar.apply.Ledger.new(network, header)
   past.begin(mut ledger)?
   (ledger, buckets, past)

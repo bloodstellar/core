@@ -4,6 +4,9 @@ namespace replays
 const LITTLE_ROOM: u64 = 64 << 10
 const ROOM: u64 = 64 << 20
 
+// how often a ledger that holds only what it needs begins anew
+const FORGETS: u64 = 150
+
 fn room_for(dir: str) -> u64 { if dir.contains("testnet") { LITTLE_ROOM } else { ROOM } }
 
 /// Builds a network anew from its first ledger, with nothing but the
@@ -122,6 +125,11 @@ fn Replay.close(
 ) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
   let seq = official.ledger_seq
   let order = if set is .Some(txs) { txs.plan(r.network, r.ledger.header)? } else { [] }
+  if r.ledgers % FORGETS == FORGETS - 1 && r.past.take() is .Some(older) {
+    provide { stellar.node.Unpacked(r.open, room_for(r.open)) } {
+      r.past = .Some(stellar.node.renew(mut r.ledger, r.buckets, older) catch { why => fail Problem { text: why.text } })
+    }
+  }
   let ours = if r.past is .Some(past) {
     provide { stellar.node.Unpacked(r.open, room_for(r.open)) } {
       past.close(mut r.ledger, mut r.buckets, official.scp_value, order) catch { why => fail Problem { text: why.text } }

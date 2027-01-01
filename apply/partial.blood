@@ -9,6 +9,16 @@ pub fn Ledger.make_partial(mut l: Ledger, data_size: u64) {
   l.mark_partial(true)
 }
 
+/// A ledger at the same point that knows no entry yet. It takes over the room of the contracts,
+/// so the older one cannot go on.
+pub fn Ledger.emptied(l: Ledger) -> Ledger {
+  let next = Ledger.new(l.network, l.header.clone())
+  next.room = l.room
+  next.repairs = l.repairs.clone()
+  next.watched = l.watched
+  next
+}
+
 priv fn Ledger.mark_partial(mut l: Ledger, partial: bool) {
   l.accounts.partial = partial
   l.lines.partial = partial

@@ -30,21 +30,22 @@ pub struct Lost { pub text: str }
 
 const PIECE: u64 = 1 << 20
 
-/// A bucket in a store, and where in it each entry is.
+/// A bucket, and where in it each entry is.
 pub struct Shelf {
-  pub bucket: [u8; 32]
+  pub bucket: Bucket
   pub index: Index
 }
 
-pub fn Shelf.of(bucket: [u8; 32]) -> Shelf needs { Store } fails { Lost } {
-  let .Some(size) = Store.length(bucket)? else { fail Lost { text: "bucket ${std.enc.hex_32(bucket)} is missing" } }
+pub fn Shelf.of(move bucket: Bucket) -> Shelf needs { Store } fails { Lost } {
+  let size = bucket.size()
+  let name = std.enc.hex_32(bucket.hash)
   let index = Index.sized(size)
   let piece = PIECE
   while index.length < size {
-    let bytes = Store.read(bucket, index.length, std.num.min(piece, size - index.length))?
-    let used = index.feed(bytes) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(bucket)}: $why" } }
+    let bytes = bucket.part(index.length, piece)?
+    let used = index.feed(bytes) catch { why => fail Lost { text: "bucket $name: $why" } }
     if used > 0 { continue }
-    if piece >= size - index.length { fail Lost { text: "bucket ${std.enc.hex_32(bucket)} is cut off" } }
+    if piece >= size - index.length { fail Lost { text: "bucket $name is cut off" } }
     piece *= 2
   }
   Shelf { bucket, index }
@@ -55,8 +56,8 @@ pub fn Shelf.find(s: Shelf, key: [u8]) -> Option<Vec<u8>> needs { Store } fails 
   if !s.index.may_have(key) { return .None }
   let .Some(block) = s.index.block_of(key) else { return .None }
   let (from, to) = s.index.span(block)
-  let bytes = Store.read(s.bucket, from, to - from)?
-  let found = find_in(bytes, key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(s.bucket)}: $why" } }
+  let bytes = s.bucket.part(from, to - from)?
+  let found = find_in(bytes, key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(s.bucket.hash)}: $why" } }
   if found is .Some(body) { .Some(body.to_vec()) } else { .None }
 }
 
@@ -82,7 +83,7 @@ pub fn Shelf.walk(s: Shelf, kind: i32) -> Walk needs { Store } fails { Lost } {
     let (start, _) = s.index.span(block)
     start
   } else { 0 }
-  let w = Walk { bucket: Bucket { bytes: [], hash: s.bucket, meta: Bucket.new().meta, stored: s.index.length }, only: .Some(kind), at, end: s.index.length }
+  let w = Walk { bucket: s.bucket.clone(), only: .Some(kind), at, end: s.index.length }
   w.step()?
   w
 }

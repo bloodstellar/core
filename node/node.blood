@@ -33,6 +33,8 @@ pub struct Node {
   pub confirmed: u32 = 0
   // sorted by their numbers
   ahead: Vec<Heard> = []
+  /// Where the ledger gets what it lacks, if it does not hold the whole state.
+  pub past: Option<Past> = .None
 }
 
 /// Begins with the first ledger of a network.
@@ -47,6 +49,19 @@ pub fn Node.at(network: [u8; 32], checkpoint: u32) -> Node needs { Archive, stel
   let (ledger, buckets) = state_of(network, checkpoint)?
   let hash = hash_of(ledger.header)?
   Node { network, ledger, buckets, hash }
+}
+
+/// The same, with all that is large left in the store.
+pub fn Node.from_store(network: [u8; 32], checkpoint: u32) -> Node needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let (ledger, buckets, past) = state_in_store(network, checkpoint)?
+  let hash = hash_of(ledger.header)?
+  Node { network, ledger, buckets, hash, past: .Some(past) }
+}
+
+/// Forgets every entry that the store has as well, if this node uses one.
+pub fn Node.forget(mut n: Node) needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let .Some(older) = n.past.take() else { return }
+  n.past = .Some(renew(mut n.ledger, n.buckets, older)?)
 }
 
 pub fn Node.sequence(n: Node) -> u32 { n.ledger.header.ledger_seq }
@@ -92,7 +107,11 @@ fn hash_before(heard: Heard) -> Option<[u8; 32]> {
 fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.apply.TxSet>) -> Closed needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let seq = n.sequence() + 1
   let order: Vec<stellar.apply.Tx> = if set is .Some(txs) { txs.plan(n.network, n.ledger.header) catch { e => fail Problem { text: "the transactions of ledger $seq: $e" } } } else { [] }
-  let results = n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
+  let results = if n.past is .Some(past) {
+    past.close(mut n.ledger, mut n.buckets, value, order)?
+  } else {
+    n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
+  }
   n.hash = hash_of(n.ledger.header)?
   Closed { sequence: seq, results }
 }

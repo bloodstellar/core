@@ -12,11 +12,27 @@ pub struct Past {
   archive: Vec<stellar.buckets.Shelf>
 }
 
-pub fn Past.of(state: stellar.archive.HistoryState) -> Past needs { stellar.buckets.Store } fails { Problem } {
-  let past = Past { live: [], archive: [] }
-  for level in state.live { for hash in [level.curr, level.snap] { if hash != [0; 32] { past.live.push(stellar.buckets.Shelf.of(hash) catch { why => fail lost(why) }) } } }
-  for level in state.hot { for hash in [level.curr, level.snap] { if hash != [0; 32] { past.archive.push(stellar.buckets.Shelf.of(hash) catch { why => fail lost(why) }) } } }
-  past
+///
+/// What `older` knows of the same buckets is taken over from there.
+pub fn Past.of(buckets: stellar.buckets.Buckets, move older: Option<Past> = .None) -> Past needs { stellar.buckets.Store } fails { Problem } {
+  let known: Vec<stellar.buckets.Shelf> = []
+  if move older is .Some(past) {
+    known.append_move(move past.live)
+    known.append_move(move past.archive)
+  }
+  Past { live: shelves(buckets.live, mut known)?, archive: shelves(buckets.archive, mut known)? }
+}
+
+fn shelves(list: stellar.buckets.BucketList, mut known: Vec<stellar.buckets.Shelf>) -> Vec<stellar.buckets.Shelf> needs { stellar.buckets.Store } fails { Problem } {
+  let all: Vec<stellar.buckets.Shelf> = []
+  for level in list.levels {
+    for bucket in [level.curr.clone(), level.snap.clone()] {
+      if bucket.is_empty() { continue }
+      let at = known.find_index { shelf => shelf.bucket.hash == bucket.hash } ?? known.len()
+      if known.try_remove(at) is .Some(shelf) { all.push(shelf) } else { all.push(stellar.buckets.Shelf.of(bucket.clone()) catch { why => fail lost(why) }) }
+    }
+  }
+  all
 }
 
 fn lost(why: stellar.buckets.Lost) -> Problem { Problem { text: why.text.clone() } }
@@ -50,6 +66,15 @@ fn newest(shelves: Vec<stellar.buckets.Shelf>, key: [u8]) -> Option<stellar.xdr.
 
 fn entry_of(body: [u8]) -> stellar.xdr.LedgerEntry fails { Problem } {
   stellar.xdr.LedgerEntry.decode(body[4..]) catch { why => fail Problem { text: "an entry of a bucket: $why" } }
+}
+
+/// Makes a ledger forget every entry that the buckets have as well.
+pub fn renew(mut ledger: stellar.apply.Ledger, buckets: stellar.buckets.Buckets, move older: Past) -> Past needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
+  let past = Past.of(buckets, .Some(older))?
+  let next = ledger.emptied()
+  past.begin(mut next)?
+  ledger = next
+  past
 }
 
 /// Gives a new ledger what it has to have from the start, and lets it ask for the rest.
