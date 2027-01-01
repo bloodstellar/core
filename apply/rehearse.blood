@@ -64,7 +64,7 @@ const MOST_TRIES: u64 = 1000
 
 /// Tries the one call of a transaction as if the next ledger had it, which would close at
 /// `close_time`. Of the resources in the transaction only the instructions count.
-pub fn Ledger.rehearse(l: Ledger, tx: Tx, close_time: u64, consent: Consent) -> Attempt needs { Rehearsals } fails { Error } {
+pub fn Ledger.rehearse(mut l: Ledger, tx: Tx, close_time: u64, consent: Consent) -> Attempt needs { Rehearsals } fails { Error } {
   let .Some(terms) = l.terms()? else { return .Broken("a contract before there were any") }
   let header = l.header.clone()
   header.ledger_seq += 1
@@ -90,7 +90,7 @@ fn as_when_done(held: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerEntry {
 }
 
 // adds what is under a key, also if nobody pays for it any more
-fn Ledger.reveal(l: Ledger, terms: Terms, key: stellar.xdr.LedgerKey, mut scene: Scene) fails { stellar.xdr.Error } {
+fn Ledger.reveal(mut l: Ledger, terms: Terms, key: stellar.xdr.LedgerKey, mut scene: Scene) fails { stellar.xdr.Error } {
   let name = piece_name(key)?
   if !is_piece(key) {
     let entry: Vec<u8> = []
@@ -119,7 +119,7 @@ pub enum Upkeep {
 }
 
 /// Tries an operation that does nothing but pay, as if the next ledger had it.
-pub fn Ledger.try_upkeep(l: Ledger, op: stellar.xdr.OperationBody, footprint: stellar.xdr.LedgerFootprint) -> Upkeep fails { Error } {
+pub fn Ledger.try_upkeep(mut l: Ledger, op: stellar.xdr.OperationBody, footprint: stellar.xdr.LedgerFootprint) -> Upkeep fails { Error } {
   let .Some(terms) = l.terms()? else { return .Refused("this network has no contracts") }
   let version = l.version()
   let next = l.header.ledger_seq + 1

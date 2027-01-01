@@ -1,0 +1,114 @@
+namespace stellar.buckets
+
+/// Buckets that are too large to hold in memory, by their hashes.
+pub service Store {
+  /// How many bytes a bucket has, or `.None` if it is not here.
+  fn length(bucket: [u8; 32]) -> Option<u64> fails { Lost }
+  fn read(bucket: [u8; 32], at: u64, length: u64) -> Vec<u8> fails { Lost }
+}
+
+/// A store could not do what it was asked for.
+pub struct Lost { pub text: str }
+
+const PIECE: u64 = 1 << 20
+
+/// A bucket in a store, and where in it each entry is.
+pub struct Shelf {
+  pub bucket: [u8; 32]
+  pub index: Index
+}
+
+pub fn Shelf.of(bucket: [u8; 32]) -> Shelf needs { Store } fails { Lost } {
+  let index = Index {}
+  let .Some(size) = Store.length(bucket)? else { fail Lost { text: "bucket ${std.enc.hex_32(bucket)} is missing" } }
+  let piece = PIECE
+  while index.length < size {
+    let bytes = Store.read(bucket, index.length, std.num.min(piece, size - index.length))?
+    let used = index.feed(bytes) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(bucket)}: $why" } }
+    if used > 0 { continue }
+    if piece >= size - index.length { fail Lost { text: "bucket ${std.enc.hex_32(bucket)} is cut off" } }
+    piece *= 2
+  }
+  Shelf { bucket, index }
+}
+
+/// What the bucket says about the entry with this sort key, as it stands there.
+pub fn Shelf.find(s: Shelf, key: [u8]) -> Option<Vec<u8>> needs { Store } fails { Lost } {
+  let .Some(block) = s.index.block_of(key) else { return .None }
+  let (from, to) = s.index.span(block)
+  let bytes = Store.read(s.bucket, from, to - from)?
+  let found = find_in(bytes, key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(s.bucket)}: $why" } }
+  if found is .Some(body) { .Some(body.to_vec()) } else { .None }
+}
+
+/// Goes through all entries of one kind, in their order.
+pub struct Walk {
+  bucket: [u8; 32]
+  kind: i32
+  at: u64
+  end: u64
+  bytes: Vec<u8> = []
+  from: u64 = 0
+  to: u64 = 0
+  next: u64 = 0
+  /// The sort key of the entry that it is at.
+  pub key: Vec<u8> = []
+  pub done: bool = false
+}
+
+pub fn Shelf.walk(s: Shelf, kind: i32) -> Walk needs { Store } fails { Lost } {
+  let key: Vec<u8> = []
+  stellar.xdr.put_i32(mut key, kind)
+  let at = if s.index.block_of(key) is .Some(block) {
+    let (start, _) = s.index.span(block)
+    start
+  } else { 0 }
+  let w = Walk { bucket: s.bucket, kind, at, end: s.index.length }
+  w.step()?
+  w
+}
+
+/// The entry that it is at, as it stands in the bucket.
+pub fn Walk.body(w: Walk) -> [u8] from { w } { w.bytes[w.from..w.to] }
+
+pub fn Walk.step(mut w: Walk) needs { Store } fails { Lost } {
+  while !w.done {
+    if !w.has_whole() {
+      if !w.refill()? { w.done = true }
+      continue
+    }
+    let length = (stellar.xdr.load_u32(w.bytes, w.next) ^ LAST_PART).to_u64()
+    w.from = w.next + 4
+    w.to = w.from + length
+    w.next = w.to
+    let body = w.bytes[w.from..w.to]
+    let change = stellar.xdr.load_i32(body, 0)
+    if change == META { continue }
+    let kind = stellar.xdr.load_i32(body, if change == GONE { 4 } else { 8 })
+    if kind < w.kind { continue }
+    if kind > w.kind {
+      w.done = true
+      return
+    }
+    sort_key(body, mut w.key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(w.bucket)}: $why" } }
+    return
+  }
+}
+
+priv fn Walk.has_whole(w: Walk) -> bool {
+  let left = w.bytes.len() - w.next
+  left >= 4 && left - 4 >= (stellar.xdr.load_u32(w.bytes, w.next) ^ LAST_PART).to_u64()
+}
+
+priv fn Walk.refill(mut w: Walk) -> bool needs { Store } fails { Lost } {
+  w.bytes.drop_front(w.next)
+  w.next = 0
+  if w.at == w.end {
+    if !w.bytes.is_empty() { fail Lost { text: "bucket ${std.enc.hex_32(w.bucket)} is cut off" } }
+    return false
+  }
+  let more = Store.read(w.bucket, w.at, std.num.min(PIECE, w.end - w.at))?
+  w.at += more.len()
+  w.bytes.push_bytes(more)
+  true
+}

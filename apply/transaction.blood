@@ -524,7 +524,7 @@ pub fn Ledger.inspect(
 }
 
 /// If the operation of a contract cannot even start.
-fn Ledger.unfit(l: Ledger, tx: Tx, terms: Option<Terms>) -> Option<stellar.xdr.InnerTransactionResultResult> {
+fn Ledger.unfit(mut l: Ledger, tx: Tx, terms: Option<Terms>) -> Option<stellar.xdr.InnerTransactionResultResult> {
   if !l.accounts.has(tx.call(0).source) { return .Some(.TxFailed([.OpNoAccount])) }
   if terms is .Some(own) && !tx.fits(own) { return .Some(.TxFailed([malformed(tx.body.operations[0].body)])) }
   .None

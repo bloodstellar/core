@@ -387,7 +387,7 @@ fn Desk.doubts(d: Desk, footprint: stellar.xdr.LedgerFootprint) -> bool fails { 
 /// If a lifetime that a contract may have paid for is one of those that nothing
 /// was recorded about.
 priv fn stellar.apply.Ledger.guessed(
-  l: stellar.apply.Ledger,
+  mut l: stellar.apply.Ledger,
   footprint: stellar.xdr.LedgerFootprint,
 ) -> bool fails { stellar.xdr.Error } {
   for key in footprint.read_write {

@@ -110,7 +110,7 @@ fn call(function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthori
 }
 
 /// Until when an entry is paid for.
-fn Place.lasts(p: Place, key: stellar.xdr.LedgerKey) -> u32 fails { stellar.xdr.Error } {
+fn Place.lasts(mut p: Place, key: stellar.xdr.LedgerKey) -> u32 fails { stellar.xdr.Error } {
   let life = stellar.xdr.LedgerKeyTtl { key_hash: stellar.apply.piece_name(key)?.hash }
   let .Some(entry) = p.l.read(.Ttl(life))? else { return 0 }
   if entry.data is .Ttl(life) { life.live_until_ledger_seq } else { 0 }

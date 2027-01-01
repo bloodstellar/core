@@ -32,6 +32,8 @@ pub fn Ledger.add_claim(
     ext,
   }
   let row = Row { value, modified: l.header.ledger_seq, sponsorable: true, sponsor: .Some(sponsor) }
+  // the name comes from a transaction that is the only one of its kind
+  l.claims.learn_nothing(Name { hash })
   let _ = l.claims.add(Name { hash }, row)
 }
 

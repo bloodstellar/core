@@ -270,7 +270,7 @@ fn Town.about(mut t: Town, needed: u32, more: u64) -> u32 {
 }
 
 /// How many bytes all entries take up that a transaction may look at.
-fn Town.bytes_under(t: Town, footprint: stellar.xdr.LedgerFootprint) -> u32 fails { Problem } {
+fn Town.bytes_under(mut t: Town, footprint: stellar.xdr.LedgerFootprint) -> u32 fails { Problem } {
   let sum: u64 = 0
   try {
     for keys in [footprint.read_only.view_of(), footprint.read_write.view_of()] {
@@ -377,7 +377,7 @@ fn Town.upkeep(mut t: Town, terms: stellar.apply.Terms, body: stellar.xdr.Operat
   }
 }
 
-fn Town.is_unpaid(t: Town, key: stellar.xdr.LedgerKey) -> bool fails { Problem } {
+fn Town.is_unpaid(mut t: Town, key: stellar.xdr.LedgerKey) -> bool fails { Problem } {
   let name = stellar.apply.piece_name(key) catch { why => fail unwritable(why) }
   t.ledger.lasts_until(name) <= t.ledger.header.ledger_seq
 }

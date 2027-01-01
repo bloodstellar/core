@@ -81,8 +81,8 @@ fn Row.entry<V: Record>(row: Row<V>) -> stellar.xdr.LedgerEntry fails { stellar.
   stellar.xdr.LedgerEntry { last_modified_ledger_seq: row.modified, data: Record.data(row.value)?, ext }
 }
 
-fn Table.read<K: std.Eq + std.Hash, V: Record>(
-  t: Table<K, V>,
+fn Table.read<K: std.Eq + std.Hash + std.Clone, V: Record>(
+  mut t: Table<K, V>,
   key: K,
 ) -> Option<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
   let .Some(at) = t.row_of(key) else { return .None }
@@ -106,7 +106,7 @@ fn Table.report<K, V: Record>(
 }
 
 /// Writes down that something is paid for until `until`, before others can see it.
-fn Ledger.report_raise(l: Ledger, name: Name, until: u32, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
+fn Ledger.report_raise(mut l: Ledger, name: Name, until: u32, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
   let held = l.lives.read(name) catch { why => fail unreadable(why) }
   let .Some(old) = held else { return }
   let life = stellar.xdr.TtlEntry { key_hash: name.hash, live_until_ledger_seq: until }
@@ -115,7 +115,7 @@ fn Ledger.report_raise(l: Ledger, name: Name, until: u32, mut out: Vec<stellar.x
 }
 
 /// Remembers something that has just come back, and how long it is paid for.
-fn Ledger.note_return(l: Ledger, name: Name, mut effects: Effects) fails { Error } {
+fn Ledger.note_return(mut l: Ledger, name: Name, mut effects: Effects) fails { Error } {
   if !effects.wanted || l.version() < 23 { return }
   try {
     if l.pieces.read(name)? is .Some(piece) { effects.returned.push(piece) }
@@ -125,7 +125,7 @@ fn Ledger.note_return(l: Ledger, name: Name, mut effects: Effects) fails { Error
 
 /// Tells about what came back as the network does since version 23: first that it is there
 /// again, and then what became of it.
-fn Ledger.report_returns(l: Ledger, returned: Vec<stellar.xdr.LedgerEntry>, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
+fn Ledger.report_returns(mut l: Ledger, returned: Vec<stellar.xdr.LedgerEntry>, mut out: Vec<stellar.xdr.LedgerEntryChange>) fails { Error } {
   if returned.is_empty() { return }
   try {
     let keys = [stellar.state.entry_key_bytes(entry)? for entry in returned]
@@ -324,7 +324,7 @@ pub fn Ledger.archive(mut l: Ledger, entry: stellar.xdr.LedgerEntry) fails { ste
 }
 
 /// If anything is known about a key, be it only that there is nothing.
-pub fn Ledger.knows(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } {
+pub fn Ledger.knows(mut l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } {
   match key {
     .Account(k) => l.accounts.row_of(k.account_id) is .Some(_),
     .Trustline(k) => l.lines.row_of(LineKey { owner: k.account_id, asset: k.asset }) is .Some(_),
@@ -336,7 +336,7 @@ pub fn Ledger.knows(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stell
 }
 
 /// The entry under a key, if there is one.
-pub fn Ledger.read(l: Ledger, key: stellar.xdr.LedgerKey) -> Option<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
+pub fn Ledger.read(mut l: Ledger, key: stellar.xdr.LedgerKey) -> Option<stellar.xdr.LedgerEntry> fails { stellar.xdr.Error } {
   match key {
     .Account(k) => l.accounts.read(k.account_id)?,
     .Trustline(k) => l.lines.read(LineKey { owner: k.account_id, asset: k.asset })?,

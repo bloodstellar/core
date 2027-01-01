@@ -44,9 +44,9 @@ fn Ledger.sweep(
   while true {
     let level = live.levels[search.at.bucket_list_level.to_u64()]
     let done = if search.at.is_curr_bucket {
-      search.go_through(l, level.curr, version)?
+      search.go_through(mut l, level.curr, version)?
     } else {
-      search.go_through(l, level.snap, version)?
+      search.go_through(mut l, level.snap, version)?
     }
     if done { break }
     let next = next_bucket(search.at, first)
@@ -79,7 +79,7 @@ priv fn next_bucket(at: stellar.xdr.EvictionIterator, first: u32) -> stellar.xdr
 /// Searches one bucket, and tells if that is enough for this ledger.
 priv fn Search.go_through(
   mut s: Search,
-  l: Ledger,
+  mut l: Ledger,
   bucket: stellar.buckets.Bucket,
   version: u32,
 ) -> bool fails { Error } {
@@ -93,6 +93,7 @@ priv fn Search.go_through(
       s.at.bucket_file_offset = offset
       if stale_piece(entry, version)? is .Some(form) {
         let name = Name { hash: std.crypto.sha256(form.value.key) }
+        if !l.pieces.knows(name) || !l.archived.knows(name) { l.wanted.insert(name, form.value.key.clone()) }
         if l.is_unpaid(name) && s.names.insert(name) { s.found.push(Left { name, form, then: s.at }) }
       }
       if size >= s.budget {
@@ -119,7 +120,7 @@ priv fn stale_piece(entry: [u8], version: u32) -> Option<Row<Piece>> fails { ste
 }
 
 /// If nobody paid for a piece, and nobody has touched it in this ledger.
-priv fn Ledger.is_unpaid(l: Ledger, name: Name) -> bool {
+priv fn Ledger.is_unpaid(mut l: Ledger, name: Name) -> bool {
   let .Some(at) = l.lives.row_of(name) else { return false }
   l.lives.rows[at].live && !l.lives.is_touched(at) &&
     l.lives.rows[at].value.live_until_ledger_seq < l.header.ledger_seq

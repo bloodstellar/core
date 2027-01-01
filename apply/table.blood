@@ -42,18 +42,51 @@ pub struct Table<K, V> {
   start: u64
   /// How often a key was asked for that this table has never seen.
   pub unknown: u64
+  /// If there may be entries that this table was never told about.
+  pub partial: bool
+  /// The keys of those that were looked up since the last `supplied`.
+  missed: Vec<K>
 }
+
+// stands for a row in the index of a partial table, for an entry that is known not to exist
+const NOWHERE: u64 = std.u64.MAX
 
 pub fn Table.new<K, V>() -> Table<K, V> {
-  Table { index: Map.new(), rows: [], noted: [], log: [], dropped: 0, start: 0, unknown: 0 }
+  Table { index: Map.new(), rows: [], noted: [], log: [], dropped: 0, start: 0, unknown: 0, partial: false, missed: [] }
 }
 
-fn Table.row_of<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> Option<u64> {
+fn Table.row_of<K: std.Eq + std.Hash + std.Clone, V>(mut t: Table<K, V>, key: K) -> Option<u64> {
+  let .Some(slot) = t.index.index_of_opt(key) else {
+    if t.partial { t.missed.push(key.clone()) }
+    return .None
+  }
+  let at = t.index.values_view()[slot]
+  if at == NOWHERE { .None } else { .Some(at) }
+}
+
+/// If the table can say whether there is such an entry.
+pub fn Table.knows<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> bool { !t.partial || t.index.contains(key) }
+
+/// If the table was told about an entry, be it only that there is none.
+fn Table.is_listed<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> bool { t.index.contains(key) }
+
+/// Learns that there is no such entry.
+pub fn Table.learn_nothing<K: std.Eq + std.Hash, V>(mut t: Table<K, V>, move key: K) { if !t.index.contains(key) { t.index.insert(key, NOWHERE) } }
+
+/// If something was looked up that the table was never told about, so that what came of it is
+/// worth nothing.
+pub fn Table.is_lacking<K, V>(t: Table<K, V>) -> bool { !t.missed.is_empty() }
+
+/// The keys that were missed. They are forgotten with this.
+fn Table.take_missed<K: std.Storable, V>(mut t: Table<K, V>) -> Vec<K> { std.mem.replace(mut t.missed, []) }
+
+/// The row of an entry of a table that is never partial.
+fn Table.peek<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> Option<u64> {
   if t.index.index_of_opt(key) is .Some(slot) { .Some(t.index.values_view()[slot]) } else { .None }
 }
 
 /// The row of an entry, to read it.
-pub fn Table.find<K: std.Eq + std.Hash, V>(mut t: Table<K, V>, key: K) -> Option<u64> {
+pub fn Table.find<K: std.Eq + std.Hash + std.Clone, V>(mut t: Table<K, V>, key: K) -> Option<u64> {
   let .Some(at) = t.row_of(key) else {
     t.unknown += 1
     return .None
@@ -62,12 +95,12 @@ pub fn Table.find<K: std.Eq + std.Hash, V>(mut t: Table<K, V>, key: K) -> Option
 }
 
 /// If there is such an entry, for a caller that does not mind if there is not.
-pub fn Table.has<K: std.Eq + std.Hash, V>(t: Table<K, V>, key: K) -> bool {
+pub fn Table.has<K: std.Eq + std.Hash + std.Clone, V>(mut t: Table<K, V>, key: K) -> bool {
   if t.row_of(key) is .Some(at) { t.rows[at].live } else { false }
 }
 
 /// The row of an entry, to change it in ledger `ledger`.
-pub fn Table.open<K: std.Eq + std.Hash, V: std.Clone>(
+pub fn Table.open<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(
   mut t: Table<K, V>,
   key: K,
   ledger: u32,
@@ -93,7 +126,7 @@ fn Table.touch<K, V: std.Clone>(mut t: Table<K, V>, at: u64) {
 pub fn Table.is_touched<K, V>(t: Table<K, V>, at: u64) -> bool { t.noted[at] > t.start }
 
 /// Adds an entry, or brings one back that is gone.
-pub fn Table.add<K: std.Eq + std.Hash, V: std.Clone>(
+pub fn Table.add<K: std.Eq + std.Hash + std.Clone, V: std.Clone>(
   mut t: Table<K, V>,
   move key: K,
   move row: Row<V>,

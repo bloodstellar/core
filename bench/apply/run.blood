@@ -12,7 +12,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Cont
   if args.len() < 2 { fail usage() }
   match args[0] {
     "check" => check(args)?,
-    "replay" | "resume" => replay(args)?,
+    "replay" | "resume" | "part" => replay(args)?,
     "calls" | "wanted" | "codes" => calls(args)?,
     "against" => against(args)?,
     "trades" => work_out(args)?,
@@ -22,7 +22,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Cont
 
 fn usage() -> Problem {
   let text = "usage:"
-  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
+  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "part DIR CHECKPOINT UNPACKED [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
     text.push("\n  apply-bench $form")
   }
   Problem { text }
@@ -35,10 +35,11 @@ fn replay(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Contr
   let name = if args[1].contains("testnet") { TESTNET } else if args[1].contains("futurenet") { FUTURENET } else { named_in(args[1]) ?? MAINNET.clone() }
   let network = std.crypto.sha256(std.bytes.of_str(name))
   let resumes = args[0] == "resume"
-  if resumes && args.len() < 3 { fail usage() }
-  let r = if resumes { Replay.from_state(network, args[1], number(args[2])?)? } else { Replay.new(network)? }
+  let parts = args[0] == "part"
+  if resumes && args.len() < 3 || parts && args.len() < 4 { fail usage() }
+  let r = if parts { Replay.from_past(network, args[1], number(args[2])?, args[3])? } else if resumes { Replay.from_state(network, args[1], number(args[2])?)? } else { Replay.new(network)? }
   if name == MAINNET { r.learn_repairs()? }
-  let end: u64 = if resumes { 3 } else { 2 }
+  let end: u64 = if parts { 4 } else if resumes { 3 } else { 2 }
   let last = if args.len() > end { number(args[end])? } else { std.u32.MAX }
   let problem: Option<str> = try {
     r.run(args[1], last)?

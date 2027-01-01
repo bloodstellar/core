@@ -31,7 +31,7 @@ fn Ledger.setting(
   l: Ledger,
   id: stellar.xdr.ConfigSettingId,
 ) -> view stellar.xdr.ConfigSettingEntry from { l } fails { Error } {
-  let .Some(at) = l.settings.row_of(id.code()) else { fail .Broken("network setting ${id.code()} is missing") }
+  let .Some(at) = l.settings.peek(id.code()) else { fail .Broken("network setting ${id.code()} is missing") }
   l.settings.rows[at].value
 }
 
@@ -241,7 +241,7 @@ pub fn Ledger.load_frozen(mut l: Ledger) fails { Error } {
 /// proposal is something temporary that a contract stores under the hash of the
 /// list.
 fn Ledger.proposal(
-  l: Ledger,
+  mut l: Ledger,
   key: stellar.xdr.ConfigUpgradeSetKey,
 ) -> Option<Vec<stellar.xdr.ConfigSettingEntry>> fails { stellar.xdr.Error } {
   let place: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData {
@@ -250,6 +250,8 @@ fn Ledger.proposal(
     durability: .Temporary,
   })
   let name = piece_name(place)?
+  // no transaction names it
+  if !l.pieces.knows(name) { l.wanted.insert(name, stellar.state.key_bytes(place)?) }
   let .Some(entry) = l.pieces.read(name)? else { return .None }
   if !l.lasts(name) { return .None }
   let .ContractData(held) = entry.data else { return .None }
@@ -431,7 +433,9 @@ fn Ledger.sample_size(mut l: Ledger) fails { Error } {
 /// Counts the size of the state anew because it is counted in another way now,
 /// and forgets what it was before.
 fn Ledger.recount_size(mut l: Ledger) fails { Error } {
-  l.size = l.size_before()?
+  let size = l.size_before()?
+  if l.is_partial() { l.code_size = l.code_size + size - l.size }
+  l.size = size
   if l.version() < 23 { return }
   let .LiveSorobanStateSizeWindow(old) = l.setting(.LiveSorobanStateSizeWindow)? else { fail odd_setting() }
   let sizes = Vec.filled(old.len(), l.size)

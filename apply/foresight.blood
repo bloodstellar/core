@@ -1,0 +1,148 @@
+namespace stellar.apply
+
+// Offers that one order is likely to meet at most. Each further one takes another try.
+const LIKELY_OFFERS: u64 = 24
+
+/// What some transactions will look up that the ledger does not know yet.
+struct Foresight {
+  accounts: Set<stellar.xdr.PublicKey> = Set.new()
+  lines: Set<LineKey> = Set.new()
+  keys: Vec<stellar.xdr.LedgerKey> = []
+}
+
+fn Foresight.account(mut f: Foresight, l: Ledger, id: stellar.xdr.PublicKey) { if !l.accounts.knows(id) { let _ = f.accounts.insert(id) } }
+
+fn Foresight.line(mut f: Foresight, l: Ledger, owner: stellar.xdr.PublicKey, asset: stellar.xdr.Asset) {
+  if asset is .Native { return }
+  f.any_line(l, LineKey { owner, asset: line_asset(asset) })
+}
+
+fn Foresight.any_line(mut f: Foresight, l: Ledger, key: LineKey) { if !l.lines.knows(key) { let _ = f.lines.insert(key) } }
+
+/// Whoever offers `selling` for `buying`, with what they pay from and into.
+fn Foresight.market(mut f: Foresight, l: Ledger, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) {
+  let .Some(slot) = l.books.index_of_opt(Pair { selling, buying }) else { return }
+  let spots = l.spots[l.books.values_view()[slot]]
+  for i in 0..std.num.min(spots.len(), LIKELY_OFFERS) {
+    let seller = l.offers.rows[spots[spots.len() - 1 - i].at].value.seller_id
+    f.account(l, seller)
+    f.line(l, seller, selling)
+    f.line(l, seller, buying)
+  }
+}
+
+fn Foresight.path(mut f: Foresight, l: Ledger, from: stellar.xdr.Asset, path: Vec<stellar.xdr.Asset>, to: stellar.xdr.Asset) {
+  let last = from
+  for asset in path {
+    f.market(l, asset, last)
+    last = asset
+  }
+  f.market(l, to, last)
+}
+
+fn Foresight.operation(mut f: Foresight, mut l: Ledger, source: stellar.xdr.PublicKey, body: stellar.xdr.OperationBody) {
+  f.account(l, source)
+  match body {
+    .CreateAccount(op) => f.account(l, op.destination),
+    .Payment(op) => {
+      let to = account_id(op.destination)
+      f.account(l, to)
+      f.line(l, source, op.asset)
+      f.line(l, to, op.asset)
+    },
+    .PathPaymentStrictReceive(op) => {
+      let to = account_id(op.destination)
+      f.account(l, to)
+      f.line(l, source, op.send_asset)
+      f.line(l, to, op.dest_asset)
+      f.path(l, op.send_asset, op.path, op.dest_asset)
+    },
+    .PathPaymentStrictSend(op) => {
+      let to = account_id(op.destination)
+      f.account(l, to)
+      f.line(l, source, op.send_asset)
+      f.line(l, to, op.dest_asset)
+      f.path(l, op.send_asset, op.path, op.dest_asset)
+    },
+    .ManageSellOffer(op) => f.order(l, source, op.selling, op.buying),
+    .ManageBuyOffer(op) => f.order(l, source, op.selling, op.buying),
+    .CreatePassiveSellOffer(op) => f.order(l, source, op.selling, op.buying),
+    .ChangeTrust(op) => match op.line {
+      .CreditAlphanum4(a) => f.line(l, source, .CreditAlphanum4(a)),
+      .CreditAlphanum12(a) => f.line(l, source, .CreditAlphanum12(a)),
+      .Native | .PoolShare(_) => (),
+    },
+    .SetTrustLineFlags(op) => {
+      f.account(l, op.trustor)
+      f.line(l, op.trustor, op.asset)
+    },
+    .AllowTrust(op) => f.account(l, op.trustor),
+    .AccountMerge(to) => f.account(l, account_id(to)),
+    .ManageData(op) => {
+      let key = DataKey { owner: source, name: op.data_name.clone() }
+      if !l.data.knows(key) { f.keys.push(.Data(stellar.xdr.LedgerKeyData { account_id: source, data_name: op.data_name.clone() })) }
+    },
+    .CreateClaimableBalance(op) => f.line(l, source, op.asset),
+    .ClaimClaimableBalance(op) => f.claim(l, op.balance_id),
+    .ClawbackClaimableBalance(op) => f.claim(l, op.balance_id),
+    .Clawback(op) => f.line(l, account_id(op.from_), op.asset),
+    .BeginSponsoringFutureReserves(op) => f.account(l, op.sponsored_id),
+    .LiquidityPoolDeposit(op) => f.pool(mut l, source, op.liquidity_pool_id),
+    .LiquidityPoolWithdraw(op) => f.pool(mut l, source, op.liquidity_pool_id),
+    _ => (),
+  }
+}
+
+fn Foresight.order(mut f: Foresight, l: Ledger, source: stellar.xdr.PublicKey, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) {
+  f.line(l, source, selling)
+  f.line(l, source, buying)
+  f.market(l, buying, selling)
+}
+
+fn Foresight.claim(mut f: Foresight, l: Ledger, id: stellar.xdr.ClaimableBalanceId) {
+  let .ClaimableBalanceIdTypeV0(hash) = id
+  if !l.claims.knows(Name { hash }) { f.keys.push(.ClaimableBalance(stellar.xdr.LedgerKeyClaimableBalance { balance_id: id })) }
+}
+
+fn Foresight.pool(mut f: Foresight, mut l: Ledger, owner: stellar.xdr.PublicKey, id: [u8; 32]) {
+  f.any_line(l, LineKey { owner, asset: .PoolShare(id) })
+  let .Some(at) = l.pools.find(Name { hash: id }) else { return }
+  let (a, b) = (l.pools.rows[at].value.a, l.pools.rows[at].value.b)
+  f.line(l, owner, a)
+  f.line(l, owner, b)
+}
+
+/// The keys of what is likely to be looked up when these transactions run, and of every piece
+/// that their contracts name, other than what the ledger knows already.
+pub fn Ledger.foresee(mut l: Ledger, order: Vec<Tx>) -> Vec<stellar.xdr.LedgerKey> fails { Error } {
+  let f = Foresight {}
+  l.wanted.clear()
+  let pieces: Set<Name> = Set.new()
+  for tx in order {
+    f.account(l, tx.source())
+    f.account(l, tx.payer())
+    for i in 0..tx.body.operations.len() { f.operation(mut l, tx.call(i).source, tx.body.operations[i].body) }
+    let .V1(data) = tx.body.ext else { continue }
+    for key in data.resources.footprint.read_only { l.foresee_held(key, mut f, mut pieces)? }
+    for key in data.resources.footprint.read_write { l.foresee_held(key, mut f, mut pieces)? }
+  }
+  let keys = f.keys
+  for id in f.accounts.items_view() { keys.push(.Account(stellar.xdr.LedgerKeyAccount { account_id: id })) }
+  for key in f.lines.items_view() { keys.push(.Trustline(stellar.xdr.LedgerKeyTrustLine { account_id: key.owner, asset: key.asset })) }
+  keys
+}
+
+priv fn Ledger.foresee_held(mut l: Ledger, key: stellar.xdr.LedgerKey, mut f: Foresight, mut pieces: Set<Name>) fails { Error } {
+  match key {
+    .Account(k) => f.account(l, k.account_id),
+    .Trustline(k) => f.any_line(l, LineKey { owner: k.account_id, asset: k.asset }),
+    .ContractData(_) | .ContractCode(_) => try {
+      let name = piece_name(key)?
+      if l.pieces.knows(name) && l.lives.knows(name) && l.archived.knows(name) || !pieces.insert(name) { return }
+      l.wanted.insert(name, stellar.state.key_bytes(key)?)
+      f.keys.push(key.clone())
+      f.keys.push(.Ttl(stellar.xdr.LedgerKeyTtl { key_hash: name.hash }))
+    } catch { why => fail unreadable(why) },
+    _ => (),
+  }
+}

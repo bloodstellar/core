@@ -12,6 +12,9 @@ struct Replay {
   counts: Map<str, u64>
   /// What someone else wrote down about the same ledgers, if there is anything.
   record: Record = Record {}
+  /// If the ledger holds only what it needs, the state that the rest comes from, and its folder.
+  past: Option<stellar.node.Past> = .None
+  open: str = ""
 }
 
 fn Replay.new(network: [u8; 32]) -> Replay needs { stellar.apply.Contracts } fails { Problem } {
@@ -40,6 +43,31 @@ fn Replay.from_state(
 ) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
   let (ledger, buckets) = provide { stellar.node.Folder(dir) } { stellar.node.state_of(network, seq) catch { why => fail Problem { text: why.text } } }
   Replay { network, ledger, buckets, ledgers: 0, transactions: 0, counts: Map.new() }
+}
+
+/// Goes on from such a state too, but leaves most of it in `open`, a folder with its buckets
+/// unpacked.
+fn Replay.from_past(
+  network: [u8; 32],
+  dir: str,
+  seq: u32,
+  open: str,
+) -> Replay needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem } {
+  let r = Replay.from_state(network, dir, seq)?
+  let has = std.sys.Fs.read("$dir/history-${stellar.node.hex(seq)}.json") catch { why => fail Problem { text: "$why" } }
+  let state = stellar.archive.HistoryState.read(has) catch { why => fail Problem { text: "$why" } }
+  provide { stellar.node.Unpacked(open) } {
+    try {
+      let past = stellar.node.Past.of(state)?
+      let ledger = stellar.apply.Ledger.new(network, r.ledger.header.clone())
+      past.begin(mut ledger)?
+      if ledger.size != r.ledger.size { fail stellar.node.Problem { text: "contracts take up ${ledger.size} bytes, and not ${r.ledger.size}" } }
+      r.ledger = ledger
+      r.past = .Some(past)
+    } catch { why => fail Problem { text: why.text } }
+  }
+  r.open = open.clone()
+  r
 }
 
 /// Goes on for as long as there are files in `dir`, or until `last` has closed.
@@ -76,7 +104,7 @@ fn Replay.checkpoint(
   mut r: Replay,
   files: Files,
   last: u32,
-) -> bool needs { stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
+) -> bool needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
   let at: u64 = 0
   let set_at: u64 = 0
   while at < files.headers.len() {
@@ -96,11 +124,17 @@ fn Replay.close(
   official: stellar.xdr.LedgerHeader,
   set: Option<stellar.apply.TxSet>,
   results: [u8],
-) needs { stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
+) needs { std.sys.Fs, stellar.apply.Contracts } fails { Problem, stellar.xdr.Error } {
   let seq = official.ledger_seq
   let order = if set is .Some(txs) { txs.plan(r.network, r.ledger.header)? } else { [] }
-  let ours = r.ledger.close(mut r.buckets, official.scp_value.clone(), order) catch {
-    stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" },
+  let ours = if r.past is .Some(past) {
+    provide { stellar.node.Unpacked(r.open) } {
+      past.close(mut r.ledger, mut r.buckets, official.scp_value, order) catch { why => fail Problem { text: why.text } }
+    }
+  } else {
+    r.ledger.close(mut r.buckets, official.scp_value.clone(), order) catch {
+      stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" },
+    }
   }
   r.transactions += order.len()
   for i in 0..order.len() {
