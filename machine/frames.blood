@@ -45,7 +45,11 @@ fn Host.leave_frame(mut h: Host, shop: Shop, mark: Mark, end: Result<u64, Fault>
   let result = try { h.keep_work(end?)? }
   let caller = (try h.callers.pop()).ok() ?? Frame {}
   let frame = std.mem.replace(mut h.frame, move caller)
-  if h.callers.is_empty() && h.auth.noted.is_some() { h.act_as_signers(shop)? }
+  if h.callers.is_empty() && h.auth.noted.is_some() {
+    // what failed may have left off deep inside of something
+    h.vs.b.depth = 0
+    h.act_as_signers(shop)?
+  }
   if result is .Err(_) {
     h.store.undo(mark.changes)
     for i in mark.events..h.events.len() { h.events[i].is_undone = true }

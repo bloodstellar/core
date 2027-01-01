@@ -129,7 +129,7 @@ fn Host.look_at_account(mut h: Host, contract: [u8; 32]) fails { Fault } {
       let from: u64 = 0
       if bytes.len() != HASH { return }
       h.vs.b.pay(COPY, HASH)?
-      let hash = stellar.xdr.read_array32(bytes, mut from) catch { _ => return }
+      let hash = stellar.xdr.read_array32(bytes, mut from) catch { _ => fail HOST_FAILED }
       let _ = h.vs.b.code_key(hash)?
       // the official host still holds its storage here, and gives up when it wants it once more
       fail .Of(.Context(.InternalError))

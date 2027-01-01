@@ -81,25 +81,25 @@ fn other_attempt(ours: stellar.apply.Attempt, theirs: stellar.apply.Attempt, tel
 
 fn key_text(v: stellar.xdr.LedgerKey) -> str {
   let wire: Vec<u8> = []
-  stellar.xdr.LedgerKey.write(v, mut wire) catch { _ => return "no wire form" }
+  stellar.xdr.LedgerKey.write(v, mut wire) catch { e => return "no wire form: $e" }
   hex(wire)
 }
 
 fn entry_text(v: stellar.xdr.LedgerEntry) -> str {
   let wire: Vec<u8> = []
-  stellar.xdr.LedgerEntry.write(v, mut wire) catch { _ => return "no wire form" }
+  stellar.xdr.LedgerEntry.write(v, mut wire) catch { e => return "no wire form: $e" }
   hex(wire)
 }
 
 fn footprint_text(v: stellar.xdr.LedgerFootprint) -> str {
   let wire: Vec<u8> = []
-  stellar.xdr.LedgerFootprint.write(v, mut wire) catch { _ => return "no wire form" }
+  stellar.xdr.LedgerFootprint.write(v, mut wire) catch { e => return "no wire form: $e" }
   hex(wire)
 }
 
 fn permission_text(v: stellar.xdr.SorobanAuthorizationEntry) -> str {
   let wire: Vec<u8> = []
-  stellar.xdr.SorobanAuthorizationEntry.write(v, mut wire) catch { _ => return "no wire form" }
+  stellar.xdr.SorobanAuthorizationEntry.write(v, mut wire) catch { e => return "no wire form: $e" }
   hex(wire)
 }
 
@@ -125,8 +125,8 @@ fn common_reports(seen: Vec<Vec<u8>>) -> Vec<str> {
   let out: Vec<str> = []
   for wire in seen {
     let event = stellar.xdr.DiagnosticEvent.decode(wire) catch {
-      _ => {
-        out.push("unreadable")
+      e => {
+        out.push("unreadable: $e")
         continue
       },
     }
