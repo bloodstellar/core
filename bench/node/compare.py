@@ -141,4 +141,5 @@ def main():
   print("entries:", dict(tally))
 
 
-main()
+if __name__ == "__main__":
+  main()

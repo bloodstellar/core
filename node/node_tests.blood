@@ -26,9 +26,9 @@ fn heard() -> Vec<Heard> needs { Archive } fails { Problem, stellar.xdr.Error } 
 test "a node catches up with an archive" {
   provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let n = Node.first(network())?
-    assert n.catch_up()? == 62 && n.sequence() == 63
-    assert n.catch_up()? == 64 && n.sequence() == 127
-    assert n.catch_up()? == 0 && n.sequence() == 127
+    assert n.catch_up()?.len() == 62 && n.sequence() == 63
+    assert n.catch_up()?.len() == 64 && n.sequence() == 127
+    assert n.catch_up()?.len() == 0 && n.sequence() == 127
   }
 }
 
@@ -65,7 +65,7 @@ test "a node goes on with what it heard once the archive has the ledgers before"
     let n = Node.first(network())?
     for ledger in heard()? { n.hear(ledger.clone()) }
     assert n.is_behind()
-    assert n.catch_up()? == 62 && !n.is_behind()
+    assert n.catch_up()?.len() == 62 && !n.is_behind()
     while n.advance()? is .Some(_) {}
     assert n.sequence() == 127
   }
@@ -96,4 +96,39 @@ test "a node stops when the network has another ledger" {
 test "only names of an archive have a path there" {
   assert path_of("ledger-0009abff.xdr.gz") == .Some("ledger/00/09/ab/ledger-0009abff.xdr.gz")
   for name in ["", "ledger", "ledger-", "ledger-00", "a-b-c"] { assert path_of(name) is .None }
+}
+
+test "a node that is told to watch gives the whole record of each ledger" {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
+    let n = Node.first(network())?
+    let quiet = n.catch_up()?
+    assert quiet.all { closed => closed.record is .None }
+    n.watch()
+    let before = n.hash
+    for closed in n.catch_up()? {
+      let (header, set, count) = match stellar.xdr.LedgerCloseMeta.decode(closed.record ?? [])? {
+        .V0(m) => {
+          let wire: Vec<u8> = m.tx_set.previous_ledger_hash.to_vec()
+          for tx in m.tx_set.txs { stellar.xdr.TransactionEnvelope.write(tx, mut wire)? }
+          (m.ledger_header, wire, m.tx_processing.len())
+        },
+        .V1(m) => {
+          let wire: Vec<u8> = []
+          stellar.xdr.GeneralizedTransactionSet.write(m.tx_set, mut wire)?
+          (m.ledger_header, wire, m.tx_processing.len())
+        },
+        .V2(m) => {
+          let wire: Vec<u8> = []
+          stellar.xdr.GeneralizedTransactionSet.write(m.tx_set, mut wire)?
+          (m.ledger_header, wire, m.tx_processing.len())
+        },
+      }
+      assert header.hash == closed.header.hash && header.header.ledger_seq == closed.sequence
+      assert header.header.previous_ledger_hash == before
+      // also for ledgers of which the archive has no set, as they are empty
+      assert std.crypto.sha256(set) == header.header.scp_value.tx_set_hash
+      assert count == closed.results.len()
+      before = header.hash
+    }
+  }
 }

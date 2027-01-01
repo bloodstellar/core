@@ -65,3 +65,19 @@ test "what is asked for on top is what the official server asks for" {
   assert more(91_406, MORE_WORK, LEAST_MORE_WORK) == 141_406
   assert more(9_134_954, MORE_WORK, LEAST_MORE_WORK) == 9_500_352
 }
+
+fn asked(s: Shelf, question: str) -> str fails { Refused } { "{${s.pages(std.json.Value.parse(question) ?? .Null)?}}" }
+
+test "ledgers are told page by page" {
+  let s = Shelf { first: 10, texts: ["", "", ""], kept: [Kept { hash: "a", time: 1 }, Kept { hash: "b", time: 2, record: [1, 2, 3] }, Kept { hash: "c", time: 3 }] }
+  let two = asked(s, "{\"startLedger\":10,\"pagination\":{\"limit\":2}}")?
+  assert field(two, ["ledgers"]).len() == 2 && field(two, ["cursor"]).as_str() == .Some("11")
+  assert field((field(two, ["ledgers"]).at(1) ?? .Null).encode(), ["metadataXdr"]).as_str() == .Some("AQID")
+  let rest = asked(s, "{\"pagination\":{\"cursor\":\"11\"}}")?
+  assert field(rest, ["ledgers"]).len() == 1 && field(rest, ["cursor"]).as_str() == .Some("12")
+  let none = asked(s, "{\"pagination\":{\"cursor\":\"12\"}}")?
+  assert field(none, ["ledgers"]).len() == 0 && field(none, ["cursor"]).as_str() == .Some("12")
+  for question in ["{}", "{\"startLedger\":9}", "{\"startLedger\":13}", "{\"pagination\":{\"cursor\":\"13\"}}", "{\"startLedger\":10,\"pagination\":{\"cursor\":\"10\"}}", "{\"startLedger\":10,\"pagination\":{\"limit\":0}}"] {
+    assert (try { asked(s, question)? }) is .Err(_)
+  }
+}

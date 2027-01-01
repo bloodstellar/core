@@ -86,6 +86,8 @@ struct Store {
   found: Option<Found> = .None
   // if entries may come in that nobody pays for any more
   takes_unpaid: bool = false
+  // what was asked for last that the call may not use, for those who look for a mistake
+  outside: Option<stellar.xdr.LedgerKey> = .None
 }
 
 /// How an entry was before something was done with it.
@@ -202,7 +204,7 @@ fn Store.pay_copy(s: Store, mut b: Budget) fails { Fault } { b.pay_list(LIST, SP
 
 /// Where an entry that may be read is, if it is in the ledger at all.
 fn Store.reach_for(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option<u64> fails { Fault } {
-  if s.found.is_some() { s.fetch(mut b, key)? } else if s.reach.find(mut b, key)?.is_none() { fail NOT_IN_REACH }
+  if s.found.is_some() { s.fetch(mut b, key)? } else if s.reach.find(mut b, key)?.is_none() { fail s.out_of_reach(key) }
   let .Some(at) = s.names.find(mut b, key)? else { return .None }
   if s.spots[at].is_some() { .Some(at) } else { .None }
 }
@@ -312,8 +314,13 @@ fn Store.need_to_write(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) 
     s.renew(mut b, key)?
     return s.note(mut b, key, .Write)?
   }
-  let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
-  if !s.writable[at] { fail NOT_IN_REACH }
+  let .Some(at) = s.reach.find(mut b, key)? else { fail s.out_of_reach(key) }
+  if !s.writable[at] { fail s.out_of_reach(key) }
+}
+
+fn Store.out_of_reach(mut s: Store, key: stellar.xdr.LedgerKey) -> Fault {
+  s.outside = .Some(key.clone())
+  NOT_IN_REACH
 }
 
 /// The place of an entry. All that is in reach has one since the call began, unless it is only tried.

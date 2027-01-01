@@ -16,6 +16,7 @@ pub fn Ledger.emptied(l: Ledger) -> Ledger {
   next.room = l.room
   next.repairs = l.repairs.clone()
   next.watched = l.watched
+  next.traced = l.traced
   next
 }
 

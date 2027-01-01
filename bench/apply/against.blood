@@ -151,41 +151,49 @@ fn Replay.compare(
   let record = r.ledger.record(set ?? core.set.clone(), order, results) catch {
     stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq has no record: $why" },
   }
-  let ours = closed(record)
-  r.record.weigh("$seq", "form", [ours.form.clone()], [core.form.clone()])
-  r.record.weigh("$seq", "header", [header_text(ours.header)?], [header_text(core.header)?])
-  r.record.weigh("$seq", "set of transactions", [set_text(ours.set)?], [set_text(core.set)?])
-  r.record.weigh("$seq", "size of the contracts", ["${ours.size}"], ["${core.size}"])
-  r.record.weigh("$seq", "price of a kilobyte", [price_text(ours.price)], [price_text(core.price)])
-  r.record.weigh("$seq", "what was put away", key_texts(ours.evicted)?, key_texts(core.evicted)?)
-  r.record.weigh("$seq", "upgrades", upgrade_texts(ours.upgrades)?, upgrade_texts(core.upgrades)?)
+  r.record.compare(closed(record), core)?
+  if !r.record.counted { return }
+  for i in 0..order.len() {
+    if !order[i].runs_contract() { continue }
+    let done = r.ledger.effects[i]
+    r.record.weigh("$seq ${std.enc.hex_32(order[i].hash)}", "work of a call", ["${done.instructions} ${done.memory}"], [work(core.applied[i].meta)])
+  }
+}
+
+/// Compares two records of the same ledger.
+fn Record.compare(mut r: Record, ours: Closed, core: Closed) fails { Problem, stellar.xdr.Error } {
+  let seq = core.header.ledger_seq
+  r.weigh("$seq", "form", [ours.form.clone()], [core.form.clone()])
+  r.weigh("$seq", "header", [header_text(ours.header)?], [header_text(core.header)?])
+  r.weigh("$seq", "set of transactions", [set_text(ours.set)?], [set_text(core.set)?])
+  r.weigh("$seq", "size of the contracts", ["${ours.size}"], ["${core.size}"])
+  r.weigh("$seq", "price of a kilobyte", [price_text(ours.price)], [price_text(core.price)])
+  r.weigh("$seq", "what was put away", key_texts(ours.evicted)?, key_texts(core.evicted)?)
+  r.weigh("$seq", "upgrades", upgrade_texts(ours.upgrades)?, upgrade_texts(core.upgrades)?)
   if ours.applied.len() != core.applied.len() {
     fail Problem { text: "core ran ${core.applied.len()} transactions in ledger $seq and not ${ours.applied.len()}" }
   }
-  for i in 0..order.len() {
+  for i in 0..ours.applied.len() {
     let one = ours.applied[i]
     let other = core.applied[i]
     let place = "$seq ${std.enc.hex_32(one.hash)}"
     if one.hash != other.hash { fail Problem { text: "core did not run $place next" } }
     let (a, b) = (effects(one.meta), effects(other.meta))
-    r.record.weigh(place, "form of a transaction", [form(one.meta)], [form(other.meta)])
-    r.record.weigh(place, "result", [base64(result_bytes(one.result)?)], [base64(result_bytes(other.result)?)])
-    r.record.weigh(place, "fee", texts(one.fees)?, texts(other.fees)?)
-    r.record.weigh(place, "before the operations", texts(a.before)?, texts(b.before)?)
-    r.record.weigh(place, "number of operations", ["${a.operations.len()}"], ["${b.operations.len()}"])
+    r.weigh(place, "form of a transaction", [form(one.meta)], [form(other.meta)])
+    r.weigh(place, "result", [base64(result_bytes(one.result)?)], [base64(result_bytes(other.result)?)])
+    r.weigh(place, "fee", texts(one.fees)?, texts(other.fees)?)
+    r.weigh(place, "before the operations", texts(a.before)?, texts(b.before)?)
+    r.weigh(place, "number of operations", ["${a.operations.len()}"], ["${b.operations.len()}"])
     for n in 0..std.num.min(a.operations.len(), b.operations.len()) {
-      r.record.weigh(place, "operation", texts(a.operations[n])?, texts(b.operations[n])?)
+      r.weigh(place, "operation", texts(a.operations[n])?, texts(b.operations[n])?)
     }
-    r.record.weigh(place, "after the operations", texts(a.after)?, texts(b.after)?)
-    r.record.weigh(place, "refund", texts(one.refunds)?, texts(other.refunds)?)
-    r.record.weigh(place, "fee as events", fee_events(one.meta), fee_events(other.meta))
-    let is_call = order[i].runs_contract()
-    r.record.weigh(place, if is_call { "events of a call" } else { "events of payments" }, events(one.meta), events(other.meta))
+    r.weigh(place, "after the operations", texts(a.after)?, texts(b.after)?)
+    r.weigh(place, "refund", texts(one.refunds)?, texts(other.refunds)?)
+    r.weigh(place, "fee as events", fee_events(one.meta), fee_events(other.meta))
+    let is_call = form(other.meta).ends_with("of a call")
+    r.weigh(place, if is_call { "events of a call" } else { "events of payments" }, events(one.meta), events(other.meta))
     if !is_call { continue }
-    r.record.weigh(place, "answer of a call", answer(one.meta)?, answer(other.meta)?)
-    if !r.record.counted { continue }
-    let done = r.ledger.effects[i]
-    r.record.weigh(place, "work of a call", ["${done.instructions} ${done.memory}"], [work(other.meta)])
+    r.weigh(place, "answer of a call", answer(one.meta)?, answer(other.meta)?)
   }
 }
 

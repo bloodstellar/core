@@ -266,6 +266,12 @@ fn diagnostic(event: stellar.xdr.ContractEvent, is_undone: bool) -> Vec<u8> fail
   wire
 }
 
+/// How the network tells in the end that a call has failed.
+fn told_end(error: stellar.xdr.ScError) -> Vec<u8> fails { Fault } {
+  let topics: Vec<stellar.xdr.ScVal> = [.Symbol(std.bytes.of_str("host_fn_failed")), .SError(error)]
+  diagnostic(stellar.xdr.ContractEvent { ext: .V0, contract_id: .None, type_: .Diagnostic, body: .V0(stellar.xdr.ContractEventV0 { topics, data: .Void }) }, true)?
+}
+
 /// What a call that was tried would do to the ledger.
 struct Effects { changes: Vec<stellar.apply.Change>, rent: i64, written: u32 }
 

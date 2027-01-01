@@ -6,6 +6,14 @@ pub enum TxSet {
   General(stellar.xdr.GeneralizedTransactionSet)
 }
 
+/// What the validators agreed on if nobody has a set: that there are no transactions in the ledger
+/// after the one with the hash `before`, which ran by `version`.
+pub fn TxSet.nothing(version: u32, before: [u8; 32]) -> TxSet {
+  if version < CONTRACTS { return .Old(stellar.xdr.TransactionSet { previous_ledger_hash: before, txs: [] }) }
+  let contracts: stellar.xdr.TransactionPhase = if version < TWO_LISTS { .V0([]) } else { .V1(stellar.xdr.ParallelTxsComponent { base_fee: .None, execution_stages: [] }) }
+  .General(.V1(stellar.xdr.TransactionSetV1 { previous_ledger_hash: before, phases: [.V0([]), contracts] }))
+}
+
 /// The transactions in the order in which they run in the ledger after `header`.
 pub fn TxSet.plan(set: TxSet, network: [u8; 32], header: stellar.xdr.LedgerHeader) -> Vec<Tx> fails { stellar.xdr.Error } {
   match set {
@@ -98,11 +106,12 @@ priv fn Ledger.told(
     .Some(stellar.xdr.ScVal.decode(bytes) catch { why => fail unreadable(why) })
   } else { .None }
   let events = [stellar.xdr.ContractEvent.decode(event) catch { why => fail unreadable(why) } for event in e.events]
+  let seen = [stellar.xdr.DiagnosticEvent.decode(one) catch { why => fail unreadable(why) } for one in e.seen]
   let ext: Option<stellar.xdr.SorobanTransactionMetaExt> = if e.charged is .Some(charged) { .Some(.V1(charged)) } else { .None }
   if l.began < TWO_LISTS {
     let about: Option<stellar.xdr.SorobanTransactionMeta> = if ext is .Some(prices) {
       // a value has to be there in this form, and the first of all values is that of no answer
-      .Some(stellar.xdr.SorobanTransactionMeta { ext: prices, events, return_value: value ?? .Bool(false), diagnostic_events: [] })
+      .Some(stellar.xdr.SorobanTransactionMeta { ext: prices, events, return_value: value ?? .Bool(false), diagnostic_events: seen })
     } else { .None }
     return .V3(stellar.xdr.TransactionMetaV3 {
       ext: .V0,
@@ -128,7 +137,7 @@ priv fn Ledger.told(
     tx_changes_after: e.after.clone(),
     soroban_meta: if ext is .Some(prices) { .Some(stellar.xdr.SorobanTransactionMetaV2 { ext: prices, return_value: value }) } else { .None },
     events: l.fees_told(tx, e.paid, e.paid - result.fee_charged)?,
-    diagnostic_events: [],
+    diagnostic_events: seen,
   })
 }
 

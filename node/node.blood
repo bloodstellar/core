@@ -15,9 +15,14 @@ pub struct Heard {
 /// A ledger that was closed here.
 pub struct Closed {
   pub sequence: u32
+  /// With its hash.
+  pub header: stellar.xdr.LedgerHeaderHistoryEntry
   /// In the order in which they ran, as are their results.
   pub transactions: Vec<stellar.apply.Tx>
   pub results: Vec<stellar.xdr.TransactionResultPair>
+  /// All that the ledger did, if the node was told to `watch`: a `stellar.xdr.LedgerCloseMeta` in its
+  /// wire form, which takes much less memory.
+  pub record: Option<Vec<u8>>
 }
 
 /// Keeps the whole state of a network, and closes one ledger after another by itself.
@@ -82,6 +87,12 @@ fn add_names(list: stellar.buckets.BucketList, mut names: Vec<[u8; 32]>) {
   }
 }
 
+/// From now on writes down everything that each ledger does, with what contracts report on the way.
+pub fn Node.watch(mut n: Node) {
+  n.ledger.watched = true
+  n.ledger.traced = true
+}
+
 pub fn Node.sequence(n: Node) -> u32 { n.ledger.header.ledger_seq }
 
 /// Remembers a ledger until its turn comes.
@@ -124,6 +135,7 @@ fn hash_before(heard: Heard) -> Option<[u8; 32]> {
 
 fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.apply.TxSet>) -> Closed needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let seq = n.sequence() + 1
+  let (version, before) = (n.ledger.header.ledger_version, n.hash)
   let order: Vec<stellar.apply.Tx> = if set is .Some(txs) { txs.plan(n.network, n.ledger.header) catch { e => fail Problem { text: "the transactions of ledger $seq: $e" } } } else { [] }
   let results = if n.past is .Some(past) {
     past.close(mut n.ledger, mut n.buckets, value, order)?
@@ -131,18 +143,29 @@ fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.
     n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
   }
   n.hash = hash_of(n.ledger.header)?
-  Closed { sequence: seq, transactions: order, results }
+  let record: Option<Vec<u8>> = .None
+  if n.ledger.watched {
+    let wire: Vec<u8> = []
+    try {
+      stellar.xdr.LedgerCloseMeta.write(n.ledger.record(set ?? stellar.apply.TxSet.nothing(version, before), order, results)?, mut wire)?
+    } catch {
+      stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq has no record: $why" },
+      _ => fail Problem { text: "the record of ledger $seq has no wire form" },
+    }
+    record = .Some(move wire)
+  }
+  Closed { sequence: seq, header: stellar.xdr.LedgerHeaderHistoryEntry { hash: n.hash, header: n.ledger.header.clone(), ext: .V0 }, transactions: order, results, record }
 }
 
 /// Closes the ledgers up to the next checkpoint with what the archive has of them, and compares
-/// each with the one there. Gives how many it closed, which is none if the archive is not as far.
-pub fn Node.catch_up(mut n: Node) -> u32 needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+/// each with the one there. Gives what it closed, which is nothing if the archive is not as far.
+pub fn Node.catch_up(mut n: Node) -> Vec<Closed> needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let end = checkpoint_at(n.sequence() + 1)
   let name = "${hex(end)}.xdr.gz"
-  let .Some(headers) = Archive.fetch("ledger-$name")? else { return 0 }
-  let .Some(sets) = Archive.fetch("transactions-$name")? else { return 0 }
+  let .Some(headers) = Archive.fetch("ledger-$name")? else { return [] }
+  let .Some(sets) = Archive.fetch("transactions-$name")? else { return [] }
   let (headers, sets) = (unpacked(headers, "ledger-$name")?, unpacked(sets, "transactions-$name")?)
-  let count: u32 = 0
+  let all: Vec<Closed> = []
   let at: u64 = 0
   let set_at: u64 = 0
   while at < headers.len() {
@@ -154,13 +177,13 @@ pub fn Node.catch_up(mut n: Node) -> u32 needs { Archive, stellar.apply.Contract
     let seq = official.header.ledger_seq
     if seq <= n.sequence() { continue }
     if seq != n.sequence() + 1 { fail Problem { text: "$name goes on with ledger $seq after ${n.sequence()}" } }
-    let _ = n.close(official.header.scp_value, set)?
+    let closed = n.close(official.header.scp_value, set)?
     if n.hash != official.hash { fail Problem { text: "ledger $seq is ${std.enc.hex_32(n.hash)} here, and ${std.enc.hex_32(official.hash)} in the archive" } }
-    count += 1
+    all.push(move closed)
   }
   let last = n.sequence()
   n.ahead.retain { heard => heard.sequence > last }
-  count
+  all
 }
 
 /// The checkpoint that ledger `seq` belongs to, which is not before it.

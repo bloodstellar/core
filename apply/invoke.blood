@@ -118,13 +118,37 @@ fn Terms.least_charge(terms: Terms, tx: Tx, version: u32) -> stellar.xdr.Soroban
 fn Tx.pay(tx: Tx, terms: Terms, version: u32, rent: i64, bytes: u64, mut effects: Effects) -> i64 fails { Denied } {
   let charge = terms.least_charge(tx, version)
   let most = tx.resource_fee() - charge.total_non_refundable_resource_fee_charged
-  if rent > most { fail .TooPoor }
-  let used = rent.saturating_add(terms.event_fee(bytes))
-  if used > most { fail .TooPoor }
+  if rent > most {
+    effects.explain(.Budget(.ExceededLimit), "refundable resource fee was not sufficient to cover the ledger storage rent: {} > {}", [.U64(rent.to_u64()), .U64(most.to_u64())])
+    fail .TooPoor
+  }
+  let told = terms.event_fee(bytes)
+  let used = rent.saturating_add(told)
+  if used > most {
+    effects.explain(.Budget(.ExceededLimit), "refundable resource fee was not sufficient to cover the events fee after paying for ledger storage rent: {} > {}", [.U64(told.to_u64()), .U64((most - rent).to_u64())])
+    fail .TooPoor
+  }
   charge.total_refundable_resource_fee_charged = used
   charge.rent_fee_charged = rent
   effects.charged = .Some(charge)
   used
+}
+
+/// Notes in the words of the official core what was too much, for those who look for a mistake.
+fn Effects.explain(mut e: Effects, error: stellar.xdr.ScError, text: str, about: Vec<stellar.xdr.ScVal>) {
+  if !e.traced { return }
+  let topics: Vec<stellar.xdr.ScVal> = [.Symbol(std.bytes.of_str("error")), .SError(error)]
+  let said: Vec<stellar.xdr.ScVal> = [.String(std.bytes.of_str(text))]
+  for one in about { said.push(one.clone()) }
+  let data: stellar.xdr.ScVal = .Vec(.Some(move said))
+  let event = stellar.xdr.ContractEvent { ext: .V0, contract_id: .None, type_: .Diagnostic, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) }
+  let wire: Vec<u8> = []
+  if (try stellar.xdr.DiagnosticEvent.write(stellar.xdr.DiagnosticEvent { in_successful_contract_call: false, event }, mut wire)) is .Ok(_) { e.seen.push(move wire) }
+}
+
+fn Effects.over(mut e: Effects, text: str, used: u64, most: u64) -> Denied {
+  e.explain(.Budget(.ExceededLimit), text, [.U64(used), .U64(most)])
+  .OverLimit
 }
 
 /// Calls a contract, and gives the hash of what it had to say.
@@ -138,44 +162,49 @@ priv fn Ledger.invoke(
   mut raised: Map<Name, u32>,
   mut effects: Effects,
 ) -> ([u8; 32], i64) needs { Contracts } fails { Denied } {
-  let scene = Scene { network: l.network, source: tx.call(0).source, seed, held: [], restored: [] }
+  let scene = Scene { network: l.network, source: tx.call(0).source, seed, held: [], restored: [], traced: effects.traced }
   let footprint = data.resources.footprint
   let read: u64 = 0
   let most = data.resources.disk_read_bytes.to_u64()
   for i in 0..names.reads.len() {
-    l.show(terms, footprint.read_only[i], names.reads[i], .None, mut read, mut scene)?
-    if read > most { fail .OverLimit }
+    l.show(terms, footprint.read_only[i], names.reads[i], .None, mut read, mut scene, mut effects)?
+    if read > most { fail effects.over("operation byte-read resources exceeds amount specified", read, most) }
   }
   let archived = wanted_back(data)
   for i in 0..names.writes.len() {
     let index = i.to_u32()
     let back: Option<u32> = if archived.contains(index) { .Some(index) } else { .None }
-    l.show(terms, footprint.read_write[i], names.writes[i], back, mut read, mut scene)?
-    if read > most { fail .OverLimit }
+    l.show(terms, footprint.read_write[i], names.writes[i], back, mut read, mut scene, mut effects)?
+    if read > most { fail effects.over("operation byte-read resources exceeds amount specified", read, most) }
   }
   for i in scene.restored { l.note_return(names.writes[i.to_u64()], mut effects) catch { why => fail Denied.of(why) } }
   let ran = Contracts.call(l.room, terms, l.header, tx, scene)
   effects.instructions = ran.instructions
   effects.memory = ran.memory
-  let over = ran.instructions > data.resources.instructions.to_u64() ||
-    ran.memory > terms.settings.compute.tx_memory_limit.to_u64()
+  effects.seen = ran.seen.clone()
+  let (most_work, most_memory) = (data.resources.instructions.to_u64(), terms.settings.compute.tx_memory_limit.to_u64())
   let left = match move ran.end {
     .Good(left) => left,
     .Failed(why) => {
       l.reasons.push("${std.enc.hex_32(tx.hash)}: $why")
-      if over { fail .OverLimit } else { fail .Trapped }
+      if ran.instructions > most_work { fail effects.over("operation instructions exceeds amount specified", ran.instructions, most_work) }
+      if ran.memory > most_memory { fail effects.over("operation memory usage exceeds network config limit", ran.memory, most_memory) }
+      fail .Trapped
     },
     .Broken(why) => fail .Broken(why),
   }
-  l.write_back(terms, data, names, left.entries, mut raised)?
+  l.write_back(terms, data, names, left.entries, mut raised, mut effects)?
   let said = left.value.clone()
   stellar.xdr.put_u32(mut said, left.events.len().to_u32())
-  let bytes = left.value.len()
+  let bytes: u64 = 0
+  let enough = terms.settings.events.tx_max_contract_events_size_bytes.to_u64()
   for event in left.events {
     said.push_bytes(event)
     bytes += event.len()
+    if bytes > enough { fail effects.over("total events size exceeds network config maximum", bytes, enough) }
   }
-  if bytes > terms.settings.events.tx_max_contract_events_size_bytes.to_u64() { fail .OverLimit }
+  bytes += left.value.len()
+  if bytes > enough { fail effects.over("return value pushes events size above network config maximum", bytes, enough) }
   let used = tx.pay(terms, l.version(), left.rent, bytes, mut effects)?
   if effects.wanted {
     effects.value = .Some(left.value.clone())
@@ -194,6 +223,7 @@ priv fn Ledger.show(
   back: Option<u32>,
   mut read: u64,
   mut scene: Scene,
+  mut effects: Effects,
 ) fails { Denied } {
   if !is_piece(key) {
     let entry: Vec<u8> = []
@@ -216,7 +246,14 @@ priv fn Ledger.show(
   }
   let entry = entry_bytes(row)
   let gone = !(place is .Paid(_))
-  if gone && (version < 23 || back is .None) { fail .Archived }
+  if gone && (version < 23 || back is .None) {
+    match key {
+      .ContractCode(code) => effects.explain(.Value(.InvalidInput), "trying to access an archived contract code entry", [.Bytes(code.hash.to_vec())]),
+      .ContractData(piece) => effects.explain(.Value(.InvalidInput), "trying to access an archived contract data entry", [.Address(piece.contract), piece.key.clone()]),
+      _ => {},
+    }
+    fail .Archived
+  }
   if terms.is_too_large(row.value) { fail .OverLimit }
   // since version 23 contracts are in memory, unless they are archived
   if gone || version < 23 { read += entry.len() }
@@ -236,6 +273,7 @@ priv fn Ledger.write_back(
   names: Names,
   entries: Vec<Vec<u8>>,
   mut raised: Map<Name, u32>,
+  mut effects: Effects,
 ) fails { Denied } {
   let left: Set<Name> = Set.new()
   let written: u64 = 0
@@ -255,7 +293,9 @@ priv fn Ledger.write_back(
         _ => std.u32.MAX,
       }
       written += raw.len()
-      if raw.len() > most.to_u64() || written > data.resources.write_bytes.to_u64() { fail .OverLimit }
+      if raw.len() > most.to_u64() { fail .OverLimit }
+      let enough = data.resources.write_bytes.to_u64()
+      if written > enough { fail effects.over("operation byte-write resources exceeds amount specified", written, enough) }
       let _ = left.insert(piece_name(stellar.state.key_of(entry)) catch { why => fail unwritable(why) })
     }
     l.put(entry) catch { why => fail unwritable(why) }

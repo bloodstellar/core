@@ -1,7 +1,7 @@
 namespace stellar.machine
 
 // What someone gets to see who looks for a mistake: who called whom, what came back, and what contracts have
-// logged. It costs the contracts nothing and is only written down for a call that is tried.
+// logged. It costs the contracts nothing and is only written down if someone wants it.
 
 /// `before` is how many events there were when this was reported.
 struct Report { before: u64, event: stellar.xdr.ContractEvent, is_undone: bool = false }
@@ -84,9 +84,38 @@ fn Host.report_return(mut h: Host, contract: [u8; 32], name: u64, value: u64) { 
 /// Reports an error, in the words of the official host as far as others look for them.
 fn Host.report_error(mut h: Host, error: stellar.xdr.ScError, text: str, about: Vec<Told>) {
   if h.reports.is_none() { return }
+  h.report_outside()
   let said: Vec<Told> = [.Plain(.String(std.bytes.of_str(text)))]
   for more in about { said.push(more.clone()) }
   h.report(h.frame.contract, [word("error"), .Plain(.SError(error))], said)
+}
+
+/// The same for an error that ends what is done now.
+fn Host.refuse(mut h: Host, why: Fault, text: str, about: Vec<Told>) -> Fault {
+  let .Of(error) = why
+  h.report_error(error, text, about)
+  why
+}
+
+/// Reports which entry it was, if something asked for one that is not in the footprint.
+fn Host.report_outside(mut h: Host) {
+  let .Some(key) = h.store.outside.take() else { return }
+  let (name, about): (str, Vec<Told>) = match key {
+    .ContractData(data) => {
+      let where_: Told = .Plain(.Address(data.contract))
+      match data.key {
+        .LedgerKeyContractInstance => ("contract instance", [where_]),
+        .LedgerKeyNonce(n) => ("nonce", [where_, .Plain(.I64(n.nonce))]),
+        _ => ("contract data key", [where_, .Plain(data.key.clone())]),
+      }
+    },
+    .ContractCode(code) => ("contract code", [.Plain(.Bytes(code.hash.to_vec()))]),
+    .Account(account) => ("account", [.Plain(.Address(.Account(account.account_id)))]),
+    .Trustline(line) => ("account trustline", [.Plain(.Address(.Account(line.account_id)))]),
+    _ => ("ledger key", []),
+  }
+  let .Of(error) = NOT_IN_REACH
+  h.report_error(error, "trying to access $name outside of the footprint", about)
 }
 
 /// Makes sure that someone who only looks for an error finds the one that ended the call.

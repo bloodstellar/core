@@ -85,7 +85,7 @@ fn follow(
   let end = std.perf.now_ns() + seconds * SECOND
   let newest = newest_checkpoint(root)?
   if !folder.is_empty() { fill(root, folder, stellar.node.names_of(newest)?)? }
-  provide { Desk.Open(network.id(), newest, folder) } {
+  provide { Desk.Open(network.id(), newest, folder, port != 0) } {
     if port != 0 {
       serve(mut feed, mut other, end, port)?
     } else {

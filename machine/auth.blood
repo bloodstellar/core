@@ -408,7 +408,9 @@ fn Host.verify(mut h: Host, shop: Shop, i: u64) fails { Fault } {
     },
   }
   let (address, nonce, until) = (h.auth.permissions[i].address, h.auth.permissions[i].nonce, h.auth.permissions[i].until)
-  if h.now.sequence > until || until > h.now.last_ledger()? { fail BAD_PERMISSION }
+  if h.now.sequence > until { fail h.refuse(BAD_PERMISSION, "signature has expired", [.Value(address), .Plain(.U32(h.now.sequence)), .Plain(.U32(until))]) }
+  let last = h.now.last_ledger()?
+  if until > last { fail h.refuse(BAD_PERMISSION, "signature expiration is too late", [.Value(address), .Plain(.U32(last)), .Plain(.U32(until))]) }
   h.use_nonce(address, nonce, until)?
 }
 
@@ -459,7 +461,7 @@ fn Host.use_nonce(mut h: Host, account: u64, nonce: i64, until: u32) fails { Fau
   let name: stellar.xdr.ScVal = .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce })
   let key: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData { contract, key: name.clone(), durability: .Temporary })
   let .Some(least) = h.temporary_until else { fail .Of(.Context(.InternalError)) }
-  if h.store.has(mut h.vs.b, key)? { fail .Of(.Auth(.ExistingValue)) }
+  if h.store.has(mut h.vs.b, key)? { fail h.refuse(.Of(.Auth(.ExistingValue)), "nonce already exists for address", [.Value(account)]) }
   h.vs.b.pay(ALLOC, h.vs.b.sizes.entry)?
   let data = stellar.xdr.ContractDataEntry { ext: .V0, contract, key: name, durability: .Temporary, val: .Void }
   h.store.put(mut h.vs.b, key, stellar.xdr.LedgerEntry { last_modified_ledger_seq: 0, data: .ContractData(move data), ext: .V0 }, .Some(std.num.max(until, least)))?

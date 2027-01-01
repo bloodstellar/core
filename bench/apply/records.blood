@@ -1,0 +1,64 @@
+namespace replays
+
+const MEASURES: str = "core_metrics"
+
+/// Compares what two servers tell of the same ledgers. Both files hold an answer to `getLedgers`.
+fn records(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+  if args.len() != 3 { fail usage() }
+  let (ours, theirs) = (told_in(args[1])?, told_in(args[2])?)
+  let c = Record {}
+  let count: u64 = 0
+  for (seq, raw) in ours.entries() {
+    let other = theirs.get(seq) ?? continue
+    count += 1
+    if raw.0 == other.0 { bump(mut c.counts, "header with its hash: same") } else { c.weigh("$seq", "header with its hash", [raw.0.clone()], [other.0.clone()]) }
+    try {
+      let (a, b) = (stellar.xdr.LedgerCloseMeta.decode(raw.1)?, stellar.xdr.LedgerCloseMeta.decode(other.1)?)
+      let (a, b) = (closed(a), closed(b))
+      c.compare(a, b)?
+      for i in 0..a.applied.len() {
+        let place = "$seq ${std.enc.hex_32(a.applied[i].hash)}"
+        let went = if succeeded(b.applied[i].result) { "of a good call" } else { "of a failed call" }
+        c.weigh(place, "reports $went", reports(a.applied[i].meta), reports(b.applied[i].meta))
+      }
+    } catch {
+      Problem { text } => fail Problem { text },
+      e => fail Problem { text: "the record of ledger $seq: $e" },
+    }
+  }
+  if count == 0 { fail Problem { text: "the two files have no ledger in common" } }
+  say_counts(c.counts, c.report)?
+}
+
+/// The header and the record of each ledger.
+fn told_in(path: str) -> Map<u64, (str, Vec<u8>)> needs { std.sys.Fs } fails { Problem } {
+  let told = std.json.Value.parse_bytes(whole(path)?) catch { _ => fail Problem { text: "$path is no JSON" } }
+  let list = (told.get("result") ?? told.clone()).get("ledgers") ?? fail Problem { text: "$path has no ledgers" }
+  let out: Map<u64, (str, Vec<u8>)> = Map.new()
+  for i in 0..list.len() {
+    let one = list.at(i) ?? continue
+    let seq = (one.get("sequence") ?? .Null).as_u64() ?? continue
+    let header = (one.get("headerXdr") ?? .Null).as_str() ?? ""
+    let record = std.enc.base64_decode_vec((one.get("metadataXdr") ?? .Null).as_str() ?? "", .Standard) ?? fail Problem { text: "$path: the record of ledger $seq is no base64" }
+    out.insert(seq, (header, record))
+  }
+  out
+}
+
+fn succeeded(result: stellar.xdr.TransactionResult) -> bool { result.result is .TxSuccess(_) || result.result is .TxFeeBumpInnerSuccess(_) }
+
+/// What contracts reported, without what a server measured of itself.
+fn reports(meta: stellar.xdr.TransactionMeta) -> Vec<str> {
+  let all = match meta {
+    .V3(m) => if m.soroban_meta is .Some(about) { about.diagnostic_events.clone() } else { [] },
+    .V4(m) => m.diagnostic_events.clone(),
+    _ => [],
+  }
+  let out: Vec<str> = []
+  for one in all {
+    let .V0(body) = one.event.body
+    if !body.topics.is_empty() && body.topics[0] is .Symbol(word) && word == std.bytes.of_str(MEASURES) { continue }
+    out.push("${one.in_successful_contract_call} ${event_text(one.event)}")
+  }
+  out
+}

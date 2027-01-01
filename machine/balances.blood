@@ -79,7 +79,7 @@ fn Host.balance(mut h: Host, address: u64) -> stellar.xdr.Int128Parts fails { Fa
     .Native => {
       let .Some(at) = h.look_account(account)? else {
         h.pay_missing_account()?
-        fail NO_ACCOUNT
+        fail h.refuse(NO_ACCOUNT, "account entry is missing", [owner(account)])
       }
       let .Account(entry) = h.store.entry(at)?.data else { fail HOST_FAILED }
       let room = h.account_room(entry)?
@@ -130,7 +130,8 @@ fn Host.find_line(mut h: Host, key: stellar.xdr.LedgerKey) -> u64 fails { Fault 
   let .Some(at) = h.store.look(mut h.vs.b, key)? else {
     h.vs.b.pay(COPY, HASH)?
     h.vs.b.pay(ALLOC, h.vs.b.sizes.object)?
-    fail NO_LINE
+    let .Trustline(name) = key else { fail HOST_FAILED }
+    fail h.refuse(NO_LINE, "trustline entry is missing for account", [.Plain(.Address(.Account(name.account_id)))])
   }
   at
 }
@@ -203,12 +204,20 @@ fn Host.move_balance(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
     .Line(key) => {
       let (at, line) = h.line(key)?
       let room = line_room(line, h.vs.b.version)?
-      let balance = std.i64.checked_add(line.balance, by) catch { _ => fail NO_BALANCE }
-      if balance < room.least || balance > room.most { fail NO_BALANCE }
+      let balance = h.moved(line.balance, by, room)?
       h.renew_entry(key, at, .Trustline(stellar.xdr.TrustLineEntry { balance, ..line }))?
     },
   }
 }
+
+/// A balance after something has moved.
+fn Host.moved(mut h: Host, old: i64, by: i64, room: Room) -> i64 fails { Fault } {
+  let balance = std.i64.checked_add(old, by) catch { _ => fail h.refuse(NO_BALANCE, "resulting balance overflow", []) }
+  if balance < room.least || balance > room.most { fail h.refuse(NO_BALANCE, "resulting balance is not within the allowed range", [.Plain(.I64(room.least)), .Plain(.I64(balance)), .Plain(.I64(room.most))]) }
+  balance
+}
+
+fn owner(account: [u8; 32]) -> Told { .Plain(.Address(.Account(.PublicKeyTypeEd25519(account)))) }
 
 fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
   if h.vs.b.version >= 26 { h.vs.b.pay(COPY, HASH)? }
@@ -216,15 +225,14 @@ fn Host.move_native(mut h: Host, account: [u8; 32], by: i64) fails { Fault } {
   if h.store.look(mut h.vs.b, key)? is .Some(at) {
     let entry = h.account_at(at)?
     let room = h.account_room(entry)?
-    let balance = std.i64.checked_add(entry.balance, by) catch { _ => fail NO_BALANCE }
-    if balance < room.least || balance > room.most { fail NO_BALANCE }
-    entry.balance = balance
+    entry.balance = h.moved(entry.balance, by, room)?
     return h.renew_entry(key, at, .Account(move entry))?
   }
   h.pay_missing_account()?
   // from 26 on an account gets made for what it is sent
-  if h.vs.b.version < 26 || by <= 0 { fail NO_ACCOUNT }
-  if by < 2 * h.now.reserve.to_i64() { fail NO_RESERVE }
+  if h.vs.b.version < 26 || by <= 0 { fail h.refuse(NO_ACCOUNT, "account entry is missing", [owner(account)]) }
+  let least = 2 * h.now.reserve.to_i64()
+  if by < least { fail h.refuse(NO_RESERVE, "transfer amount is below minimum balance for new account", [.Plain(.I64(by)), .Plain(.I64(least))]) }
   if h.now.sequence > std.i32.MAX.to_u32() { fail .Of(.Context(.InternalError)) }
   let entry = stellar.xdr.AccountEntry {
     account_id: .PublicKeyTypeEd25519(account),
@@ -264,7 +272,7 @@ fn Host.is_authorized(mut h: Host, address: u64) -> bool fails { Fault } {
 
 fn Host.receive(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
   for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
-  if !h.is_authorized(address)? { fail NOT_AUTHORIZED }
+  if !h.is_authorized(address)? { fail h.refuse(NOT_AUTHORIZED, "balance is deauthorized", []) }
   if h.owner_of(address)? is .Account(account) {
     let .Some(by) = short(amount) else { fail TOO_MUCH }
     return h.move_balance(account, by)?
@@ -277,7 +285,7 @@ fn Host.receive(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fail
 
 fn Host.spend(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
   for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
-  if !h.is_authorized(address)? { fail NOT_AUTHORIZED }
+  if !h.is_authorized(address)? { fail h.refuse(NOT_AUTHORIZED, "balance is deauthorized", []) }
   h.take(address, amount)?
 }
 
@@ -289,10 +297,10 @@ fn Host.take(mut h: Host, address: u64, amount: stellar.xdr.Int128Parts) fails {
   }
   h.vs.b.pay(COPY, SHARED)?
   let .Some(old) = h.own_balance(address)? else {
-    if is_more_than_nothing(amount) { fail NO_BALANCE }
+    if is_more_than_nothing(amount) { fail h.refuse(NO_BALANCE, "zero balance is not sufficient to spend", [.Plain(.I128(amount))]) }
     return
   }
-  if is_less(old.amount, amount) { fail NO_BALANCE }
+  if is_less(old.amount, amount) { fail h.refuse(NO_BALANCE, "balance is not sufficient to spend", [.Plain(.I128(old.amount)), .Plain(.I128(amount))]) }
   let .Some(new) = lowered(old.amount, amount) else { fail TOO_MUCH }
   h.put_balance(address, Balance { amount: new, ..old })?
 }
@@ -384,7 +392,9 @@ fn Host.allowance(mut h: Host, from: u64, spender: u64) -> stellar.xdr.Int128Par
 fn Host.allow(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Parts, live_until: u64) fails { Fault } {
   let until = index(live_until).to_u32()
   let has_some = is_more_than_nothing(amount)
-  if until > h.now.last_ledger()? || has_some && until < h.now.sequence { fail NO_ALLOWANCE }
+  let last = h.now.last_ledger()?
+  if until > last { fail h.refuse(NO_ALLOWANCE, "live_until is greater than max_live_until_ledger", [.Plain(.U32(until)), .Plain(.U32(last))]) }
+  if has_some && until < h.now.sequence { fail h.refuse(NO_ALLOWANCE, "live_until must be >= ledger sequence", [.Plain(.U32(until)), .Plain(.U32(h.now.sequence))]) }
   let key = h.allowance_key(from, spender)?
   let old: Option<u32> = if h.kept(key, .Temporary)? is .Some(v) { .Some(h.read_allowance(v)?.until) } else { .None }
   if old.is_none() && !has_some { return }
@@ -403,7 +413,7 @@ fn Host.allow(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Pa
 fn Host.spend_allowance(mut h: Host, from: u64, spender: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
   for _ in 0..3 { h.vs.b.pay(COPY, SHARED)? }
   let left = h.allowance(from, spender)?
-  if is_less(left, amount) { fail NO_ALLOWANCE }
+  if is_less(left, amount) { fail h.refuse(NO_ALLOWANCE, "not enough allowance to spend", [.Plain(.I128(left)), .Plain(.I128(amount))]) }
   if !is_more_than_nothing(amount) { return }
   let .Some(rest) = lowered(left, amount) else { fail TOO_MUCH }
   for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }

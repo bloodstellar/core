@@ -70,6 +70,8 @@ pub struct Ledger {
   /// If someone wants to know what the last ledger did: each of its transactions, each
   /// upgrade that it took, and what was put away because nobody paid for it.
   pub watched: bool
+  /// Whether that includes what contracts report on the way, for those who look for a mistake.
+  pub traced: bool
   /// The version with which it began, which its transactions ran by.
   began: u32
   pub effects: Vec<Effects>
@@ -141,6 +143,7 @@ pub fn Ledger.new(network: [u8; 32], move header: stellar.xdr.LedgerHeader) -> L
     troubles: [],
     reasons: [],
     watched: false,
+    traced: false,
     began: 0,
     effects: [],
     upgraded: [],

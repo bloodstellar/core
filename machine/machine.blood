@@ -67,13 +67,15 @@ pub fn call(
   let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Done(broken("the transaction calls no contract")) }
   let lengths = lengths_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
   let job = job_of(terms, header, version, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
-  let yield = job.run(shop, lengths, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
+  let seen: Vec<Vec<u8>> = []
+  let yield = job.run(shop, lengths, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene, mut seen) catch {
     Fault.Of(error) => {
+      if scene.traced && (try { told_end(error)? }) is .Ok(last) { seen.push(last) }
       let end: stellar.apply.End = if looks_broken(error, version) { .Broken(words(error)) } else { .Failed(words(error)) }
-      return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
+      return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak, seen })
     },
   }
-  .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak })
+  .Done(stellar.apply.Ran { end: .Good(move yield), instructions: job.b.work, memory: job.b.peak, seen })
 }
 
 /// A call by the rules of a version, which can only differ from that of the ledger if the call is just tried.
@@ -165,6 +167,7 @@ fn Job.run(
   auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
   source: [u8; 32],
   scene: stellar.apply.Scene,
+  mut seen: Vec<Vec<u8>>,
 ) -> stellar.apply.Yield fails { Fault } {
   j.b.pay(READ, lengths.resources)?
   if is_doubtful(lengths.resources, j.b.version) {
@@ -200,12 +203,20 @@ fn Job.run(
   if is_doubtful(lengths.function, j.b.version) { need_function(ask, j.b.version)? }
   j.b.pay(READ, SOURCE_SIZE)?
   let h = j.host(move store, scene, persistent_until)
+  if scene.traced { h.reports = .Some([]) }
   let value = try {
     h.learn_permissions(auth, source)?
     h.vs.b.pay_for(SHA256, 2, SEED_SIZE)?
     h.invoke(shop, ask)?
   }
   let events = try { h.tell()? }
+  // the network reports nothing if there was not enough left to write down the events
+  if scene.traced && events is .Ok(_) {
+    let spent = h.vs.b.pause()
+    h.report_outside()
+    if (try { h.all_reports(h.tell_all()?)? }) is .Ok(all) { seen = all }
+    h.vs.b.go_on(spent)
+  }
   std.mem.swap(mut j.b, mut h.vs.b)
   let events = events?
   let value = value?

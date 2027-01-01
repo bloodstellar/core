@@ -1,0 +1,43 @@
+namespace follow
+
+// as with the official server
+const FEW_LEDGERS: u64 = 50
+const MOST_LEDGERS: u64 = 200
+const MOST_PAGE: u64 = 64 << 20
+
+/// The ledgers from some number on, with everything that they did, as the official server tells it.
+fn Shelf.pages(s: Shelf, params: std.json.Value) -> str fails { Refused } {
+  if s.kept.is_empty() { fail Refused { code: NOT_READY, why: "no ledger has closed here yet" } }
+  let first = s.first.to_u64()
+  let last = first + s.kept.len() - 1
+  let page = params.get("pagination") ?? .Null
+  let cursor = text_in(page, "cursor")?
+  let start = number_in(params, "startLedger")?
+  if cursor.is_some() && start.is_some() { fail senseless("`startLedger` and `cursor` cannot both be set") }
+  let limit = number_in(page, "limit")? ?? FEW_LEDGERS
+  if limit == 0 || limit > MOST_LEDGERS { fail senseless("`limit` has to be from 1 to $MOST_LEDGERS") }
+  // whoever has read all ledgers comes back with the last one, to hear of the next
+  let next = if cursor is .Some(text) {
+    let after = std.text.parse_u64(text) ?? fail senseless("`cursor` is no ledger: $text")
+    after.saturating_add(1)
+  } else { start ?? fail senseless("`startLedger` is missing") }
+  let most = if cursor.is_some() { last + 1 } else { last }
+  if next < first || next > most { fail senseless("ledger $next is not kept here, only those from $first to $last") }
+  let items: Vec<str> = []
+  let size: u64 = 0
+  while next <= last && items.len() < limit {
+    let k = s.kept[next - first]
+    size += k.record.len()
+    if !items.is_empty() && size > MOST_PAGE { break }
+    items.push("{\"hash\":\"${k.hash}\",\"sequence\":$next,\"ledgerCloseTime\":\"${k.time}\",\"headerXdr\":\"${std.enc.base64_str(k.header, .Standard)}\",\"metadataXdr\":\"${std.enc.base64_str(k.record, .Standard)}\"}")
+    next += 1
+  }
+  let (oldest, newest) = (s.kept[0].time, s.kept[s.kept.len() - 1].time)
+  "\"ledgers\":${list(items)},\"latestLedger\":$last,\"latestLedgerCloseTime\":$newest,\"oldestLedger\":$first,\"oldestLedgerCloseTime\":$oldest,\"cursor\":\"${next - 1}\""
+}
+
+/// What is said of the ledgers that `pages` can tell about, or else of the state alone.
+fn oldest(s: Shelf, n: stellar.node.Node) -> str {
+  let (seq, time) = if s.kept.is_empty() { (n.sequence(), n.ledger.header.scp_value.close_time) } else { (s.first, s.kept[0].time) }
+  "\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":${n.sequence() - seq + 1}"
+}

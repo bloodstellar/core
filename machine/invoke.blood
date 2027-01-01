@@ -299,6 +299,7 @@ fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: st
   let function = function_named(module, text) catch {
     fault => {
       if h.frame.may_lack && fault is .Of(.WasmVm(.MissingValue)) { return VOID }
+      if fault is .Of(.WasmVm(.MissingValue)) { fail h.refuse(fault, "trying to invoke non-existent contract function", [.Value(h.frame.name)]) }
       fail fault
     },
   }
