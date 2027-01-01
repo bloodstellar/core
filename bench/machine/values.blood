@@ -18,7 +18,7 @@ fn Dice.symbol(mut d: Dice) -> Vec<u8> {
   let n = if d.often(80) { d.below(12) } else { d.below(33) }
   let out: Vec<u8> = Vec.with_capacity(n)
   for _ in 0..n { out.push(if d.often(50) { LETTERS[d.below(4)] } else { LETTERS[d.below(LETTERS.len())] }) }
-  if d.below(200) == 0 { out.push('-') }
+  if d.slips(200) { out.push('-') }
   out
 }
 
@@ -28,7 +28,9 @@ fn Dice.length(mut d: Dice) -> u64 { if d.often(90) { d.below(20) } else { d.bel
 fn Dice.high(mut d: Dice) -> u64 { if d.often(60) { 0 - d.below(2) } else { d.number() } }
 
 fn Dice.address(mut d: Dice) -> stellar.xdr.ScAddress {
-  match d.below(20) {
+  let kind = d.below(20)
+  if kind == 0 && !d.speaks(MUXED_ACCOUNTS) || kind == 1 && !d.speaks(MUXED_CONTRACTS) || kind == 2 && !d.speaks(MUXED_ACCOUNTS) { kind = 3 }
+  match kind {
     0 => .MuxedAccount(stellar.xdr.MuxedEd25519Account { id: d.number(), ed25519: d.hash() }),
     1 => .MuxedContract(stellar.xdr.MuxedContract { id: d.number(), contract_id: d.hash() }),
     2 => .LiquidityPool(d.hash()),
@@ -76,11 +78,11 @@ fn Dice.value(mut d: Dice, depth: u64) -> stellar.xdr.ScVal {
       2 => .LedgerKeyContractInstance,
       3 => .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: d.number().to_i64() }),
       4 => .ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm(d.hash()), storage: .None }),
-      5 => {
+      5 if d.speaks(NAMED_CODE) => {
         let n = d.length()
         .ExecutableTag(d.bytes(n))
       },
-      6 => d.tower(),
+      6 if !d.is_calm => d.tower(),
       _ => .Symbol(d.symbol()),
     },
   }
@@ -135,6 +137,52 @@ fn Dice.put_pair(mut d: Dice, mut pairs: Vec<stellar.xdr.ScMapEntry>, key: stell
     }
   }
   if is_there { return }
-  if d.below(150) == 0 { at = 0 }
+  if d.slips(100) { at = 0 }
   let _ = try pairs.insert(at, stellar.xdr.ScMapEntry { key: key.clone(), val: d.value(std.num.max(depth, 1) - 1) })
+}
+
+/// Something large, and the same with a small difference: what two values cost to compare depends on
+/// where they part.
+fn Dice.make_alike(mut d: Dice, mut pool: Vec<stellar.xdr.ScVal>) {
+  let n = if d.often(70) { d.below(40) } else { d.below(300) }
+  let first: stellar.xdr.ScVal = match d.below(5) {
+    0 => {
+      let size = d.below(6_000)
+      .Bytes(d.bytes(size))
+    },
+    1 => .Map(.Some([stellar.xdr.ScMapEntry { key: .U32(i.to_u32()), val: d.value(0) } for i in 0..n])),
+    2 => {
+      let inside = d.value(2)
+      list_of([inside.clone(), list_of([inside.clone(), d.value(1)]), inside])
+    },
+    3 => list_of([.Address(d.address()) for _ in 0..n]),
+    _ => list_of([d.value(1) for _ in 0..n]),
+  }
+  pool[1] = if d.often(25) { first.clone() } else { d.almost(first) }
+  pool[2] = if d.often(50) { d.almost(first) } else { list_of([first.clone(), pool[1].clone()]) }
+  pool[0] = first
+}
+
+/// A value with one change somewhere in it.
+fn Dice.almost(mut d: Dice, v: stellar.xdr.ScVal) -> stellar.xdr.ScVal {
+  match v {
+    .Bytes(bytes) if !bytes.is_empty() => {
+      let out = bytes.clone()
+      if d.often(70) { d.flip(mut out) } else { let _ = try out.pop() }
+      .Bytes(out)
+    },
+    .Vec(.Some(items)) if !items.is_empty() => {
+      let out = items.clone()
+      let at = d.below(out.len())
+      if d.often(70) { out[at] = d.almost(items[at]) } else { let _ = try out.pop() }
+      .Vec(.Some(out))
+    },
+    .Map(.Some(pairs)) if !pairs.is_empty() => {
+      let out = pairs.clone()
+      let at = d.below(out.len())
+      if d.often(70) { out[at].val = d.almost(pairs[at].val) } else { let _ = try out.pop() }
+      .Map(.Some(out))
+    },
+    _ => d.value(0),
+  }
 }

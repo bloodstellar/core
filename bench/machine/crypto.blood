@@ -41,8 +41,7 @@ fn Dice.fitting_call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64) -> bool {
         let wire: Vec<u8> = []
         let _ = try stellar.xdr.ScVal.write(v, mut wire)
         m.make(mut p, wire, "3")
-        m.body.push(0x10)
-        leb(mut m.body, p.import(find_host("b", "0")))
+        m.ask(mut p, find_host("b", "0"))
       },
     }
   }
@@ -53,8 +52,7 @@ fn Dice.fitting_call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64) -> bool {
 fn Mix.make(mut m: Mix, mut p: Probe, bytes: Vec<u8>, name: str) {
   m.number(PIECES_AT + p.pieces.len())
   m.number(bytes.len())
-  m.body.push(0x10)
-  leb(mut m.body, p.import(find_host("b", name)))
+  m.ask(mut p, find_host("b", name))
   p.pieces.push_bytes(bytes)
 }
 
@@ -106,19 +104,19 @@ fn Dice.point_piece(mut d: Dice, m: Mix, letter: u8) -> Piece {
 /// The wire form of a point, now and then with a mistake or outside of the group.
 fn Dice.any_point(mut d: Dice, letter: u8) -> Vec<u8> {
   let bytes = match letter {
-    BLS_FIRST => if d.often(4) {
+    BLS_FIRST => if d.slips(25) {
       point_bytes(stellar.curves.map_to_first(stellar.curves.Element.from_u64(d.next())), true, 96)
     } else {
       bls_first(d.multiple())
     },
-    BLS_SECOND => if d.often(4) {
+    BLS_SECOND => if d.slips(25) {
       point_bytes(stellar.curves.map_to_second(stellar.curves.Two { a: stellar.curves.Element.from_u64(d.next()), b: stellar.curves.Element.from_u64(d.next()) }), true, 192)
     } else {
       bls_second(d.multiple())
     },
     _ => bn_first(d.multiple()),
   }
-  if d.often(4) { d.spoil_point(mut bytes, if letter == BN_FIRST { 32 } else { 48 }) }
+  if d.slips(25) { d.spoil_point(mut bytes, if letter == BN_FIRST { 32 } else { 48 }) }
   bytes
 }
 
@@ -194,17 +192,17 @@ fn prime_bytes(width: u64) -> Vec<u8> {
 fn Dice.coordinate(mut d: Dice, parts: u64) -> Vec<u8> {
   let out: Vec<u8> = []
   for _ in 0..parts {
-    if d.often(5) {
+    if d.slips(20) {
       out.push_bytes(prime_bytes(48))
     } else if d.often(10) {
       out.push_bytes(Vec.filled(47, 0u8))
       out.push(d.below(4).to_u8())
     } else {
-      out.push(d.below(if d.often(5) { 40 } else { 26 }).to_u8())
+      out.push(d.below(if d.slips(20) { 40 } else { 26 }).to_u8())
       out.push_bytes(d.bytes(47))
     }
   }
-  if d.often(3) { out.push(0) }
+  if d.slips(33) { out.push(0) }
   out
 }
 
@@ -231,7 +229,7 @@ fn list_of(move items: Vec<stellar.xdr.ScVal>) -> stellar.xdr.ScVal { .Vec(.Some
 
 /// Puts something else into a list, now and then.
 fn Dice.spoil_list(mut d: Dice, mut items: Vec<stellar.xdr.ScVal>, percent: u64) {
-  if items.is_empty() || !d.often(percent) { return }
+  if items.is_empty() || !d.often(percent) || d.is_calm { return }
   match d.below(3) {
     0 => { let _ = try items.pop() },
     1 => items.push(items[0].clone()),
@@ -240,7 +238,7 @@ fn Dice.spoil_list(mut d: Dice, mut items: Vec<stellar.xdr.ScVal>, percent: u64)
 }
 
 fn Dice.sum_pieces(mut d: Dice, letter: u8) -> Vec<Piece> {
-  let n = if d.often(3) { 0 } else { 1 + d.below(5) }
+  let n = if d.slips(33) { 0 } else { 1 + d.below(5) }
   let points: Vec<stellar.xdr.ScVal> = [.Bytes(d.any_point(letter)) for _ in 0..n]
   let scalars: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
   d.spoil_list(mut points, 4)
@@ -260,7 +258,7 @@ fn bn_stray() -> stellar.curves.Spot<stellar.curves.Two<stellar.curves.BnBase>> 
 }
 
 fn Dice.bn_second(mut d: Dice, times: [u64; 6]) -> Vec<u8> {
-  let start = if d.often(2) { bn_stray() } else { stellar.curves.bn_second_start() }
+  let start = if d.slips(50) { bn_stray() } else { stellar.curves.bn_second_start() }
   point_bytes(multiple_of(move start, times), false, 128)
 }
 
@@ -280,13 +278,13 @@ fn Dice.pairs_piece(mut d: Dice, move first: Vec<Vec<u8>>, move second: Vec<Vec<
     let list: Vec<stellar.xdr.ScVal> = []
     for point in side {
       let bytes = point.clone()
-      if d.often(2) { d.spoil_point(mut bytes, width) }
+      if d.slips(50) { d.spoil_point(mut bytes, width) }
       list.push(.Bytes(move bytes))
     }
     d.spoil_list(mut list, 3)
     lists.push(move list)
   }
-  if d.often(2) { return [.Value(.Vec(.Some([]))), .Value(.Vec(.Some([])))] }
+  if d.slips(50) { return [.Value(.Vec(.Some([]))), .Value(.Vec(.Some([])))] }
   [.Value(list_of(lists[0].clone())), .Value(list_of(lists[1].clone()))]
 }
 
@@ -310,7 +308,7 @@ fn Dice.pairs_of_multiples<P: stellar.curves.Prime>(mut d: Dice) -> (Vec<[u64; 6
 fn Dice.poseidon_pieces(mut d: Dice, is_first: bool) -> Vec<Piece> {
   let n = if d.often(90) { [1u64, 2, 2, 3, 3, 3, 4, 4][d.below(8)] } else { [0u64, 5, 8, 12, 16, 20, 24][d.below(7)] }
   if !is_first && n == 1 && d.often(90) { n = 2 }
-  let (outer, inner) = if n > 4 { (2 * d.below(2), d.below(3)) } else { (2 * d.below(5), d.below(if d.often(5) { 57 } else { 6 })) }
+  let (outer, inner) = if n > 4 { (2 * d.below(2), d.below(3)) } else { (2 * d.below(5), d.below(if d.slips(20) { 57 } else { 6 })) }
   let input: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
   let mixer: Vec<stellar.xdr.ScVal> = if is_first { [d.scalar_row(n) for _ in 0..n] } else { [d.scalar() for _ in 0..n] }
   let constants: Vec<stellar.xdr.ScVal> = [d.scalar_row(n) for _ in 0..outer + inner]
@@ -318,8 +316,8 @@ fn Dice.poseidon_pieces(mut d: Dice, is_first: bool) -> Vec<Piece> {
   d.spoil_list(mut mixer, 2)
   d.spoil_list(mut constants, 2)
   let numbers: [u64; 4] = [n, 5, outer, inner]
-  if d.often(4) { numbers[d.below(4)] = if d.often(50) { d.below(8) } else { d.number() & 0xffff_ffff } }
-  if d.often(1) {
+  if d.slips(25) { numbers[d.below(4)] = if d.often(50) { d.below(8) } else { d.number() & 0xffff_ffff } }
+  if d.slips(100) {
     // more rounds than there are numbers for them
     numbers[2] = 0xffff_fffe
     numbers[3] = 2 + d.below(3)
@@ -334,13 +332,13 @@ fn Dice.poseidon_pieces(mut d: Dice, is_first: bool) -> Vec<Piece> {
 
 fn Dice.scalar_row(mut d: Dice, n: u64) -> stellar.xdr.ScVal {
   let items: Vec<stellar.xdr.ScVal> = [d.scalar() for _ in 0..n]
-  if d.below(200) == 0 { return list_of([]) }
-  if d.below(200) == 0 { d.spoil_list(mut items, 100) }
+  if d.slips(200) { return list_of([]) }
+  if d.slips(200) { d.spoil_list(mut items, 100) }
   list_of(move items)
 }
 
 fn Dice.field_name(mut d: Dice, name: str) -> Piece {
-  if d.often(3) { return .Value(.Symbol(d.symbol())) }
+  if d.slips(33) { return .Value(.Symbol(d.symbol())) }
   if d.often(20) { .Name(std.bytes.of_str(name)) } else { .Value(.Symbol(std.bytes.of_str(name))) }
 }
 
@@ -351,7 +349,7 @@ fn Dice.signature_pieces(mut d: Dice, kind: stellar.lattice.Kind) -> Vec<Piece> 
   let context = d.bytes(if d.often(60) { 0 } else if d.often(80) { d.below(40) } else { 253 + d.below(3) })
   let signature = signer.sign(message, context)
   let key = signer.key.clone()
-  if d.often(25) {
+  if d.slips(4) {
     match d.below(10) {
       0 | 1 => d.flip(mut key),
       2 => d.flip(mut signature),

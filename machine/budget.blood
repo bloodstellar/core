@@ -45,21 +45,30 @@ fn Price.of(p: Price, times: u64, size: u64) -> u64 {
   sum.saturating_add(p.slope.saturating_mul(size).saturating_mul(times) >> SLOPE_BITS)
 }
 
-/// What a call has used and may use.
+/// What many pieces cost in a version of the protocol. The oldest ones round down for each of them.
+fn Price.of_many(p: Price, version: u32, times: u64, size: u64) -> u64 {
+  if version < 22 { p.of(1, size).saturating_mul(times) } else { p.of(times, size) }
+}
+
+/// What a call has used and may use, by the rules of a version of the protocol.
 struct Budget {
+  version: u32 = VERSION
+  sizes: Sizes = SIZES_28
   work_prices: Vec<Price>
   memory_prices: Vec<Price>
   work: u64 = 0
   most_work: u64
   memory: u64 = 0
-  // memory can be given back, but what counts is the most that was in use
+  // from 28 on memory can be given back, but what counts is the most that was in use
   peak: u64 = 0
   most_memory: u64
   depth: u32 = 0
 }
 
-fn Budget.new(terms: stellar.apply.Terms, instructions: u32) -> Budget fails { stellar.xdr.Error } {
+fn Budget.new(version: u32, terms: stellar.apply.Terms, instructions: u32) -> Budget fails { stellar.xdr.Error } {
   Budget {
+    version,
+    sizes: sizes_of_version(version),
     work_prices: prices(terms.work)?,
     memory_prices: prices(terms.memory)?,
     most_work: instructions.to_u64(),
@@ -82,9 +91,9 @@ fn prices(wire: [u8]) -> Vec<Price> fails { stellar.xdr.Error } {
 
 /// Pays for `times` pieces of work of the same size. Fails if that is more than there is.
 fn Budget.pay_for(mut b: Budget, kind: u64, times: u64, size: u64) fails { Fault } {
-  b.work = b.work.saturating_add(b.work_prices[kind].of(times, size))
+  b.work = b.work.saturating_add(b.work_prices[kind].of_many(b.version, times, size))
   if b.work > b.most_work { fail OVER }
-  b.memory = b.memory.saturating_add(b.memory_prices[kind].of(times, size))
+  b.memory = b.memory.saturating_add(b.memory_prices[kind].of_many(b.version, times, size))
   b.peak = std.num.max(b.peak, b.memory)
   if b.memory > b.most_memory { fail OVER }
 }
@@ -106,7 +115,7 @@ fn Budget.pay_items(mut b: Budget, item: u64, n: u64) fails { Fault } {
   b.pay(COPY, item * n)?
 }
 
-fn Budget.give_back(mut b: Budget, bytes: u64) { b.memory = b.memory.saturating_sub(bytes) }
+fn Budget.give_back(mut b: Budget, bytes: u64) { if b.version >= 28 { b.memory = b.memory.saturating_sub(bytes) } }
 
 /// What a function may use before it has to ask again.
 fn Budget.fuel(b: Budget) -> u64 {
@@ -121,21 +130,16 @@ fn Budget.enter(mut b: Budget) fails { Fault } {
   b.depth += 1
 }
 
-// what the network says that things take in memory
+// what the network says that things take in memory, in all versions
 const LIST: u64 = 24
 const OUTCOME_LIST: u64 = 40
-const VALUE: u64 = 96
-const PAIR: u64 = 192
-const INSTANCE: u64 = 96
-const EXECUTABLE: u64 = 72
-const ADDRESS: u64 = 48
 const HASH: u64 = 32
-const KEY: u64 = 152
-const ENTRY: u64 = 288
 const HELD_ENTRY: u64 = 32
 const HANDLE: u64 = 8
 // a pointer that more than one can have
 const SHARED: u64 = 16
 const HANDLE_PAIR: u64 = 24
-const OBJECT: u64 = 64
-const CONTEXT: u64 = 552
+// what is added for being in a cell, for being absent, and for being an error in its place
+const CELL: u64 = 8
+const MAYBE: u64 = 8
+const OUTCOME: u64 = 16

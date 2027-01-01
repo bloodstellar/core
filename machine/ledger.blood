@@ -103,9 +103,13 @@ fn Host.extend(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails {
   let sequence = h.now.sequence
   let .Some(old) = h.store.lifetime(at) else { fail HOST_FAILED }
   if old < sequence { fail HOST_FAILED }
+  // up to version 28 a time that no ledger can have was a mistake of the network, and not cut
+  let is_too_late = more is .To { .. } && sequence.to_u64() + to.to_u64() > std.u32.MAX.to_u64()
+  if h.vs.b.version < 26 && is_too_late { fail .Of(.Context(.InternalError)) }
   let last = h.now.last_ledger()?
   // what is temporary has to end exactly when a contract says so
   if key is .ContractData(data) && data.durability is .Temporary && to > last - sequence { fail .Of(.Storage(.InvalidAction)) }
+  if h.vs.b.version <= 28 && is_too_late { fail .Of(.Context(.InternalError)) }
   let new = match more {
     .To { threshold, .. } => if old - sequence <= threshold { std.num.min(sequence.saturating_add(to), last) } else { old },
     .By { least, most, .. } => {

@@ -1,22 +1,25 @@
 namespace stellar.machine
 
-/// The version of the protocol whose rules are here.
+/// The newest version of the protocol whose rules are here.
 pub const VERSION: u32 = 30
 
-/// Contracts that are ready to run.
-pub struct Shop { ready: Map<stellar.apply.Name, Code> }
+/// The oldest version for which all calls are the same as on the official host.
+pub const OLDEST: u32 = 20
+
+/// Contracts that are ready to run in one version of the protocol.
+pub struct Shop { version: u32, ready: Map<stellar.apply.Name, Code> }
 
 /// Code that can run, and the version of the protocol that it was made for.
-struct Code { module: stellar.engine.Module, version: u32 }
+struct Code { module: stellar.engine.Module, version: u32, inputs: Inputs }
 
-pub fn Shop.new() -> Shop { Shop { ready: Map.new() } }
+pub fn Shop.new(version: u32) -> Shop { Shop { version, ready: Map.new() } }
 
 /// Makes a contract ready. Code that does not work is left out, a call of it says why.
 pub fn Shop.learn(mut shop: Shop, code: [u8]) {
   let name = stellar.apply.Name { hash: std.crypto.sha256(code) }
   if shop.ready.contains(name) { return }
-  // what new code has to have, old code has to have as well to stay ready
-  if (try make(code)).ok() is .Some(ready) && ready.module.can_be_counted() { let _ = shop.ready.put(name, ready) }
+  // what new code has to have, old code has to have as well to stay ready since version 26
+  if (try make(code, shop.version)).ok() is .Some(ready) && (shop.version < 26 || ready.module.can_be_counted()) { let _ = shop.ready.put(name, ready) }
 }
 
 pub fn Shop.forget(mut shop: Shop, name: stellar.apply.Name) { let _ = shop.ready.remove(name) }
@@ -31,8 +34,8 @@ const MOST_ARGS: u64 = 32
 const ABOUT: str = "contractenvmetav0"
 const BAD_CODE: Fault = .Of(.WasmVm(.InvalidInput))
 
-/// Reads the code of a contract and checks what the network wants of it.
-fn make(code: [u8]) -> Code fails { Fault } {
+/// Reads the code of a contract and checks what the network wants of it in a version of the protocol.
+fn make(code: [u8], ledger_version: u32) -> Code fails { Fault } {
   let module = stellar.engine.load(code) catch { _ => fail .Of(.WasmVm(.InvalidAction)) }
   for export in module.exports() { if export.kind == .Function && module.takes(export.index) > MOST_ARGS { fail BAD_CODE } }
   let about: Option<Vec<u8>> = .None
@@ -40,15 +43,16 @@ fn make(code: [u8]) -> Code fails { Fault } {
   let .Some(about) = about else { fail BAD_CODE }
   if about.is_empty() { fail BAD_CODE }
   // a kind that nobody knows is wrong before what follows it is too short
-  let w = Wire { bytes: about.clone() }
+  let w = Wire { bytes: about.clone(), version: ledger_version }
   if w.peek(0)? != 0 { fail BAD_VALUE }
   let at: u64 = 0
   let .ScEnvMetaKindInterfaceVersion(version) = stellar.xdr.ScEnvMetaEntry.read(about, mut at) catch { e => fail fault_of_wire(e) }
-  if version.protocol > VERSION || version.pre_release != 0 { fail BAD_CODE }
-  Code { module, version: version.protocol }
+  if version.protocol > ledger_version || version.pre_release != 0 { fail BAD_CODE }
+  let inputs = Inputs.of(module, code.len(), ledger_version)
+  Code { module, version: version.protocol, inputs }
 }
 
-/// Runs a call on its own. `shop` has the contracts of the ledger that are ready.
+/// Runs a call on its own. `shop` has the contracts of the ledger that are ready, and is for its version.
 pub fn call(
   shop: Shop,
   terms: stellar.apply.Terms,
@@ -56,11 +60,13 @@ pub fn call(
   tx: stellar.apply.Tx,
   scene: stellar.apply.Scene,
 ) -> Answer {
-  if header.ledger_version != VERSION { return .Unable("only version $VERSION of the protocol is built yet") }
+  let version = header.ledger_version
+  if version < OLDEST || version > VERSION { return .Unable("only versions $OLDEST to $VERSION of the protocol are built yet") }
+  if version != shop.version { return .Unable("the contracts are ready for version ${shop.version} of the protocol") }
   let .V1(data) = tx.body.ext else { return .Done(broken("the call has no resources")) }
   let .InvokeHostFunction(op) = tx.body.operations[0].body else { return .Done(broken("the transaction calls no contract")) }
-  let sizes = sizes_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
-  let budget = Budget.new(terms, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
+  let lengths = lengths_of(data.resources, op.host_function, op.auth) catch { e => return .Done(broken("the call has no wire form: $e")) }
+  let budget = Budget.new(version, terms, data.resources.instructions) catch { e => return .Done(broken("the prices cannot be read: $e")) }
   let job = Job {
     b: move budget,
     archival: terms.settings.archival,
@@ -68,16 +74,18 @@ pub fn call(
     time: header.scp_value.close_time,
     reserve: header.base_reserve,
     prices: Rent {
+      version,
       keep: terms.keep,
-      write: terms.write,
+      // there was one price for writing and for keeping
+      write: if version < 23 { terms.keep } else { terms.write },
       entry: terms.settings.storage.fee_write_ledger_entry,
       persistent: terms.settings.archival.persistent_rent_rate_denominator,
       temporary: terms.settings.archival.temp_rent_rate_denominator,
     },
   }
-  let yield = job.run(shop, sizes, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
+  let yield = job.run(shop, lengths, data.resources.footprint, op.host_function, op.auth, key_of_account(tx.body.operations[0].source_account ?? tx.body.source_account), scene) catch {
     Fault.Of(error) => {
-      let end: stellar.apply.End = if is_internal(error) { .Broken(words(error)) } else { .Failed(words(error)) }
+      let end: stellar.apply.End = if looks_broken(error, version) { .Broken(words(error)) } else { .Failed(words(error)) }
       return .Done(stellar.apply.Ran { end, instructions: job.b.work, memory: job.b.peak })
     },
   }
@@ -94,9 +102,9 @@ fn key_of_account(account: stellar.xdr.MuxedAccount) -> [u8; 32] {
 fn broken(move why: str) -> stellar.apply.Ran { stellar.apply.Ran { end: .Broken(why), instructions: 0, memory: 0 } }
 
 /// How long the parts of a call are in their wire form.
-struct Sizes { resources: u64, function: u64, permissions: Vec<u64> }
+struct Lengths { resources: u64, function: u64, permissions: Vec<u64> }
 
-fn sizes_of(resources: stellar.xdr.SorobanResources, function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> Sizes fails { stellar.xdr.Error } {
+fn lengths_of(resources: stellar.xdr.SorobanResources, function: stellar.xdr.HostFunction, auth: Vec<stellar.xdr.SorobanAuthorizationEntry>) -> Lengths fails { stellar.xdr.Error } {
   let out: Vec<u8> = []
   stellar.xdr.SorobanResources.write(resources, mut out)?
   let first = out.len()
@@ -108,7 +116,7 @@ fn sizes_of(resources: stellar.xdr.SorobanResources, function: stellar.xdr.HostF
     stellar.xdr.SorobanAuthorizationEntry.write(entry, mut out)?
     permissions.push(out.len() - before)
   }
-  Sizes { resources: first, function: second - first, permissions }
+  Lengths { resources: first, function: second - first, permissions }
 }
 
 /// One call from its beginning to its end.
@@ -127,33 +135,23 @@ fn Job.until(j: Job, ttl: u32) -> Option<u32> {
   if last > std.u32.MAX.to_u64() { .None } else { .Some(last.to_u32()) }
 }
 
-/// The values that come with what a transaction asks for.
-fn args_of(ask: stellar.xdr.HostFunction) -> Vec<stellar.xdr.ScVal> {
-  match ask {
-    .InvokeContract(call) => call.args.clone(),
-    .CreateContractV2(making) => making.constructor_args.clone(),
-    .CreateContract(_) | .UploadContractWasm(_) => [],
-  }
-}
-
 const SOURCE_SIZE: u64 = 36
-const PERMISSION: u64 = 400
 const SEED_SIZE: u64 = 64
 
 fn Job.run(
   mut j: Job,
   shop: Shop,
-  sizes: Sizes,
+  lengths: Lengths,
   footprint: stellar.xdr.LedgerFootprint,
   ask: stellar.xdr.HostFunction,
   auth: Vec<stellar.xdr.SorobanAuthorizationEntry>,
   source: [u8; 32],
   scene: stellar.apply.Scene,
 ) -> stellar.apply.Yield fails { Fault } {
-  j.b.pay(READ, sizes.resources)?
-  if sizes.resources > SHORT_WIRE {
-    need_short(footprint.read_only)?
-    need_short(footprint.read_write)?
+  j.b.pay(READ, lengths.resources)?
+  if is_doubtful(lengths.resources, j.b.version) {
+    need_keys(footprint.read_only, j.b.version)?
+    need_keys(footprint.read_write, j.b.version)?
   }
   let restored = Names.new(RESTORED_SIZE)
   for index in scene.restored {
@@ -165,19 +163,23 @@ fn Job.run(
   let store = Store.new()
   for key in footprint.read_write { store.allow(mut j.b, key, .Write)? }
   for key in footprint.read_only { store.allow(mut j.b, key, .Read)? }
-  let .Some(persistent_until) = j.until(j.archival.min_persistent_ttl) else { fail .Of(.Context(.InternalError)) }
+  let persistent_until = j.until(j.archival.min_persistent_ttl)
+  // before version 23 this only counted for a call that made something new
+  if j.b.version >= 23 && persistent_until.is_none() { fail .Of(.Context(.InternalError)) }
   let first = footprint.read_only.len()
   if scene.held.len() != first + footprint.read_write.len() { fail HOST_FAILED }
-  for i in 0..first { store.bring(mut j.b, footprint.read_only[i], scene.held[i], j.sequence)? }
-  for i in 0..footprint.read_write.len() { store.bring(mut j.b, footprint.read_write[i], scene.held[first + i], j.sequence)? }
-  store.pay_copy(mut j.b)?
-  j.b.pay_list(OUTCOME_LIST, PERMISSION, auth.len())?
-  for i in 0..auth.len() {
-    j.b.pay(READ, sizes.permissions[i])?
-    if sizes.permissions[i] > SHORT_WIRE { need(MOST_STEPS, steps_of_permission(auth[i]))? }
+  if j.b.version < 28 { store.bring_all(mut j.b, scene.held, j.sequence)? } else {
+    for i in 0..first { store.bring(mut j.b, footprint.read_only[i], scene.held[i], j.sequence)? }
+    for i in 0..footprint.read_write.len() { store.bring(mut j.b, footprint.read_write[i], scene.held[first + i], j.sequence)? }
   }
-  j.b.pay(READ, sizes.function)?
-  if sizes.function > SHORT_WIRE { for arg in args_of(ask) { need(MOST_STEPS - 3, steps_of(arg))? } }
+  store.pay_copy(mut j.b)?
+  j.b.pay_list(OUTCOME_LIST, j.b.sizes.permission + OUTCOME, auth.len())?
+  for i in 0..auth.len() {
+    j.b.pay(READ, lengths.permissions[i])?
+    if is_doubtful(lengths.permissions[i], j.b.version) { need_permission(auth[i], j.b.version)? }
+  }
+  j.b.pay(READ, lengths.function)?
+  if is_doubtful(lengths.function, j.b.version) { need_function(ask, j.b.version)? }
   j.b.pay(READ, SOURCE_SIZE)?
   // the budget goes with the host while the contract runs, and comes back in any case
   let empty = Budget { work_prices: [], memory_prices: [], most_work: 0, most_memory: 0 }
@@ -201,7 +203,7 @@ fn Job.run(
   let value = value?
   j.b.write_value(value, MOST_STEPS)?
   let store = h.store
-  let done = j.changes(mut store, footprint, scene, restored, persistent_until)?
+  let done = if j.b.version < 28 { j.changes_by_key(mut store, scene, restored, persistent_until ?? 0)? } else { j.changes(mut store, footprint, scene, restored, persistent_until ?? 0)? }
   let told: Vec<Vec<u8>> = Vec.with_capacity(events.len())
   for event in events {
     j.b.write_event(event)?

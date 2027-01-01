@@ -39,8 +39,10 @@ fn Values.permute<P: stellar.curves.Prime>(mut vs: Values, import: Import, a: [u
   let (n, outer, inner) = (index(a[2]), index(a[4]), index(a[5]))
   let size = match mixer { .Table(rows) => rows.len(), .Diagonal(items) => items.len() }
   if index(a[3]) != POWER || size != n || outer % 2 != 0 { fail BAD_PROOF }
-  if outer + inner > MOST_ROUNDS { fail TOO_LARGE }
-  if constants.len() != outer + inner || input.len() != n { fail BAD_PROOF }
+  if vs.b.version >= 26 && outer + inner > MOST_ROUNDS { fail TOO_LARGE }
+  // before version 26 the sum of the rounds was cut to 32 bits
+  let rounds = (outer + inner) & MOST_ROUNDS
+  if constants.len() != rounds || input.len() != n { fail BAD_PROOF }
   vs.b.pay_list(LIST, SCALAR, n)?
   let s = Sponge { state: move input, mixer: move mixer, constants: move constants, outer: outer / 2, inner }
   s.run(mut vs.b, work)?
@@ -108,6 +110,8 @@ fn Sponge.run<P: stellar.curves.Prime>(mut s: Sponge<P>, mut b: Budget, work: Sc
     }
     s.mix(mut b, work, is_full)?
   }
+  // with a sum that was cut there are more rounds than constants
+  if 2 * s.outer + s.inner > MOST_ROUNDS { fail NO_INDEX }
 }
 
 fn Sponge.add_constants<P: stellar.curves.Prime>(mut s: Sponge<P>, mut b: Budget, work: ScalarWork, round: u64, is_full: bool) fails { Fault } {

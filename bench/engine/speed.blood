@@ -20,7 +20,7 @@ fn time_one(name: str, move body: Vec<u8>, n: u64) needs { Official, std.sys.Std
   let m = stellar.engine.load(file) catch { stellar.engine.Refused { reason } => return std.sys.Stdio.eprintln(reason) }
   let host = Host { shared: false }
   let s = stellar.engine.Instance.new(m, (), mut host) catch { reason => return std.sys.Stdio.eprintln("$reason") }
-  let place = Official.open(file)
+  let place = Official.open(file, 0)
   let ours: u64 = std.u64.MAX
   let theirs: u64 = std.u64.MAX
   for _ in 0..5 {

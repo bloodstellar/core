@@ -30,7 +30,7 @@ fn Host.byte(mut h: Host, v: u64) -> u8 fails { Fault } {
   if index(v) > 255 {
     // the network makes a value out of the name of the argument before it says no
     h.vs.b.pay_list(LIST, 1, 1)?
-    h.vs.b.pay(ALLOC, OBJECT)?
+    h.vs.b.pay(ALLOC, h.vs.b.sizes.object)?
     fail TOO_LARGE
   }
   index(v).to_u8()
@@ -159,7 +159,7 @@ fn Host.name_among(mut h: Host, memory: [u8], a: [u64]) -> u64 fails { Fault } {
   h.vs.b.pay(COPY, HANDLE * index(a[2]))?
   let found: Option<u64> = .None
   for i in 0..index(a[2]) {
-    let text = text_at(memory, index(a[1]), i)?
+    let text = text_at(memory, index(a[1]), i, h.vs.b.version)?
     if h.vs.order_name(a[0], text)? is .Equal && found.is_none() { found = .Some(i) }
   }
   let .Some(i) = found else { fail .Of(.Value(.MissingValue)) }
@@ -170,7 +170,7 @@ fn Host.name_among(mut h: Host, memory: [u8], a: [u64]) -> u64 fails { Fault } {
 fn Host.read_wire(mut h: Host, v: u64) -> u64 fails { Fault } {
   h.vs.b.visit(1)?
   h.vs.b.pay(READ, h.vs.bytes(v)?.len())?
-  let w = Wire { bytes: h.vs.bytes(v)?.to_vec() }
+  let w = Wire { bytes: h.vs.bytes(v)?.to_vec(), version: h.vs.b.version }
   let value = w.all()?
   if !is_usable(value) { fail BAD_TYPE }
   h.vs.take_in(value)?

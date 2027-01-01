@@ -1,0 +1,255 @@
+namespace machine_bench
+
+// Finds the first piece of work that the two machines count differently. A call that may use too
+// little stops at the piece that is too much, and says how much it had used by then. So every piece
+// shows up when the call is made again and again with a limit just below the next one.
+
+/// A piece of work that a call pays for.
+@derive(Copy, Eq)
+struct Charge {
+  kind: u64
+  times: u64
+  bytes: u64
+  // what the contract itself had done since the piece before
+  steps: u64
+}
+
+/// Which of the two machines is asked.
+@derive(Copy, Eq)
+enum Side { Here, There }
+
+fn Case.allow(mut c: Case, instructions: u32) {
+  let .V1(data) = c.tx.body.ext else { return }
+  let resources = stellar.xdr.SorobanResources { instructions, ..data.resources.clone() }
+  c.tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { resources, ..data.clone() })
+}
+
+struct Walker {
+  side: Side
+  // the same call with two lists of prices: one counts pieces, the other one also their bytes
+  counted: Case
+  weighed: Case
+  used: u64 = 0
+  weight: u64 = 0
+  kinds: u64 = 0
+  // how many functions of the host have been called
+  calls: u64 = 0
+}
+
+enum Step {
+  Next(Charge)
+  // the call has come to its end
+  End
+  // the contract does more on its own than can be followed
+  Lost
+}
+
+/// The official names of all kinds of work, in the order of the network.
+const WORK: [str; 95] = [
+  "WasmInsnExec", "MemAlloc", "MemCpy", "MemCmp", "DispatchHostFunction", "VisitObject", "ValSer", "ValDeser",
+  "ComputeSha256Hash", "ComputeEd25519PubKey", "VerifyEd25519Sig", "VmInstantiation", "VmCachedInstantiation",
+  "InvokeVmFunction", "ComputeKeccak256Hash", "DecodeEcdsaCurve256Sig", "RecoverEcdsaSecp256k1Key", "Int256AddSub",
+  "Int256Mul", "Int256Div", "Int256Pow", "Int256Shift", "ChaCha20DrawBytes", "ParseWasmInstructions",
+  "ParseWasmFunctions", "ParseWasmGlobals", "ParseWasmTableEntries", "ParseWasmTypes", "ParseWasmDataSegments",
+  "ParseWasmElemSegments", "ParseWasmImports", "ParseWasmExports", "ParseWasmDataSegmentBytes",
+  "InstantiateWasmInstructions", "InstantiateWasmFunctions", "InstantiateWasmGlobals", "InstantiateWasmTableEntries",
+  "InstantiateWasmTypes", "InstantiateWasmDataSegments", "InstantiateWasmElemSegments", "InstantiateWasmImports",
+  "InstantiateWasmExports", "InstantiateWasmDataSegmentBytes", "Sec1DecodePointUncompressed", "VerifyEcdsaSecp256r1Sig",
+  "Bls12381EncodeFp", "Bls12381DecodeFp", "Bls12381G1CheckPointOnCurve", "Bls12381G1CheckPointInSubgroup",
+  "Bls12381G2CheckPointOnCurve", "Bls12381G2CheckPointInSubgroup", "Bls12381G1ProjectiveToAffine",
+  "Bls12381G2ProjectiveToAffine", "Bls12381G1Add", "Bls12381G1Mul", "Bls12381G1Msm", "Bls12381MapFpToG1",
+  "Bls12381HashToG1", "Bls12381G2Add", "Bls12381G2Mul", "Bls12381G2Msm", "Bls12381MapFp2ToG2", "Bls12381HashToG2",
+  "Bls12381Pairing", "Bls12381FrFromU256", "Bls12381FrToU256", "Bls12381FrAddSub", "Bls12381FrMul", "Bls12381FrPow",
+  "Bls12381FrInv", "Bn254EncodeFp", "Bn254DecodeFp", "Bn254G1CheckPointOnCurve", "Bn254G2CheckPointOnCurve",
+  "Bn254G2CheckPointInSubgroup", "Bn254G1ProjectiveToAffine", "Bn254G1Add", "Bn254G1Mul", "Bn254Pairing",
+  "Bn254FrFromU256", "Bn254FrToU256", "Bn254FrAddSub", "Bn254FrMul", "Bn254FrPow", "Bn254FrInv", "Bn254G1Msm",
+  "MlDsa44DecodeVerifyingKey", "MlDsa65DecodeVerifyingKey", "MlDsa87DecodeVerifyingKey", "MlDsa44DecodeSignature",
+  "MlDsa65DecodeSignature", "MlDsa87DecodeSignature", "VerifyMlDsa44Sig", "VerifyMlDsa65Sig", "VerifyMlDsa87Sig",
+]
+
+const WASM: u64 = 0
+const ALLOC: u64 = 1
+const DISPATCH: u64 = 4
+// what a piece costs, so that it stands out from the steps of the contract, which cost 1
+const PIECE: u64 = 1 << 14
+
+fn Walker.new(side: Side, c: Case) -> Walker {
+  let counted = c.clone()
+  counted.terms.settings.compute.tx_memory_limit = std.u32.MAX
+  let kinds = kinds_of(c.terms.work)
+  // memory can be given back, but only what was asked for as such, so that kind has no mark
+  counted.terms.memory = price_list([(if k == WASM || k == ALLOC { 0 } else { k.to_i64() }, 0) for k in 0..kinds_of(c.terms.memory)])
+  counted.terms.work = price_list([(if k == WASM { 1 } else { PIECE.to_i64() }, 0) for k in 0..kinds])
+  let weighed = counted.clone()
+  weighed.terms.work = price_list([if k == WASM { (1, 0) } else { (PIECE.to_i64(), 128) } for k in 0..kinds])
+  Walker { side, counted, weighed }
+}
+
+fn price_list(prices: Vec<(i64, i64)>) -> Vec<u8> {
+  let out: Vec<u8> = []
+  stellar.xdr.put_u32(mut out, prices.len().to_u32())
+  for (const_term, linear_term) in prices {
+    stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term, linear_term }, mut out)
+  }
+  out
+}
+
+fn run_on(side: Side, room: u64, shop: stellar.machine.Shop, c: Case) -> Option<stellar.apply.Ran> needs { stellar.apply.Contracts } {
+  if side == .There { return .Some(stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)) }
+  match stellar.machine.call(shop, c.terms, c.header, c.tx, c.scene) {
+    .Done(ran) => .Some(ran),
+    .Unable(_) => .None,
+  }
+}
+
+fn Walker.next(mut w: Walker, room: u64, shop: stellar.machine.Shop) -> Step needs { stellar.apply.Contracts } {
+  let most = std.num.max(w.used, w.weight) + PIECE - 1
+  if most > std.u32.MAX.to_u64() { return .Lost }
+  w.counted.allow((w.used + PIECE - 1).to_u32())
+  let .Some(ran) = run_on(w.side, room, shop, w.counted) else { return .End }
+  let more = ran.instructions.saturating_sub(w.used)
+  if more < PIECE { return if ends_early(ran) { .Lost } else { .End } }
+  let (times, steps) = (more / PIECE, more % PIECE)
+  let mark = ran.memory.saturating_sub(w.kinds) / times
+  w.weighed.allow((w.weight + PIECE - 1).to_u32())
+  let .Some(heavy) = run_on(w.side, room, shop, w.weighed) else { return .End }
+  let bytes = heavy.instructions.saturating_sub(w.weight).saturating_sub(more) / times
+  w.used = ran.instructions
+  w.weight = heavy.instructions
+  w.kinds = ran.memory
+  let kind = if mark == 0 { ALLOC } else { mark }
+  if kind == DISPATCH { w.calls += 1 }
+  .Next(Charge { kind, times, bytes, steps })
+}
+
+fn ends_early(ran: stellar.apply.Ran) -> bool { ran.end is .Failed(why) && why == OVER_LIMIT }
+
+const OVER_LIMIT: str = "Error(Budget, ExceededLimit)"
+
+fn Charge.show(c: Charge) -> str {
+  let name = if c.kind < WORK.len() { WORK[c.kind].clone() } else { "kind ${c.kind}" }
+  let text = name
+  if c.times != 1 { text.push(", ${c.times} times") }
+  if c.bytes != 0 { text.push(", ${c.bytes} bytes") }
+  if c.steps != 0 { text.push(", after ${c.steps} steps of the contract") }
+  text
+}
+
+fn Charge.name(c: Charge) -> str { Charge { kind: c.kind, times: 1, bytes: 0, steps: 0 }.show() }
+
+fn Step.name(s: Step) -> str { if s is .Next(c) { c.name() } else { s.show() } }
+
+fn Step.show(s: Step) -> str {
+  match s {
+    .Next(c) => c.show(),
+    .End => "the end of the call",
+    .Lost => "more than can be followed",
+  }
+}
+
+fn is_same_step(a: Step, b: Step) -> bool {
+  match (a, b) {
+    (.Next(x), .Next(y)) => x == y,
+    (.End, .End) | (.Lost, .Lost) => true,
+    _ => false,
+  }
+}
+
+const BEFORE: u64 = 12
+const AFTER: u64 = 10
+
+/// What differs, in one line for those who count such lines, and with what is around it.
+struct Finding { short: str, long: str }
+
+/// Follows a call on both machines up to the first difference.
+fn find(room: u64, shop: stellar.machine.Shop, c: Case) -> Finding needs { stellar.apply.Contracts } {
+  let (here, there) = (Walker.new(.Here, c), Walker.new(.There, c))
+  let n: u64 = 0
+  let last: Vec<str> = []
+  loop {
+    n += 1
+    let (ours, theirs) = (here.next(room, shop), there.next(room, shop))
+    if is_same_step(ours, theirs) {
+      if !(ours is .Next(_)) { return Finding { short: "all work is counted in the same way", long: "    ${n - 1} pieces of work are the same, then ${ours.show()}\n" } }
+      last.push("    ${columns("$n", ours.show(), "same")}\n")
+      continue
+    }
+    let long = "    ${columns("piece", "here", "official")}\n"
+    for line in last.view_of()[last.len().saturating_sub(BEFORE)..] { long.push(line) }
+    long.push("  > ${columns("$n", ours.show(), theirs.show())}\n")
+    let short = "${ours.name()}, and officially ${theirs.name()}, ${if there.calls == 0 { "before the contract asks for anything" } else if c.is_line && there.calls <= c.steps.len() { "in or after ${c.steps[there.calls - 1]}" } else { "in a play" }}"
+    if ours is .Next(x) && theirs is .Next(y) && x.kind == y.kind { short = short.replace(", and officially ${theirs.name()}", if x.bytes != y.bytes { " with other bytes" } else if x.times != y.times { " another number of times" } else { " after other steps" }) }
+    for i in 1..AFTER + 1 {
+      if ours is .Next(_) { ours = here.next(room, shop) }
+      if theirs is .Next(_) { theirs = there.next(room, shop) }
+      long.push("    ${columns("${n + i}", ours.show(), theirs.show())}\n")
+      if !(ours is .Next(_)) && !(theirs is .Next(_)) { break }
+    }
+    long.push("  functions of the host that were called before: ${there.calls}")
+    if c.is_line && there.calls > 0 && there.calls <= c.steps.len() { long.push(", the last one was ${c.steps[there.calls - 1]}") }
+    long.push("\n")
+    return Finding { short, long }
+  }
+}
+
+fn columns(first: str, second: str, third: str) -> str { "${padded(first, 6)}${padded(second, 58)}  $third" }
+
+fn padded(text: str, size: u64) -> str {
+  let out = text.clone()
+  while out.len() < size { out.push(" ") }
+  out
+}
+
+/// Prints every piece of work of a call, as the official host counts it.
+fn list_work(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  let w = Walker.new(.There, c)
+  let n: u64 = 0
+  loop {
+    n += 1
+    let step = w.next(room, shop)
+    std.sys.Stdio.eprintln("${padded("$n", 6)}${step.show()}${if step is .Next(x) && x.kind == DISPATCH && c.is_line && w.calls <= c.steps.len() { ": ${c.steps[w.calls - 1]}" } else { "" }}")
+    if !(step is .Next(_)) { return }
+  }
+}
+
+/// Prints how often each kind of work is counted, and with how many bytes, where that differs.
+fn totals(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  let kinds = kinds_of(c.terms.work)
+  for kind in 0..kinds {
+    for has_bytes in [false, true] {
+      let one = c.clone()
+      one.allow(std.u32.MAX)
+      one.terms.settings.compute.tx_memory_limit = std.u32.MAX
+      one.terms.work = price_list([if k != kind { (0, 0) } else if has_bytes { (0, 128) } else { (1, 0) } for k in 0..kinds])
+      one.terms.memory = price_list([(0, 0) for _ in 0..kinds_of(c.terms.memory)])
+      let (.Some(ours), .Some(theirs)) = (run_on(.Here, room, shop, one), run_on(.There, room, shop, one)) else { return }
+      if ours.instructions == theirs.instructions { continue }
+      let name = Charge { kind, times: 1, bytes: 0, steps: 0 }.name()
+      std.sys.Stdio.eprintln("  in all: $name ${ours.instructions} ${if has_bytes { "bytes" } else { "times" }}, officially ${theirs.instructions}")
+    }
+  }
+}
+
+/// Prints what was asked for.
+fn show_case(c: Case) needs { std.sys.Stdio } {
+  std.sys.Stdio.eprintln("  the code is ${if c.is_ready { "ready" } else { "not ready" }}, restored entries ${c.scene.restored}, ledger ${c.header.ledger_seq}")
+  std.sys.Stdio.eprintln("  what the contracts do: ${c.steps}")
+  let .InvokeHostFunction(op) = c.tx.body.operations[0].body else { return }
+  for entry in op.auth {
+    let (address, signature, extra) = match entry.credentials {
+      .SourceAccount => ("source", "", ""),
+      .Address(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "plain"),
+      .AddressV2(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "bound"),
+      .AddressWithDelegates(a) => (stellar.values.show(.Address(a.address_credentials.address)), stellar.values.show(a.address_credentials.signature), "shared by ${[(stellar.values.show(.Address(x.address)), stellar.values.show(x.signature), x.nested_delegates.len()) for x in a.delegates]}"),
+    }
+    std.sys.Stdio.eprintln("    permission of $address, $extra, signature $signature")
+  }
+  let (what, args): (str, Vec<stellar.xdr.ScVal>) = match op.host_function {
+    .InvokeContract(ask) => ("call ${std.text.from_utf8_lossy(ask.function_name)}", ask.args.clone()),
+    .CreateContract(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }}", []),
+    .CreateContractV2(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }} with", making.constructor_args.clone()),
+    .UploadContractWasm(code) => ("upload ${code.len()} bytes", []),
+  }
+  std.sys.Stdio.eprintln("  $what")
+  for arg in args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
+}

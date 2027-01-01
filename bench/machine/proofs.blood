@@ -53,7 +53,7 @@ fn Dice.exhibit(mut d: Dice, mut x: Exhibits, letter: u8) -> Option<Exhibit> {
 /// Changes a bit or the size, but seldom.
 fn Dice.bend(mut d: Dice, bytes: [u8]) -> Vec<u8> {
   let out = bytes.to_vec()
-  if d.often(93) || out.is_empty() { return out }
+  if d.is_right(93) || out.is_empty() { return out }
   match d.below(4) {
     0 => out.push(d.next().to_u8()),
     1 => out.truncate(out.len() - 1),

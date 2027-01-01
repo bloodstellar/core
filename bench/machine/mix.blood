@@ -58,6 +58,13 @@ fn Mix.push(mut m: Mix, x: u64) { put(mut m.body, number(x)) }
 
 fn Mix.number(mut m: Mix, x: u64) { m.push(x << 32 | 4) }
 
+/// Calls a function of the host, whose arguments are there.
+fn Mix.ask(mut m: Mix, mut p: Probe, f: u64) {
+  m.body.push(0x10)
+  leb(mut m.body, p.import(f))
+  p.steps.push("${HOST[f].0}.${HOST[f].1}")
+}
+
 fn Mix.load(mut m: Mix, at: u64) {
   m.body.push(0x20)
   leb(mut m.body, at)
@@ -83,7 +90,7 @@ fn Dice.mix(mut d: Dice, mut p: Probe, args: [stellar.xdr.ScVal], wire: u64) -> 
       d.keep(mut m, 'V')
       continue
     }
-    let f = d.below(HOST.len())
+    let f = d.host_function()
     d.call(mut m, mut p, f, 2)
     d.keep(mut m, std.bytes.of_str(HOST[f].3)[0])
   }
@@ -101,43 +108,89 @@ fn Dice.keep(mut _d: Dice, mut m: Mix, letter: u8) {
 }
 
 fn Dice.call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64, depth: u64) {
-  if d.often(4) || !d.fitting_call(mut m, mut p, f) { for letter in std.bytes.of_str(HOST[f].2) { d.argument(mut m, mut p, letter, depth) } }
-  m.body.push(0x10)
-  leb(mut m.body, p.import(f))
-  p.steps.push("${HOST[f].0}.${HOST[f].1}")
+  if d.slips(25) || !(d.fitting_call(mut m, mut p, f) || d.filled_call(mut m, mut p, f, depth)) { for letter in std.bytes.of_str(HOST[f].2) { d.argument(mut m, mut p, letter, depth) } }
+  m.ask(mut p, f)
+}
+
+// functions that fail with a list that has nothing in it, or with a map that has not got the key
+const NEEDS_ITEM: str = "v.1 v.2 v.5 v.7 v.8 v.9 v.0"
+const NEEDS_KEY: str = "m.1 m.2"
+
+/// Puts the arguments of a function there that wants to find something, after it was put in.
+fn Dice.filled_call(mut d: Dice, mut m: Mix, mut p: Probe, f: u64, depth: u64) -> bool {
+  let name = "${HOST[f].0}.${HOST[f].1}"
+  if depth == 0 || d.often(if d.is_calm { 15 } else { 50 }) { return false }
+  let letters = std.bytes.of_str(HOST[f].2)
+  if NEEDS_ITEM.contains(name) {
+    d.call(mut m, mut p, find_host("v", "6"), depth - 1)
+    for letter in letters[1..] { d.argument(mut m, mut p, letter, depth) }
+    return true
+  }
+  if name == "b.j" {
+    let text = d.symbol()
+    m.number(PIECES_AT + p.pieces.len())
+    m.number(text.len())
+    p.pieces.push_bytes(text)
+    return true
+  }
+  if name == "b.m" {
+    m.push(small_name(NAMES[1 + d.below(5)]))
+    m.number(NAMES_AT)
+    m.number(NAME_COUNT)
+    return true
+  }
+  if name == "v.h" {
+    // as many as the list has
+    m.number(VALUES_AT)
+    m.number(m.size)
+    m.ask(mut p, find_host("v", "g"))
+    m.number(VALUES_AT)
+    m.number(m.size)
+    return true
+  }
+  if !NEEDS_KEY.contains(name) { return false }
+  let key = m.kept[d.below(m.kept.len())].at
+  d.argument(mut m, mut p, '<', depth)
+  m.load(key)
+  d.argument(mut m, mut p, 'V', depth)
+  m.ask(mut p, find_host("m", "0"))
+  m.load(key)
+  true
 }
 
 fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) {
-  if d.below(400) == 0 { return m.push(d.odd_value()) }
+  if d.slips(400) { return m.push(d.odd_value()) }
   match letter {
-    'n' => { return m.number(if d.often(50) { m.size } else if d.often(90) { d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
-    'k' => { return m.number(if d.often(80) { NAMES_AT } else if d.often(90) { NAMES_AT + 8 * d.below(4) } else { d.number() & 0xFFFF_FFFF }) },
-    'v' => { return m.number(if d.often(98) { VALUES_AT + 8 * d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
-    'm' => { return m.number(if d.often(40) { WIRE_AT } else if d.often(97) { d.below(NAMES_AT) } else { d.number() & 0xFFFF_FFFF }) },
-    'y' => { return m.number(d.below(258)) },
-    't' => { return m.number(if d.often(70) { d.below(5_000) } else { d.number() & 0xFFFF_FFFF }) },
-    'p' => { return m.push(if d.often(99) { d.below(3) } else { 3 }) },
+    'n' => { return m.number(if d.often(50) { m.size } else if d.is_right(90) { d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
+    // a place in something that may be short
+    'j' => { return m.number(if d.often(70) { 0 } else if d.often(60) { 1 } else if d.is_right(80) { d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
+    'k' => { return m.number(if d.often(80) { NAMES_AT } else if d.is_right(90) { NAMES_AT + 8 * d.below(4) } else { d.number() & 0xFFFF_FFFF }) },
+    'v' => { return m.number(if d.is_right(98) { VALUES_AT + 8 * d.below(8) } else { d.number() & 0xFFFF_FFFF }) },
+    'm' => { return m.number(if d.often(40) { WIRE_AT } else if d.is_right(97) { d.below(NAMES_AT) } else { d.number() & 0xFFFF_FFFF }) },
+    'y' => { return m.number(d.below(if d.is_calm { 256 } else { 258 })) },
+    't' => { return m.number(if d.is_right(70) { d.below(5_000) } else { d.number() & 0xFFFF_FFFF }) },
+    'p' => { return m.push(if d.is_right(99) { d.below(3) } else { 3 }) },
     'E' => { return m.push(if d.often(80) { d.number() << 32 | 3 } else { d.below(10) << 32 | d.below(10) << 8 | 3 }) },
-    'l' => { return m.number(if d.often(80) { d.below(200) } else if d.often(80) { d.below(4_000) } else { d.number() & 0xFFFF_FFFF }) },
-    'e' => { return m.number(if d.often(80) { d.below(6) } else if d.often(80) { d.below(260) } else { d.number() & 0xFFFF_FFFF }) },
-    's' => { return m.number(if d.often(96) { d.below(257) } else { d.number() & 0xFFFF_FFFF }) },
-    'r' => { return m.number(if d.often(92) { m.exhibits.hint } else { d.below(6) }) },
+    'l' => { return m.number(if d.often(80) { d.below(200) } else if d.is_right(80) { d.below(4_000) } else { d.number() & 0xFFFF_FFFF }) },
+    'e' => { return m.number(if d.often(80) { d.below(6) } else if d.is_right(80) { d.below(if d.is_calm { 60 } else { 260 }) } else { d.number() & 0xFFFF_FFFF }) },
+    's' => { return m.number(if d.is_right(96) { d.below(if d.is_calm { 256 } else { 257 }) } else { d.number() & 0xFFFF_FFFF }) },
+    'r' => { return m.number(if d.is_right(92) { m.exhibits.hint } else { d.below(6) }) },
     'o' => { if d.often(80) { return m.push(if d.often(50) { 0 } else { d.below(100) }) } },
     'h' => { if d.often(80) { return m.push(if d.often(30) { std.u64.MAX - d.below(2) } else { 1 << 63 | d.next() }) } },
     'f' | 'g' => { if d.often(80) { return d.factor(mut m, mut p, letter == 'g') } },
     'K' | 'X' | 'Z' | 'G' | 'D' | 'H' | 'I' | 'J' | 'L' | 'T' | 'M' => {
-      if d.exhibit(mut m.exhibits, letter) is .Some(e) && d.often(97) {
+      if d.exhibit(mut m.exhibits, letter) is .Some(e) && d.is_right(97) {
         m.number(e.at)
         m.number(e.size)
         // an address can be a string or bytes
         let maker = if (letter == 'T' || letter == 'M') && d.often(50) { "i" } else { "3" }
-        m.body.push(0x10)
-        leb(mut m.body, p.import(find_host("b", maker)))
+        m.ask(mut p, find_host("b", maker))
         return
       }
     },
     'Q' => { if d.often(50) { return d.call(mut m, mut p, find_host("a", "7"), 0) } },
-    'q' => { if d.often(90) { return m.load(d.below(PARAMS)) } },
+    'w' => { if d.is_right(80) { return m.wire_form(mut p) } },
+    'q' => { if d.is_right(90) { return m.load(d.below(PARAMS)) } },
     'R' => { if d.often(60) { return m.push(d.number()) } },
     _ => {},
   }
@@ -148,21 +201,14 @@ fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) 
     'g' => 'd',
     'T' | 'M' => if d.often(80) { '9' } else { 'V' },
     'Q' => if d.often(90) && m.has_numbered() { '>' } else if d.often(90) { '=' } else { 'V' },
-    'K' | 'X' | 'Z' | 'G' | 'D' | 'H' | 'I' | 'J' | 'L' => '8',
+    'w' | 'K' | 'X' | 'Z' | 'G' | 'D' | 'H' | 'I' | 'J' | 'L' => '8',
     _ => letter,
   }
   let fitting: Vec<u64> = [k.at for k in m.kept if stands_for(k.letter, wanted)]
   if !fitting.is_empty() && d.often(80) { return m.load(fitting[d.below(fitting.len())]) }
-  if depth > 0 && d.often(97) {
-    if wanted == '8' && d.often(20) {
-      // the wire form of a value, which another function can read
-      m.number(WIRE_AT)
-      m.number(m.wire)
-      m.body.push(0x10)
-      leb(mut m.body, p.import(find_host("b", "3")))
-      return
-    }
-    let makers: Vec<u64> = [i for i in 0..HOST.len() if stands_for(std.bytes.of_str(HOST[i].3)[0], wanted) && (wanted != 'V' || d.often(10))]
+  if depth > 0 && d.is_right(97) {
+    if wanted == '8' && d.often(20) { return m.wire_form(mut p) }
+    let makers: Vec<u64> = [i for i in 0..HOST.len() if HOST[i].4 <= d.version && stands_for(std.bytes.of_str(HOST[i].3)[0], wanted) && (wanted != 'V' || d.often(10))]
     if !makers.is_empty() { return d.call(mut m, mut p, makers[d.below(makers.len())], depth - 1) }
   }
   match wanted {
@@ -175,6 +221,13 @@ fn Dice.argument(mut d: Dice, mut m: Mix, mut p: Probe, letter: u8, depth: u64) 
     // there is nothing that could be right
     _ => m.load(d.below(PARAMS)),
   }
+}
+
+/// The wire form of a value, which another function can read.
+fn Mix.wire_form(mut m: Mix, mut p: Probe) {
+  m.number(WIRE_AT)
+  m.number(m.wire)
+  m.ask(mut p, find_host("b", "3"))
 }
 
 const NAMED: [str; 5] = ["mix", "echo", "put", "get", "stop"]
@@ -212,8 +265,7 @@ fn Dice.factor(mut d: Dice, mut m: Mix, mut p: Probe, has_sign: bool) {
     let parts = d.below(4)
     for i in 0..4 { m.push(if i < parts { above } else { d.number() }) }
   }
-  m.body.push(0x10)
-  leb(mut m.body, p.import(find_host("i", if has_sign { "g" } else { "9" })))
+  m.ask(mut p, find_host("i", if has_sign { "g" } else { "9" }))
 }
 
 fn find_host(module: str, name: str) -> u64 {
@@ -235,9 +287,9 @@ fn Dice.memory(mut d: Dice, wire: Vec<u8>) -> Vec<u8> {
   // most of the time they are in order
   let skipped = d.below(2)
   for i in 0..NAME_COUNT {
-    let (start, size) = texts[if d.below(80) == 0 { d.below(NAMES.len()) } else { i + skipped }]
+    let (start, size) = texts[if d.slips(80) { d.below(NAMES.len()) } else { i + skipped }]
     let slice = size << 32 | start
-    if d.below(1_000) == 0 { slice = d.number() }
+    if d.slips(1_000) { slice = d.number() }
     set_long(mut out, NAMES_AT + 8 * i, slice)
   }
   for i in 0..32 {
@@ -247,7 +299,7 @@ fn Dice.memory(mut d: Dice, wire: Vec<u8>) -> Vec<u8> {
       3 | 4 => d.next() << 8 | 6 + d.below(8),
       5 => d.below(3),
       6 => d.below(1 << 18) << 8 | 14,
-      _ => if d.often(10) { d.odd_value() } else { d.below(100) << 8 | 6 },
+      _ => if d.slips(10) { d.odd_value() } else { d.below(100) << 8 | 6 },
     }
     set_long(mut out, VALUES_AT + 8 * i, v)
   }

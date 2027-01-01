@@ -10,7 +10,8 @@ const STEPS_OF_MAP: u64 = 5
 
 const TOO_LONG: Fault = .Of(.Context(.ExceededLimit))
 
-struct Wire { bytes: Vec<u8>, at: u64 = 0 }
+/// Bytes, and the version of the protocol that says what can be in them.
+struct Wire { bytes: Vec<u8>, at: u64 = 0, version: u32 }
 
 fn fault_of_wire(e: stellar.xdr.Error) -> Fault { if e is .End | .Depth { TOO_LONG } else { BAD_VALUE } }
 
@@ -87,7 +88,7 @@ fn Wire.value(mut w: Wire, left: u64) -> stellar.xdr.ScVal fails { Fault } {
     },
     20 => .LedgerKeyContractInstance,
     21 => .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: w.long()?.to_i64() }),
-    22 => .ExecutableTag(w.text(left, stellar.xdr.NO_LIMIT)?),
+    22 if w.version >= 28 => .ExecutableTag(w.text(left, stellar.xdr.NO_LIMIT)?),
     _ => { fail BAD_VALUE },
   }
 }
@@ -103,14 +104,38 @@ fn Wire.pairs(mut w: Wire, left: u64) -> Option<Vec<stellar.xdr.ScMapEntry>> fai
   .Some(pairs)
 }
 
-/// The most steps that it takes to get to the end of an address.
-const STEPS_OF_ADDRESS: u64 = 5
+// what kind of address it is takes these, before anything of it
+const STEPS_OF_KIND: u64 = 3
+
+/// The last kind of address that a version knows.
+fn last_kind(version: u32) -> u32 { if version >= 30 { 5 } else if version >= 23 { 4 } else { 1 } }
+
+/// How many steps it takes to get to the end of an address of a kind, or only to the kind if the
+/// version does not know it. The hash of a contract has a type of its own since version 23, which is
+/// one step more.
+fn steps_of_address(kind: u32, version: u32) -> u64 {
+  if kind > last_kind(version) { return STEPS_OF_KIND }
+  if kind == 0 || kind == 5 { 5 } else if version < 23 { 3 } else { 4 }
+}
+
+fn kind_of(address: stellar.xdr.ScAddress) -> u32 {
+  match address {
+    .Account(_) => 0,
+    .Contract(_) => 1,
+    .MuxedAccount(_) => 2,
+    .ClaimableBalance(_) => 3,
+    .LiquidityPool(_) => 4,
+    .MuxedContract(_) => 5,
+  }
+}
 
 fn Wire.address(mut w: Wire, left: u64) -> stellar.xdr.ScAddress fails { Fault } {
-  need(left, STEPS_OF_ADDRESS)?
+  need(left, STEPS_OF_KIND)?
   let kind = w.peek(0)?
   // accounts and balances have a type of their own, and there is only one
-  if kind > 5 || (kind == 0 || kind == 3) && w.peek(4)? != 0 { fail BAD_VALUE }
+  if kind > last_kind(w.version) { fail BAD_VALUE }
+  need(left, steps_of_address(kind, w.version))?
+  if (kind == 0 || kind == 3) && w.peek(4)? != 0 { fail BAD_VALUE }
   stellar.xdr.ScAddress.read(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) }
 }
 
@@ -119,7 +144,7 @@ fn Wire.executable(mut w: Wire, left: u64) -> stellar.xdr.ContractExecutable fai
   match w.number()? {
     0 => .Wasm(stellar.xdr.read_array32(w.bytes, mut w.at) catch { e => fail fault_of_wire(e) }),
     1 => .StellarAsset,
-    2 => {
+    2 if w.version >= 28 => {
       let executable_owner = w.address(left - 2)?
       .ExternalRef(stellar.xdr.ContractExecutableExternalRef { executable_owner, tag: w.text(left - 1, stellar.xdr.NO_LIMIT)? })
     },
@@ -131,57 +156,145 @@ fn Wire.executable(mut w: Wire, left: u64) -> stellar.xdr.ContractExecutable fai
 const SHORT_WIRE: u64 = 1_000
 
 /// How many steps it takes to get to the end of a value.
-fn steps_of(v: stellar.xdr.ScVal) -> u64 {
+fn steps_of(v: stellar.xdr.ScVal, version: u32) -> u64 {
   match v {
     .Vec(.Some(items)) => {
       let most: u64 = 1
-      for item in items { most = std.num.max(most, steps_of(item)) }
+      for item in items { most = std.num.max(most, steps_of(item, version)) }
       STEPS_OF_LIST + most
     },
-    .Map(pairs) => 1 + steps_of_pairs(pairs),
-    .ContractInstance(instance) => std.num.max(if instance.executable is .ExternalRef(_) { 9 } else { 5 }, 2 + steps_of_pairs(instance.storage)),
-    .Bytes(_) | .String(_) | .Symbol(_) | .ExecutableTag(_) | .SError(_) => 4,
-    .Address(_) => STEPS_OF_ADDRESS + 1,
+    .Map(pairs) => 1 + steps_of_pairs(pairs, version),
+    .ContractInstance(instance) => std.num.max(2 + steps_of_code(instance.executable, version), 2 + steps_of_pairs(instance.storage, version)),
+    .Bytes(_) | .String(_) | .Symbol(_) | .SError(_) => 4,
+    .ExecutableTag(_) => if version < 28 { 3 } else { 4 },
+    .Address(address) => 1 + steps_of_address(kind_of(address), version),
     _ => 3,
   }
 }
 
-fn steps_of_pairs(pairs: Option<Vec<stellar.xdr.ScMapEntry>>) -> u64 {
+fn steps_of_code(code: stellar.xdr.ContractExecutable, version: u32) -> u64 {
+  if code is .ExternalRef(other) && version >= 28 { 2 + steps_of_address(kind_of(other.executable_owner), version) } else { 3 }
+}
+
+fn steps_of_pairs(pairs: Option<Vec<stellar.xdr.ScMapEntry>>, version: u32) -> u64 {
   let .Some(list) = pairs else { return 2 }
   let most: u64 = 0
-  for pair in list { most = std.num.max(most, std.num.max(steps_of(pair.key), steps_of(pair.val))) }
+  for pair in list { most = std.num.max(most, std.num.max(steps_of(pair.key, version), steps_of(pair.val, version))) }
   STEPS_OF_MAP - 1 + most
 }
 
-/// Fails if a key of a footprint is too deep.
-fn need_short(keys: Vec<stellar.xdr.LedgerKey>) fails { Fault } { for key in keys { if key is .ContractData(data) { need(MOST_STEPS - 5, steps_of(data.key))? } } }
+/// If something with a wire form of so many bytes can be too deep, or newer than the version.
+fn is_doubtful(size: u64, version: u32) -> bool { size > SHORT_WIRE || version < VERSION }
 
-/// How many steps it takes to get to the end of a permission.
-fn steps_of_permission(v: stellar.xdr.SorobanAuthorizationEntry) -> u64 {
-  let proof = match v.credentials {
-    .SourceAccount => 4,
-    .Address(c) | .AddressV2(c) => 3 + steps_of(c.signature),
-    .AddressWithDelegates(c) => std.num.max(4 + steps_of(c.address_credentials.signature), 3 + steps_of_signers(c.delegates)),
-  }
-  std.num.max(proof, 1 + steps_of_invocation(v.root_invocation))
+// These fail if something is too deep for the network, or newer than its version. They look at it in the
+// order in which it is read, as the first thing that is wrong says how the call ends. `left` is how
+// many steps the network still goes, from the start of what is looked at.
+
+fn need_address(address: stellar.xdr.ScAddress, left: u64, version: u32) fails { Fault } {
+  let kind = kind_of(address)
+  need(left, steps_of_address(kind, version))?
+  if kind > last_kind(version) { fail BAD_VALUE }
 }
 
-fn steps_of_signers(list: Vec<stellar.xdr.SorobanDelegateSignature>) -> u64 {
-  let most: u64 = 1
+fn need_value(v: stellar.xdr.ScVal, left: u64, version: u32) fails { Fault } {
+  let is_known = stellar.apply.value_since(v) <= version
+  let is_short = steps_of(v, version) <= left
+  if is_known && is_short { return }
+  if is_known { fail TOO_LONG }
+  if is_short { fail BAD_VALUE }
+  // only reading it says which of the two comes first
+  let bytes: Vec<u8> = []
+  stellar.xdr.ScVal.write(v, mut bytes) catch { e => fail fault_of_wire(e) }
+  let w = Wire { bytes, version }
+  let _ = w.value(left)?
+}
+
+fn need_code(code: stellar.xdr.ContractExecutable, left: u64, version: u32) fails { Fault } {
+  need(left, 3)?
+  let .ExternalRef(named) = code else { return }
+  if version < 28 { fail BAD_VALUE }
+  need_address(named.executable_owner, left - 2, version)?
+  need(left, 5)?
+}
+
+fn need_making(from: stellar.xdr.ContractIdPreimage, code: stellar.xdr.ContractExecutable, left: u64, version: u32) fails { Fault } {
+  need(left, 5)?
+  match from {
+    .Address(a) => need_address(a.address, left - 3, version)?,
+    .Asset(.Native) => {},
+    .Asset(_) => need(left, 8)?,
+  }
+  need_code(code, left - 1, version)?
+}
+
+/// The same for a function of the host that a transaction calls.
+fn need_function(ask: stellar.xdr.HostFunction, version: u32) fails { Fault } {
+  let left = MOST_STEPS - 1
+  match ask {
+    .InvokeContract(call) => {
+      need_address(call.contract_address, left - 1, version)?
+      for arg in call.args { need_value(arg, left - 2, version)? }
+    },
+    .CreateContract(c) => need_making(c.contract_id_preimage, c.executable, left, version)?,
+    .CreateContractV2(c) => {
+      if version < 22 { fail BAD_VALUE }
+      need_making(c.contract_id_preimage, c.executable, left, version)?
+      for arg in c.constructor_args { need_value(arg, left - 2, version)? }
+    },
+    .UploadContractWasm(_) => {},
+  }
+}
+
+fn need_keys(keys: Vec<stellar.xdr.LedgerKey>, version: u32) fails { Fault } {
+  for key in keys {
+    if key is .ContractData(data) {
+      need_address(data.contract, MOST_STEPS - 5, version)?
+      need_value(data.key, MOST_STEPS - 5, version)?
+    } else if stellar.apply.key_since(key) > version { fail BAD_VALUE }
+  }
+}
+
+fn need_permission(v: stellar.xdr.SorobanAuthorizationEntry, version: u32) fails { Fault } {
+  let left = MOST_STEPS - 1
+  if version < 27 && v.credentials is .AddressV2(_) | .AddressWithDelegates(_) { fail BAD_VALUE }
+  match v.credentials {
+    .SourceAccount => {},
+    .Address(c) | .AddressV2(c) => {
+      need_address(c.address, left - 2, version)?
+      need_value(c.signature, left - 2, version)?
+    },
+    .AddressWithDelegates(c) => {
+      need_address(c.address_credentials.address, left - 3, version)?
+      need_value(c.address_credentials.signature, left - 3, version)?
+      need_signers(c.delegates, left - 2, version)?
+    },
+  }
+  need_invocation(v.root_invocation, left, version)?
+}
+
+fn need_signers(list: Vec<stellar.xdr.SorobanDelegateSignature>, left: u64, version: u32) fails { Fault } {
+  need(left, 2)?
   for s in list {
-    most = std.num.max(most, 1 + std.num.max(STEPS_OF_ADDRESS, std.num.max(steps_of(s.signature), steps_of_signers(s.nested_delegates))))
+    need_address(s.address, left - 2, version)?
+    need_value(s.signature, left - 2, version)?
+    need_signers(s.nested_delegates, left - 2, version)?
   }
-  1 + most
 }
 
-fn steps_of_invocation(v: stellar.xdr.SorobanAuthorizedInvocation) -> u64 {
-  let most: u64 = 8
-  let args = match v.function {
-    .ContractFn(f) => f.args.clone(),
-    .CreateContractHostFn(_) => [],
-    .CreateContractV2HostFn(c) => c.constructor_args.clone(),
+fn need_invocation(v: stellar.xdr.SorobanAuthorizedInvocation, left: u64, version: u32) fails { Fault } {
+  need(left, 4)?
+  match v.function {
+    .ContractFn(f) => {
+      need_address(f.contract_address, left - 3, version)?
+      need(left, 6)?
+      for arg in f.args { need_value(arg, left - 4, version)? }
+    },
+    .CreateContractHostFn(c) => need_making(c.contract_id_preimage, c.executable, left - 2, version)?,
+    .CreateContractV2HostFn(c) => {
+      if version < 22 { fail BAD_VALUE }
+      need_making(c.contract_id_preimage, c.executable, left - 2, version)?
+      for arg in c.constructor_args { need_value(arg, left - 4, version)? }
+    },
   }
-  for arg in args { most = std.num.max(most, 4 + steps_of(arg)) }
-  for below in v.sub_invocations { most = std.num.max(most, 2 + steps_of_invocation(below)) }
-  most
+  for below in v.sub_invocations { need_invocation(below, left - 2, version)? }
 }

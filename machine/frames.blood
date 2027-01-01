@@ -35,7 +35,7 @@ fn Host.enter_frame(mut h: Host, move frame: Frame) -> Mark fails { Fault } {
   if h.callers.len() >= MOST_CALLS { fail TOO_DEEP }
   let auth = h.enter_auth(frame)?
   h.store.pay_copy(mut h.vs.b)?
-  h.vs.b.pay_list(LIST, CONTEXT, 1)?
+  h.vs.b.pay_list(LIST, h.vs.b.sizes.context, 1)?
   h.callers.push(std.mem.replace(mut h.frame, move frame))
   Mark { changes: h.store.changes.len(), events: h.events.len(), auth }
 }
@@ -58,7 +58,8 @@ fn Host.leave_frame(mut h: Host, mark: Mark, end: Result<u64, Fault>) -> u64 fai
 /// Makes what a call has done count, if it did not end with an error.
 fn Host.keep_work(mut h: Host, end: u64) -> u64 fails { Fault } {
   let result = no_error(end)?
-  if h.save_own()? { h.refresh_callers()? }
+  // up to version 24 a call of the same contract that still runs goes on with what it had before
+  if h.save_own()? && h.vs.b.version >= 25 { h.refresh_callers()? }
   result
 }
 
@@ -104,7 +105,8 @@ fn Host.call_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, mo
   }
   if h.calls_since(contract) is .Some(n) {
     if way != .Check || n > 0 { fail FORBIDDEN }
-    h.save_own()?
+    // before that a contract that asked itself did not see what it had just stored
+    if h.vs.b.version >= 25 { h.save_own()? }
   }
   h.run_contract(shop, contract, name, text, move args, way)?
 }
@@ -151,7 +153,7 @@ fn Host.on_call(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fails 
 /// What a value that is an address stands for.
 fn Host.address_of(mut h: Host, v: u64) -> stellar.xdr.ScAddress fails { Fault } {
   h.vs.b.visit(1)?
-  h.vs.b.pay(COPY, ADDRESS)?
+  h.vs.b.pay(COPY, h.vs.b.sizes.address)?
   let .Address(address) = h.vs.one(v)? else { fail .Of(.Object(.InternalError)) }
   address
 }

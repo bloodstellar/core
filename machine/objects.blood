@@ -15,6 +15,8 @@ struct Pair { key: u64, val: u64 }
 struct Values {
   b: Budget
   things: Vec<Thing>
+  // if a name for the ledger is being made. Before version 26 this stays so if it goes wrong
+  is_naming: bool = false
 }
 
 fn handle(type: u64, index: u64) -> u64 { (index << 1 | 1) << HALF | type }
@@ -22,7 +24,7 @@ fn handle(type: u64, index: u64) -> u64 { (index << 1 | 1) << HALF | type }
 fn index_of(v: u64) -> u64 { v >> HALF + 1 }
 
 fn Values.add(mut vs: Values, type: u64, move thing: Thing) -> u64 fails { Fault } {
-  vs.b.pay(ALLOC, OBJECT)?
+  vs.b.pay(ALLOC, vs.b.sizes.object)?
   vs.things.push(move thing)
   handle(type, vs.things.len() - 1)
 }
@@ -69,8 +71,8 @@ fn Values.take_in_object(mut vs: Values, v: stellar.xdr.ScVal) -> u64 fails { Fa
       if text.len() > MOST_LETTERS || !is_name(text) { fail BAD_VALUE }
       type
     },
-    .Address(.Account(_)) | .Address(.Contract(_)) => vs.b.shallow(ADDRESS, ADDRESS_OBJECT)?,
-    .Address(.MuxedAccount(_)) | .Address(.MuxedContract(_)) => vs.b.shallow(ADDRESS, MUXED_OBJECT)?,
+    .Address(.Account(_)) | .Address(.Contract(_)) => vs.b.shallow(vs.b.sizes.address, ADDRESS_OBJECT)?,
+    .Address(.MuxedAccount(_)) | .Address(.MuxedContract(_)) => vs.b.shallow(vs.b.sizes.address, MUXED_OBJECT)?,
     .Address(_) => { fail .Of(.Object(.UnexpectedType)) },
     _ => { fail BAD_TYPE },
   }
@@ -119,13 +121,21 @@ fn Values.give_out(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal fails 
   made
 }
 
+/// Makes a value of a contract the name of something in the ledger.
+fn Values.give_out_name(mut vs: Values, v: u64) -> stellar.xdr.ScVal fails { Fault } {
+  if vs.b.version < 26 { vs.is_naming = true }
+  let name = vs.give_out(v, .Key)?
+  vs.is_naming = false
+  name
+}
+
 fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal fails { Fault } {
   let at = index_of(v)
   vs.b.visit(1)?
   match vs.things[at] {
     .List(list) => {
       let n = list.len()
-      vs.b.pay_list(LIST, VALUE, n)?
+      vs.b.pay_list(LIST, vs.b.sizes.value, n)?
       let items: Vec<stellar.xdr.ScVal> = Vec.with_capacity(n)
       for i in 0..n { items.push(vs.give_out(vs.item(at, i), use)?) }
       .Vec(.Some(move items))
@@ -133,7 +143,7 @@ fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal
     .Table(table) => {
       vs.b.pay_table(table.len())?
       let table = table.clone()
-      .Map(.Some(vs.give_out_pairs(table, use, use)?))
+      .Map(.Some(vs.give_out_pairs(table, use)?))
     },
     .One(value) => {
       match value {
@@ -142,8 +152,8 @@ fn Values.give_out_object(mut vs: Values, v: u64, use: Use) -> stellar.xdr.ScVal
         .U256(_) | .I256(_) => vs.b.pay(COPY, 32)?,
         .Bytes(bytes) | .String(bytes) | .Symbol(bytes) | .ExecutableTag(bytes) => vs.b.pay_list(LIST, 1, bytes.len())?,
         _ => {
-          if type_of(v) == MUXED_OBJECT && use == .Key { fail .Of(.Storage(.InvalidInput)) }
-          vs.b.pay(COPY, ADDRESS)?
+          if type_of(v) == MUXED_OBJECT && (use == .Key || vs.is_naming) { fail .Of(.Storage(.InvalidInput)) }
+          vs.b.pay(COPY, vs.b.sizes.address)?
         },
       }
       value.clone()
@@ -155,15 +165,25 @@ fn Values.item(vs: Values, at: u64, i: u64) -> u64 { if vs.things[at] is .List(l
 
 /// Pays for the room that `give_out_pairs` needs for `n` pairs.
 fn Budget.pay_table(mut b: Budget, n: u64) fails { Fault } {
-  b.pay_list(LIST, PAIR, n)?
+  b.pay_list(LIST, b.sizes.pair, n)?
   b.pay(COPY, HANDLE_PAIR * n)?
 }
 
-fn Values.give_out_pairs(mut vs: Values, table: Vec<Pair>, key: Use, val: Use) -> Vec<stellar.xdr.ScMapEntry> fails { Fault } {
+fn Values.give_out_pairs(mut vs: Values, table: Vec<Pair>, use: Use) -> Vec<stellar.xdr.ScMapEntry> fails { Fault } {
   let entries: Vec<stellar.xdr.ScMapEntry> = Vec.with_capacity(table.len())
   for pair in table {
-    let name = vs.give_out(pair.key, key)?
-    entries.push(stellar.xdr.ScMapEntry { key: name, val: vs.give_out(pair.val, val)? })
+    let name = vs.give_out(pair.key, use)?
+    entries.push(stellar.xdr.ScMapEntry { key: name, val: vs.give_out(pair.val, use)? })
+  }
+  entries
+}
+
+/// The same for the data in the entry of a contract itself, where the keys are names in the ledger.
+fn Values.give_out_own(mut vs: Values, table: Vec<Pair>) -> Vec<stellar.xdr.ScMapEntry> fails { Fault } {
+  let entries: Vec<stellar.xdr.ScMapEntry> = Vec.with_capacity(table.len())
+  for pair in table {
+    let name = vs.give_out_name(pair.key)?
+    entries.push(stellar.xdr.ScMapEntry { key: name, val: vs.give_out(pair.val, .Other)? })
   }
   entries
 }
@@ -196,7 +216,7 @@ fn Values.order_inside(mut vs: Values, x: u64, y: u64) -> Ordering fails { Fault
       let n = std.num.min(p.len(), q.len())
       let end = p.len().cmp(q.len())
       vs.b.pay(COPY, HANDLE * n)?
-      vs.b.pay(COMPARE, HANDLE * n)?
+      if vs.b.version >= 26 { vs.b.pay(COMPARE, HANDLE * n)? }
       loop (i: u64 = 0) {
         if i == n { break end }
         let order = vs.order(vs.item(at, i), vs.item(to, i))?
@@ -257,7 +277,7 @@ fn Budget.order_flat(mut b: Budget, x: stellar.xdr.ScVal, y: stellar.xdr.ScVal) 
     (.Bytes(p), .Bytes(q)) | (.String(p), .String(q)) | (.Symbol(p), .Symbol(q)) | (.ExecutableTag(p), .ExecutableTag(q)) => b.order_bytes(p, q)?,
     (.U128(_), _) | (.I128(_), _) => b.weigh(16, stellar.values.order(x, y))?,
     (.U256(_), _) | (.I256(_), _) => b.weigh(32, stellar.values.order(x, y))?,
-    (.Address(_), _) => b.weigh(ADDRESS, stellar.values.order(x, y))?,
+    (.Address(_), _) => b.weigh(b.sizes.address, stellar.values.order(x, y))?,
     _ => b.weigh(8, stellar.values.order(x, y))?,
   }
 }

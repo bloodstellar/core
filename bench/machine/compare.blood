@@ -1,0 +1,186 @@
+namespace machine_bench
+
+/// How many calls of a kind were made whole, with enough of everything, and how many went well.
+struct Count { whole: u64 = 0, good: u64 = 0 }
+
+/// What came out of the comparisons so far.
+struct Tally {
+  calls: u64 = 0
+  unable: u64 = 0
+  good: u64 = 0
+  wrong: u64 = 0
+  ends: Map<str, u64> = Map.new()
+  // what calls did that went well
+  steps: Map<str, u64> = Map.new()
+  kinds: Map<str, Count> = Map.new()
+  // differences by what they are, with the seeds that show them
+  findings: Map<str, Vec<str>> = Map.new()
+}
+
+/// One of the two machines, with the contracts that it has ready.
+struct Bench { room: u64, net: Network, shop: stellar.machine.Shop }
+
+fn Bench.new(net: Network) -> Bench needs { stellar.apply.Contracts } {
+  Bench { room: stellar.apply.Contracts.room(), net: net.clone(), shop: stellar.machine.Shop.new(net.header.ledger_version) }
+}
+
+/// Starts again with nothing but the contracts of a call.
+fn Bench.start(mut b: Bench, c: Case) needs { stellar.apply.Contracts } {
+  b.shop = stellar.machine.Shop.new(b.net.header.ledger_version)
+  stellar.apply.Contracts.start(b.room, b.net.header.ledger_version)
+  if !c.is_ready { return }
+  for code in c.codes {
+    stellar.apply.Contracts.learn(b.room, code)
+    b.shop.learn(code)
+  }
+}
+
+/// Runs a call on both machines. Gives what they agree on, or nothing if they do not.
+fn compare(mut t: Tally, room: u64, shop: stellar.machine.Shop, c: Case, name: str) -> Option<stellar.apply.Ran> needs { stellar.apply.Contracts, std.sys.Stdio } {
+  let theirs = stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)
+  t.note(c, theirs)
+  match stellar.machine.call(shop, c.terms, c.header, c.tx, c.scene) {
+    .Unable(_) => { t.unable += 1 },
+    .Done(ours) => {
+      let what = difference(ours, theirs)
+      if !what.is_empty() {
+        t.wrong += 1
+        std.sys.Stdio.eprintln("$name: $what")
+        return .None
+      }
+    },
+  }
+  .Some(theirs)
+}
+
+/// Notes how a call ended.
+fn Tally.note(mut t: Tally, c: Case, ran: stellar.apply.Ran) {
+  t.calls += 1
+  add_one(mut t.ends, match ran.end { .Good(_) => "good", .Failed(why) => why, .Broken(why) => "$why, as if the host had failed" })
+  if ran.end is .Good(_) {
+    t.good += 1
+    for step in c.steps { add_one(mut t.steps, step) }
+  }
+}
+
+fn add_one(mut counts: Map<str, u64>, name: str) { let _ = counts.put(name.clone(), (counts.lookup_str(name) ?? 0) + 1) }
+
+fn difference(ours: stellar.apply.Ran, theirs: stellar.apply.Ran) -> str {
+  let what = ""
+  match (ours.end, theirs.end) {
+    (.Good(a), .Good(b)) => {
+      if a.value != b.value { what.push("another value. ") }
+      if a.entries != b.entries { what.push("other entries, ${a.entries.len()} in place of ${b.entries.len()}. ") }
+      if a.events != b.events { what.push("other events, ${a.events.len()} in place of ${b.events.len()}. ") }
+      if a.rent != b.rent { what.push("rent ${a.rent} in place of ${b.rent}. ") }
+    },
+    (.Failed(a), .Failed(b)) | (.Broken(a), .Broken(b)) => { if a != b { what.push("$a in place of $b. ") } },
+    _ => what.push("${end_of(ours)} in place of ${end_of(theirs)}. "),
+  }
+  if ours.instructions != theirs.instructions { what.push("instructions ${ours.instructions} in place of ${theirs.instructions}. ") }
+  if ours.memory != theirs.memory { what.push("memory ${ours.memory} in place of ${theirs.memory}. ") }
+  what
+}
+
+fn end_of(ran: stellar.apply.Ran) -> str {
+  match ran.end {
+    .Good(_) => "good",
+    .Failed(why) => "failed: $why",
+    .Broken(why) => "broken: $why",
+  }
+}
+
+/// Prints the first entry and the first event that are not the same.
+fn show_changes(ours: stellar.apply.Ran, theirs: stellar.apply.Ran) needs { std.sys.Stdio } {
+  let .Good(a) = ours.end else { return }
+  let .Good(b) = theirs.end else { return }
+  if a.value != b.value { std.sys.Stdio.eprintln("  value ${hex(a.value)}\n  officially ${hex(b.value)}") }
+  for (what, here, there) in [("entry", a.entries.clone(), b.entries.clone()), ("event", a.events.clone(), b.events.clone())] {
+    for i in 0..std.num.max(here.len(), there.len()) {
+      let (x, y): (Vec<u8>, Vec<u8>) = (if i < here.len() { here[i].clone() } else { [] }, if i < there.len() { there[i].clone() } else { [] })
+      if x == y { continue }
+      std.sys.Stdio.eprintln("  $what $i ${hex(x)}\n  officially ${hex(y)}")
+      break
+    }
+  }
+}
+
+// more than this many are only counted, as it takes a while to follow a call
+const MOST_FOLLOWED: u64 = 40
+const MOST_SHOWN: u64 = 2
+
+/// Makes up a call and compares it, first with enough of everything and then with less.
+fn try_case(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  let d = Dice { state: seed, version: b.net.header.ledger_version }
+  // a value that is too deep has no wire form
+  let .Some(c) = (try d.any_case(mut b, wanted)).ok() else { return }
+  let name = "$seed ${d.kind.name()}"
+  let .Some(free) = compare(mut t, b.room, b.shop, c, name) else { return t.follow(b, c, seed, d.kind) }
+  let is_good = free.end is .Good(_)
+  let count = t.kinds.lookup_str(d.kind.name()) ?? Count {}
+  let _ = t.kinds.put(d.kind.name(), Count { whole: count.whole + 1, good: count.good + if is_good { 1 } else { 0 } })
+  // a call that went well has more to show, and exactly as much as it takes has to be enough
+  for limit in if is_good { [(100u64, 100u64), (d.below(100), 100), (d.below(100), 100), (100, d.below(100))].to_vec() } else if d.often(50) { [if d.often(70) { (d.below(100), 100u64) } else { (100u64, d.below(100)) }].to_vec() } else { [] } {
+    let less = c.clone()
+    let (work, memory) = (d.part_of(free.instructions, limit.0), d.part_of(free.memory, limit.1))
+    if work != free.instructions || memory == free.memory { less.allow(work.to_u32()) }
+    if memory != free.memory || work == free.instructions { less.terms.settings.compute.tx_memory_limit = memory.to_u32() }
+    if compare(mut t, b.room, b.shop, less, "$name with less, $work instructions, $memory bytes").is_none() { return t.follow(b, less, seed, d.kind) }
+  }
+}
+
+/// About so many percent of what there is.
+fn Dice.part_of(mut d: Dice, whole: u64, percent: u64) -> u64 {
+  let most = std.num.min(whole, std.u32.MAX.to_u64())
+  if percent == 100 || most == 0 { return most }
+  std.num.min(most * percent / 100 + d.below(most / 100 + 1), most - 1)
+}
+
+/// Finds out where the machines part, and says all about the first few calls where they do.
+fn Tally.follow(mut t: Tally, b: Bench, c: Case, seed: u64, kind: Kind) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  if t.wrong > MOST_FOLLOWED { return }
+  let found = find(b.room, b.shop, c)
+  let seeds = t.findings.lookup_str(found.short) ?? []
+  seeds.push("$seed ${kind.name()}")
+  let _ = t.findings.put(found.short.clone(), seeds)
+  if t.wrong > MOST_SHOWN { return }
+  std.sys.Stdio.eprintln(found.long)
+  show_difference(b, c)
+}
+
+/// Says all about a call that differs.
+fn show_difference(b: Bench, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {
+  totals(b.room, b.shop, c)
+  if run_on(.Here, b.room, b.shop, c) is .Some(ours) && run_on(.There, b.room, b.shop, c) is .Some(theirs) { show_changes(ours, theirs) }
+  show_case(c)
+}
+
+const FEW: u64 = 5
+const MOST_SEEDS: u64 = 5
+
+fn Tally.report(t: Tally) -> u8 needs { std.sys.Stdio } {
+  let ends = t.ends.entries()
+  ends.sort_by(|a, b| b.1.cmp(a.1))
+  for (end, n) in ends { std.sys.Stdio.eprintln("$n $end") }
+  for (_, name, _, _) in KINDS {
+    let .Some(count) = t.kinds.lookup_str(name) else { continue }
+    std.sys.Stdio.eprintln("${padded(name, 12)}${count.whole} calls with enough of everything, ${count.good} good, ${count.good * 100 / count.whole}%")
+  }
+  for (short, seeds) in t.findings.entries() {
+    std.sys.Stdio.eprintln("${seeds.len()} calls part with: $short\n    seeds ${seeds.view_of()[..std.num.min(seeds.len(), MOST_SEEDS)].to_vec()}")
+  }
+  if t.wrong > MOST_FOLLOWED { std.sys.Stdio.eprintln("only the first $MOST_FOLLOWED calls that differ were followed") }
+  std.sys.Stdio.eprintln("${t.calls} calls, ${t.good} good, ${t.unable} not possible yet, ${t.wrong} differ")
+  if t.wrong == 0 { 0 } else { 1 }
+}
+
+const DIGITS: [u8] = b"0123456789abcdef"
+
+fn hex(bytes: [u8]) -> str {
+  let out: Vec<u8> = Vec.with_capacity(2 * bytes.len())
+  for b in bytes {
+    out.push(DIGITS[(b >> 4).to_u64()])
+    out.push(DIGITS[(b & 15).to_u64()])
+  }
+  std.text.from_utf8_lossy(out)
+}

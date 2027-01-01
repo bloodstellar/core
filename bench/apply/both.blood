@@ -24,7 +24,7 @@ layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
   fn room() -> u64 { stellar.apply.Contracts.room() }
 
   fn start(room: u64, version: u32) {
-    shops.with({ mut all => if version == stellar.machine.VERSION { all.insert(room, stellar.machine.Shop.new()) } else { let _ = all.remove(room) } })
+    shops.with({ mut all => if version >= stellar.machine.OLDEST && version <= stellar.machine.VERSION { all.insert(room, stellar.machine.Shop.new(version)) } else { let _ = all.remove(room) } })
     stellar.apply.Contracts.start(room, version)
   }
 
@@ -59,7 +59,7 @@ layer Both: stellar.apply.Contracts needs { stellar.apply.Contracts, Tally } {
           Tally.note(DIFFERS)
           return stellar.apply.Ran { end: .Broken("the machines differ"), ..theirs }
         }
-        Tally.note(if theirs.end is .Good(_) { "calls the same, good" } else { "calls the same, failed" })
+        Tally.note("calls the same in version ${header.ledger_version}, ${if theirs.end is .Good(_) { "good" } else { "failed" }}")
       },
     }
     theirs

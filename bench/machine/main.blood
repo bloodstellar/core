@@ -1,210 +1,87 @@
 namespace machine_bench
 
-const USAGE: str = "usage: machine random SEED COUNT | machine one SEED | machine count COUNTER.wasm | machine speed COUNTER.wasm | machine unpaid all"
-
-/// What came out of the comparisons so far.
-struct Tally { calls: u64 = 0, unable: u64 = 0, good: u64 = 0, wrong: u64 = 0, ends: Map<str, u64>, steps: Map<str, u64> = Map.new() }
+const USAGE: str = "usage:
+  machine random SEED COUNT [VERSION [KIND]]     compares calls that are made up, and says where they part
+  machine one SEED [VERSION [KIND]]              says all about one of them
+  machine work SEED [VERSION [KIND]]             lists all the work that the official host counts for it
+  machine diff SEED [VERSION [KIND]]             shows every place where the work for it is counted otherwise
+  machine parts SEED COUNT [VERSION [KIND]]      says for which functions of the host the work is counted otherwise
+  machine coverage SEED COUNT [VERSION [KIND]]   says how often each function of the host goes well and where calls stop
+  machine count COUNTER.wasm [VERSION] | machine speed COUNTER.wasm [VERSION] | machine unpaid all
+kinds:"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, stellar.apply.Error, stellar.xdr.Error } {
   let args = std.os.args()
-  if args.len() < 2 {
-    std.sys.Stdio.eprintln(USAGE)
-    return 2
-  }
+  if args.len() < 2 { return usage() }
+  // what comes behind the seed, and the number of calls if there is one
+  let at: u64 = if args[0] == "random" || args[0] == "coverage" || args[0] == "parts" { 3 } else { 2 }
+  if args.len() < at { return usage() }
+  let version = if args.len() > at { std.num.parse_u32(args[at])? } else { stellar.machine.VERSION }
+  let wanted: Option<Kind> = if args.len() > at + 1 { kind_of(args[at + 1]) } else { .None }
+  if args.len() > at + 1 && wanted.is_none() { return usage() }
   provide { stellar.host.Native, stellar.host.Hosts } {
-    let net = network()?
-    let room = stellar.apply.Contracts.room()
-    let t = Tally { ends: Map.new() }
+    let net = network(version)?
+    let b = Bench.new(net)
+    let t = Tally {}
     match args[0] {
       "random" => {
         let seed = std.num.parse_u64(args[1])?
-        for i in 0..std.num.parse_u64(args[2])? { try_case(mut t, room, net, seed + i) }
+        for i in 0..std.num.parse_u64(args[2])? { try_case(mut t, mut b, seed + i, wanted) }
       },
-      "one" => try_case(mut t, room, net, std.num.parse_u64(args[1])?),
-      "count" => t = count(room, net, std.sys.Fs.read(args[1])?, 211)?,
+      "one" => {
+        try_one(mut t, mut b, std.num.parse_u64(args[1])?, wanted)?
+        return if t.wrong == 0 { 0 } else { 1 }
+      },
+      "work" => {
+        let d = Dice { state: std.num.parse_u64(args[1])?, version }
+        let c = d.any_case(mut b, wanted)?
+        show_case(c)
+        list_work(b.room, b.shop, c)
+        return 0
+      },
+      "diff" => {
+        let d = Dice { state: std.num.parse_u64(args[1])?, version }
+        let c = d.any_case(mut b, wanted)?
+        show_case(c)
+        show_parts(b, c)
+        return 0
+      },
+      "parts" => {
+        compare_parts(mut b, std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?, wanted)
+        return 0
+      },
+      "coverage" => {
+        coverage(mut b, std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?, wanted)
+        return 0
+      },
+      "count" => t = count(b.room, net, std.sys.Fs.read(args[1])?, 211)?,
       "speed" => {
-        speed(room, net, std.sys.Fs.read(args[1])?)?
+        speed(b.room, net, std.sys.Fs.read(args[1])?)?
         return 0
       },
       "unpaid" => {
-        unpaid(room, net)?
+        unpaid(b.room, net)?
         return 0
       },
-      _ => {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-      },
+      _ => return usage(),
     }
     t.report()
   }
 }
 
-fn Tally.report(t: Tally) -> u8 needs { std.sys.Stdio } {
-  for (end, n) in t.ends.entries() { std.sys.Stdio.eprintln("$n $end") }
-  if !t.steps.is_empty() {
-    let missed = ""
-    for f in HOST {
-      let n = t.steps.lookup_str("${f.0}.${f.1}") ?? 0
-      if n < FEW { missed.push(" ${f.0}.${f.1} $n") }
-    }
-    for name in ACTIONS {
-      let n = t.steps.lookup_str("asset $name") ?? 0
-      if n < FEW { missed.push(" $name $n") }
-    }
-    if !missed.is_empty() { std.sys.Stdio.eprintln("seldom in a call that went well:$missed") }
-  }
-  std.sys.Stdio.eprintln("${t.calls} calls, ${t.good} good, ${t.unable} not possible yet, ${t.wrong} differ")
-  if t.wrong == 0 { 0 } else { 1 }
+fn usage() -> u8 needs { std.sys.Stdio } {
+  std.sys.Stdio.eprintln(USAGE)
+  for (_, name, _, about) in KINDS { std.sys.Stdio.eprintln("  ${padded(name, 12)}$about") }
+  2
 }
 
-const FEW: u64 = 5
-const TRIES: u64 = 6
-
-fn try_case(mut t: Tally, room: u64, net: Network, seed: u64) needs { stellar.apply.Contracts, std.sys.Stdio } {
-  let d = Dice { state: seed }
-  // a value that is too deep has no wire form
-  let is_play = seed % 2 == 0
-  let .Some(c) = (if is_play { try d.play(net) } else { try d.case(net) }).ok() else { return }
-  let shop = stellar.machine.Shop.new()
-  stellar.apply.Contracts.start(room, stellar.machine.VERSION)
-  if c.is_ready {
-    for code in c.codes {
-      stellar.apply.Contracts.learn(room, code)
-      shop.learn(code)
-    }
-  }
-  let .Some(free) = compare(mut t, room, shop, c, "$seed") else {
-    blame(room, shop, c)
-    return
-  }
-  let memory = c.terms.settings.compute.tx_memory_limit
-  for i in 0..TRIES {
-    if free.instructions == 0 { return }
-    if i % 2 == 0 { c.allow(std.num.min(d.below(free.instructions), std.u32.MAX.to_u64()).to_u32()) } else { c.terms.settings.compute.tx_memory_limit = std.num.min(d.below(free.memory.saturating_add(1)), std.u32.MAX.to_u64()).to_u32() }
-    if compare(mut t, room, shop, c, "$seed with less, try $i, memory ${c.terms.settings.compute.tx_memory_limit}").is_none() { return }
-    c.allow(c.most)
-    c.terms.settings.compute.tx_memory_limit = memory
-  }
-}
-
-fn Case.allow(mut c: Case, instructions: u32) {
-  let .V1(data) = c.tx.body.ext else { return }
-  let resources = stellar.xdr.SorobanResources { instructions, ..data.resources.clone() }
-  c.tx.body.ext = .V1(stellar.xdr.SorobanTransactionData { resources, ..data.clone() })
-}
-
-/// Runs a call on both machines. Gives what they agree on, or nothing if they do not.
-fn compare(mut t: Tally, room: u64, shop: stellar.machine.Shop, c: Case, name: str) -> Option<stellar.apply.Ran> needs { stellar.apply.Contracts, std.sys.Stdio } {
-  t.calls += 1
-  let theirs = stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene)
-  match stellar.machine.call(shop, c.terms, c.header, c.tx, c.scene) {
-    .Unable(_) => {
-      t.unable += 1
-      .Some(stellar.apply.Ran { instructions: 0, ..theirs })
-    },
-    .Done(ours) => {
-      let what = difference(ours, theirs)
-      let end = match theirs.end { .Good(_) => "good", .Failed(why) => why, .Broken(why) => why }
-      if theirs.end is .Good(_) {
-        t.good += 1
-        for step in c.steps { let _ = t.steps.put(step.clone(), (t.steps.lookup_str(step) ?? 0) + 1) }
-      }
-      let _ = t.ends.put(end.clone(), (t.ends.lookup_str(end) ?? 0) + 1)
-      if what.is_empty() { return .Some(theirs) }
-      t.wrong += 1
-      std.sys.Stdio.eprintln("$name: $what")
-      .None
-    },
-  }
-}
-
-fn difference(ours: stellar.apply.Ran, theirs: stellar.apply.Ran) -> str {
-  let what = ""
-  match (ours.end, theirs.end) {
-    (.Good(a), .Good(b)) => {
-      if a.value != b.value { what.push("another value. ") }
-      if a.entries != b.entries { what.push("other entries, ${a.entries.len()} in place of ${b.entries.len()}. ") }
-      if a.events != b.events { what.push("other events. ") }
-      if a.rent != b.rent { what.push("rent ${a.rent} in place of ${b.rent}. ") }
-    },
-    (.Failed(a), .Failed(b)) | (.Broken(a), .Broken(b)) => { if a != b { what.push("$a in place of $b. ") } },
-    _ => what.push("${end_of(ours)} in place of ${end_of(theirs)}. "),
-  }
-  if ours.instructions != theirs.instructions { what.push("instructions ${ours.instructions} in place of ${theirs.instructions}. ") }
-  if ours.memory != theirs.memory { what.push("memory ${ours.memory} in place of ${theirs.memory}. ") }
-  what
-}
-
-fn end_of(ran: stellar.apply.Ran) -> str {
-  match ran.end {
-    .Good(_) => "good",
-    .Failed(why) => "failed: $why",
-    .Broken(why) => "broken: $why",
-  }
-}
-
-const KINDS: u64 = 95
-
-/// Finds out which kinds of work the machines count differently, by giving all others for free.
-fn blame(room: u64, shop: stellar.machine.Shop, c: Case) needs { stellar.apply.Contracts, std.sys.Stdio } {
-  for kind in 0..KINDS {
-    for slope in [0i64, 128] {
-      let one = c.clone()
-      one.terms.work = prices(kind, slope)
-      one.terms.memory = prices(KINDS, 0)
-      let theirs = stellar.apply.Contracts.call(room, one.terms, one.header, one.tx, one.scene)
-      if stellar.machine.call(shop, one.terms, one.header, one.tx, one.scene) is .Done(ours) && ours.instructions != theirs.instructions {
-        std.sys.Stdio.eprintln("  kind $kind ${if slope == 0 { "times" } else { "bytes" }}: ${ours.instructions} in place of ${theirs.instructions}")
-        if slope == 0 { places(room, shop, one, std.num.max(ours.instructions, theirs.instructions)) }
-      }
-    }
-  }
-  if c.tx.body.operations[0].body is .InvokeHostFunction(op) {
-    std.sys.Stdio.eprintln("  ready ${c.is_ready}, restored ${c.scene.restored}")
-    std.sys.Stdio.eprintln("  ${c.steps}")
-    for entry in op.auth {
-      let (address, signature, extra) = match entry.credentials {
-        .SourceAccount => ("source", "", ""),
-        .Address(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "plain"),
-        .AddressV2(a) => (stellar.values.show(.Address(a.address)), stellar.values.show(a.signature), "bound"),
-        .AddressWithDelegates(a) => (stellar.values.show(.Address(a.address_credentials.address)), stellar.values.show(a.address_credentials.signature), "shared by ${[(stellar.values.show(.Address(x.address)), stellar.values.show(x.signature), x.nested_delegates.len()) for x in a.delegates]}"),
-      }
-      std.sys.Stdio.eprintln("    permission of $address, $extra, signature $signature")
-    }
-    let (what, args): (str, Vec<stellar.xdr.ScVal>) = match op.host_function {
-      .InvokeContract(ask) => (std.text.from_utf8_lossy(ask.function_name), ask.args.clone()),
-      .CreateContract(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }}", []),
-      .CreateContractV2(making) => ("make ${if making.contract_id_preimage is .Asset(_) { "an asset" } else { "a contract" }} with", making.constructor_args.clone()),
-      .UploadContractWasm(code) => ("upload ${code.len()} bytes", []),
-    }
-    std.sys.Stdio.eprintln("  $what")
-    for arg in args { std.sys.Stdio.eprintln("    ${stellar.values.show(arg)}") }
-  }
-}
-
-const COPY: u64 = 2
-const MOST_PLACES: u64 = 60
-
-/// Says how many copies were made before each piece of work of the only kind that is not free.
-fn places(room: u64, shop: stellar.machine.Shop, move c: Case, times: u64) needs { stellar.apply.Contracts, std.sys.Stdio } {
-  c.terms.memory = prices(COPY, 0)
-  let here: Vec<u64> = []
-  let there: Vec<u64> = []
-  for n in 0..std.num.min(times, MOST_PLACES) {
-    c.allow(n.to_u32())
-    there.push(stellar.apply.Contracts.call(room, c.terms, c.header, c.tx, c.scene).memory)
-    if stellar.machine.call(shop, c.terms, c.header, c.tx, c.scene) is .Done(ours) { here.push(ours.memory) }
-  }
-  std.sys.Stdio.eprintln("    after copies: $here")
-  std.sys.Stdio.eprintln("    in place of:  $there")
-}
-
-fn prices(kind: u64, slope: i64) -> Vec<u8> {
-  let out: Vec<u8> = []
-  stellar.xdr.put_u32(mut out, KINDS.to_u32())
-  for i in 0..KINDS {
-    let entry = stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: if i == kind && slope == 0 { 1 } else { 0 }, linear_term: if i == kind { slope } else { 0 } }
-    stellar.xdr.ContractCostParamEntry.write(entry, mut out)
-  }
-  out
+/// Compares one call in all the ways that a run with many does, and says all about it.
+fn try_one(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>) needs { stellar.apply.Contracts, std.sys.Stdio } fails { stellar.xdr.Error } {
+  try_case(mut t, mut b, seed, wanted)
+  if t.wrong > 0 { return }
+  let d = Dice { state: seed, version: b.net.header.ledger_version }
+  let c = d.any_case(mut b, wanted)?
+  show_case(c)
+  let .Some(ran) = run_on(.There, b.room, b.shop, c) else { return }
+  std.sys.Stdio.eprintln("${end_of(ran)}, ${ran.instructions} instructions, ${ran.memory} bytes, ${if t.unable > 0 { "not possible yet in the machine" } else { "the same on both machines" }}")
 }

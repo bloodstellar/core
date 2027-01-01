@@ -61,15 +61,18 @@ fn fits(x: u64) -> bool { x <= MOST_SMALL }
 
 fn fits_signed(x: i64) -> bool { x << 8 >> 8 == x }
 
+/// The last type of object that a version of the protocol knows.
+fn last_object(version: u32) -> u64 { if version >= 28 { TAG_OBJECT } else if version >= 23 { MUXED_OBJECT } else { ADDRESS_OBJECT } }
+
 /// If a value is written the way it has to be.
-fn is_good(v: u64) -> bool {
+fn is_good(v: u64, version: u32) -> bool {
   let type = type_of(v)
   if type <= VOID { return body(v) == 0 }
   if type == ERROR { return read_error(v).is_some() }
   if type == U32 || type == I32 { return middle(v) == 0 }
   if type == SYMBOL_SMALL { return body(v) >> LETTERS * LETTER_BITS == 0 }
   if type < SYMBOL_SMALL { return true }
-  is_object(v) && middle(v) == 0
+  is_object(v) && type <= last_object(version) && middle(v) == 0
 }
 
 fn read_error(v: u64) -> Option<stellar.xdr.ScError> {

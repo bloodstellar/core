@@ -3,6 +3,8 @@ namespace stellar.machine
 // The contract of an asset, which is a part of the network and has no code. For accounts it moves the
 // balances that they have anyway, for contracts it keeps balances of its own.
 
+// something is not as it can be, which was no fault of the host itself before version 26
+const ODD: Fault = .Of(.Contract(1))
 const NOT_SUPPORTED: Fault = .Of(.Contract(2))
 const ALREADY_THERE: Fault = .Of(.Contract(3))
 const NO_ACCOUNT: Fault = .Of(.Contract(6))
@@ -43,11 +45,14 @@ const ASSET_FUNCTIONS: [(str, str); 18] = [
   ("trust", "a"),
 ]
 
+/// How many of them there are in a version of the protocol: the last one is new in 26.
+fn asset_functions(version: u32) -> u64 { if version < 26 { ASSET_FUNCTIONS.len() - 1 } else { ASSET_FUNCTIONS.len() } }
+
 /// Runs the function that the frame is about.
 fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
   let name = h.frame.name
   let found: Option<u64> = .None
-  for i in 0..ASSET_FUNCTIONS.len() { if h.vs.order_name(name, std.bytes.of_str(ASSET_FUNCTIONS[i].0))? is .Equal { found = .Some(i) } }
+  for i in 0..asset_functions(h.vs.b.version) { if h.vs.order_name(name, std.bytes.of_str(ASSET_FUNCTIONS[i].0))? is .Equal { found = .Some(i) } }
   let .Some(at) = found else { fail BAD_VALUE }
   let takes = std.bytes.of_str(ASSET_FUNCTIONS[at].1)
   if h.frame.args.len() != takes.len() { fail .Of(.Context(.UnexpectedSize)) }
@@ -56,6 +61,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
   for i in 0..args.len() {
     match takes[i] {
       'a' => need_type(args[i], ADDRESS_OBJECT)?,
+      // there are no objects of that type before 23
       'm' => { if type_of(args[i]) != MUXED_OBJECT { need_type(args[i], ADDRESS_OBJECT)? } },
       'i' => { amount = h.vs.amount(args[i])? },
       'u' => need_type(args[i], U32)?,
@@ -116,7 +122,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.ask(shop, args[0])?
       h.keep_instance()?
       h.spend(args[0], amount)?
-      h.say_amount("burn", args[0], .None, amount)?
+      h.say_amount("burn", .None, args[0], .None, amount)?
     },
     "burn_from" => {
       h.check_burn(args[1], amount)?
@@ -124,41 +130,41 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.keep_instance()?
       h.spend_allowance(args[1], args[0], amount)?
       h.spend(args[1], amount)?
-      h.say_amount("burn", args[1], .None, amount)?
+      h.say_amount("burn", .None, args[1], .None, amount)?
     },
     "clawback" => {
       if is_below_zero(amount) { fail NEGATIVE }
       h.vs.b.pay(COPY, SHARED)?
       h.check_clawback(args[0])?
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
-      h.ask_admin(shop)?
+      let admin = h.ask_admin(shop)?
       h.keep_instance()?
       h.vs.b.pay(COPY, SHARED)?
       h.take(args[0], amount)?
-      h.say_amount("clawback", args[0], .None, amount)?
+      h.say_amount("clawback", h.told_admin(admin), args[0], .None, amount)?
     },
     "set_authorized" => {
-      h.ask_admin(shop)?
+      let admin = h.ask_admin(shop)?
       h.keep_instance()?
       h.vs.b.pay(COPY, SHARED)?
       h.authorize(args[0], args[1] == TRUE)?
-      let topics = h.topics("set_authorized", args[0])?
+      let topics = h.topics("set_authorized", h.told_admin(admin), args[0])?
       h.say(topics, args[1])?
     },
     "mint" => {
       if is_below_zero(amount) { fail NEGATIVE }
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
-      h.ask_admin(shop)?
+      let admin = h.ask_admin(shop)?
       h.keep_instance()?
       h.receive(args[0], amount)?
-      h.say_amount("mint", args[0], .None, amount)?
+      h.say_amount("mint", h.told_admin(admin), args[0], .None, amount)?
     },
     "set_admin" => {
       let old = h.ask_admin(shop)?
       h.keep_instance()?
       h.vs.b.pay(COPY, SHARED)?
       h.put_admin(args[0])?
-      let topics = h.topics("set_admin", old)?
+      let topics = h.topics("set_admin", .None, old)?
       h.say(topics, args[0])?
     },
     "admin" => { return h.admin()? },
@@ -315,7 +321,7 @@ fn Host.init_asset(mut h: Host, wire: u64) fails { Fault } {
   if !code.is_empty() && !is_good_code(code) { fail BAD_VALUE }
   h.vs.b.pay(COPY, HASH)?
   h.vs.b.pay(COPY, ASSET)?
-  if h.contract_from(.Asset(asset))? != h.contract() { fail .Of(.Context(.InternalError)) }
+  if h.contract_from(.Asset(asset))? != h.contract() { fail if h.vs.b.version < 26 { ODD } else { Fault.Of(.Context(.InternalError)) } }
   if code.is_empty() {
     let key = h.tag("AssetInfo")?
     let info = h.tag("Native")?
@@ -410,15 +416,19 @@ fn Host.say(mut h: Host, topics: u64, data: u64) fails { Fault } {
   h.record(topics, data, .Contract)?
 }
 
-fn Host.topics(mut h: Host, name: str, address: u64) -> u64 fails { Fault } {
+/// The admin as events tell of it, which they do before version 23 only.
+fn Host.told_admin(h: Host, admin: u64) -> Option<u64> { if h.vs.b.version < 23 { .Some(admin) } else { .None } }
+
+fn Host.topics(mut h: Host, name: str, admin: Option<u64>, address: u64) -> u64 fails { Fault } {
   let first = h.name(name)?
   let title = h.title()?
-  h.vs.new_list([first, address, title])?
+  let list: Vec<u64> = if admin is .Some(by) { [first, by, address, title] } else { [first, address, title] }
+  h.vs.new_list(move list)?
 }
 
 /// Tells that an amount came to an address or went away from it. The address may have come with a number.
-fn Host.say_amount(mut h: Host, name: str, address: u64, id: Option<u64>, amount: stellar.xdr.Int128Parts) fails { Fault } {
-  let topics = h.topics(name, address)?
+fn Host.say_amount(mut h: Host, name: str, admin: Option<u64>, address: u64, id: Option<u64>, amount: stellar.xdr.Int128Parts) fails { Fault } {
+  let topics = h.topics(name, admin, address)?
   let data = h.amount_with(id, amount)?
   h.say(topics, data)?
 }
@@ -443,11 +453,13 @@ fn Host.with_pair(mut h: Host, table: u64, key: u64, val: u64) -> u64 fails { Fa
   made
 }
 
-/// What comes from the issuer is new, and what goes there is gone.
+/// What comes from the issuer is new, and what goes there is gone. Before version 23 it was moved like
+/// anything else.
 fn Host.say_transfer(mut h: Host, from: u64, to: u64, id: Option<u64>, amount: stellar.xdr.Int128Parts) fails { Fault } {
-  let is_same = h.vs.order(from, to)? is .Equal
-  if !is_same && h.is_issuer(from)? { return h.say_amount("mint", to, id, amount)? }
-  if !is_same && h.is_issuer(to)? { return h.say_amount("burn", from, .None, amount)? }
+  if h.vs.b.version >= 23 && !(h.vs.order(from, to)? is .Equal) {
+    if h.is_issuer(from)? { return h.say_amount("mint", .None, to, id, amount)? }
+    if h.is_issuer(to)? { return h.say_amount("burn", .None, from, .None, amount)? }
+  }
   let name = h.name("transfer")?
   let title = h.title()?
   let topics = h.vs.new_list([name, from, to, title])?

@@ -3,7 +3,7 @@ namespace stellar.machine
 // What it costs to have something twice.
 
 fn Budget.pay_value(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
-  b.pay(COPY, VALUE)?
+  b.pay(COPY, b.sizes.value)?
   b.pay_inside(v)?
 }
 
@@ -12,7 +12,7 @@ fn Budget.pay_inside(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
   b.enter()?
   match v {
     .Vec(.Some(items)) => {
-      b.pay_items(VALUE, items.len())?
+      b.pay_items(b.sizes.value, items.len())?
       for item in items { b.pay_inside(item)? }
     },
     .Map(.Some(pairs)) => b.pay_pairs(pairs)?,
@@ -25,7 +25,7 @@ fn Budget.pay_inside(mut b: Budget, v: stellar.xdr.ScVal) fails { Fault } {
 }
 
 fn Budget.pay_pairs(mut b: Budget, pairs: Vec<stellar.xdr.ScMapEntry>) fails { Fault } {
-  b.pay_items(PAIR, pairs.len())?
+  b.pay_items(b.sizes.pair, pairs.len())?
   for pair in pairs {
     b.pay_inside(pair.key)?
     b.pay_inside(pair.val)?
@@ -38,12 +38,12 @@ fn Budget.pay_inside_instance(mut b: Budget, instance: stellar.xdr.ScContractIns
 }
 
 fn Budget.pay_key(mut b: Budget, key: stellar.xdr.LedgerKey) fails { Fault } {
-  b.pay(COPY, KEY)?
+  b.pay(COPY, b.sizes.key)?
   if key is .ContractData(data) { b.pay_inside(data.key)? }
 }
 
 fn Budget.pay_entry(mut b: Budget, data: stellar.xdr.ContractDataEntry) fails { Fault } {
-  b.pay(COPY, ENTRY)?
+  b.pay(COPY, b.sizes.entry)?
   b.pay_inside(data.val)?
   b.pay_inside(data.key)?
 }

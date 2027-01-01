@@ -97,7 +97,7 @@ fn asked_of(contract: stellar.xdr.ScAddress, name: str, args: Vec<stellar.xdr.Sc
 /// Thinks of something to do with an asset. `caller` is the contract that does it, if it is one.
 fn Dice.use_coin(mut d: Dice, mut play: Play, caller: Option<stellar.xdr.ScAddress>) -> u64 {
   let coin = play.coins[d.below(play.coins.len())].clone()
-  let name = ACTIONS[d.below(ACTIONS.len())].clone()
+  let name = ACTIONS[d.below(if d.has(TRUST) || d.slips(30) { ACTIONS.len() } else { ACTIONS.len() - 1 })].clone()
   let from = d.who(play)
   if caller is .Some(own) && d.often(50) { from = own }
   let to = d.who(play)
@@ -105,11 +105,11 @@ fn Dice.use_coin(mut d: Dice, mut play: Play, caller: Option<stellar.xdr.ScAddre
   if caller is .Some(own) && d.often(50) { spender = own }
   let amount = i128(d.amount(play.reserve))
   let target: stellar.xdr.ScVal = .Address(to)
-  if d.often(25) {
+  if d.speaks(MUXED_ACCOUNTS) && d.often(25) {
     let id = d.number()
     target = match to {
       .Account(.PublicKeyTypeEd25519(ed25519)) => .Address(.MuxedAccount(stellar.xdr.MuxedEd25519Account { id, ed25519 })),
-      .Contract(contract_id) => .Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id })),
+      .Contract(contract_id) if d.speaks(MUXED_CONTRACTS) => .Address(.MuxedContract(stellar.xdr.MuxedContract { id, contract_id })),
       _ => .Address(to),
     }
   }
@@ -147,17 +147,17 @@ fn Dice.use_coin(mut d: Dice, mut play: Play, caller: Option<stellar.xdr.ScAddre
 /// Writes a contract that will be made later.
 fn Dice.plan(mut d: Dice, mut play: Play, place: u64) fails { stellar.xdr.Error } {
   let preimage = play.acts[place].made ?? stellar.xdr.ContractIdPreimageFromAddress { address: .Contract([0; 32]), salt: [0; 32] }
-  let start = if d.often(75) { d.write(mut play, place, [], 0, .Some("__constructor")) } else {
+  let start = if d.has(CONSTRUCTORS) && d.often(75) { d.write(mut play, place, [], 0, .Some("__constructor")) } else {
     play.deeds.push(Deed { contract: play.acts[place].address(), place, name: "__constructor", args: [], needs: [] })
     play.deeds.len() - 1
   }
-  if d.slips(12) { play.deeds[start].args.push(.Void) }
+  if d.has(CONSTRUCTORS) && d.slips(12) { play.deeds[start].args.push(.Void) }
   let later = d.write(mut play, place, [], 0, .None)
   if d.often(60) { d.write_check(mut play, place) }
-  let version = if d.often(80) { 30 } else { 20 + d.below(11) }
+  let version = d.code_version(80)
   let code = d.code(play.acts[place], version)?
   let owner: Option<(stellar.xdr.ScAddress, Vec<u8>)> = .None
-  if d.often(25) { owner = .Some((d.who(play), ['p', place.to_u8()])) }
+  if d.has(NAMED_CODE) && d.often(25) { owner = .Some((d.who(play), ['p', place.to_u8()])) }
   play.plans.push(Plan { place, preimage, start, later, code, owner })
 }
 
@@ -169,13 +169,18 @@ fn Plan.executable(plan: Plan) -> stellar.xdr.ContractExecutable {
 }
 
 /// The making of a contract, as something that others have to allow.
-fn Dice.making(mut _d: Dice, mut play: Play, plan: Plan) -> (u64, stellar.xdr.CreateContractArgsV2) {
+fn Dice.making(mut d: Dice, mut play: Play, plan: Plan) -> (u64, stellar.xdr.CreateContractArgsV2) {
   let making = stellar.xdr.CreateContractArgsV2 {
     contract_id_preimage: .Address(plan.preimage.clone()),
     executable: plan.executable(),
     constructor_args: play.deeds[plan.start].args.clone(),
   }
-  let needs: Vec<Need> = [Need { address: plan.preimage.address, function: .CreateContractV2HostFn(making.clone()) }]
+  let function: stellar.xdr.SorobanAuthorizedFunction = if d.speaks(CONSTRUCTORS) {
+    .CreateContractV2HostFn(making.clone())
+  } else {
+    .CreateContractHostFn(stellar.xdr.CreateContractArgs { contract_id_preimage: making.contract_id_preimage.clone(), executable: making.executable.clone() })
+  }
+  let needs: Vec<Need> = [Need { address: plan.preimage.address, function }]
   play.deeds.push(Deed { contract: play.acts[plan.place].address(), place: plan.place, name: "", args: [], needs, below: [plan.start] })
   (play.deeds.len() - 1, making)
 }
@@ -217,7 +222,7 @@ fn Dice.make(mut d: Dice, mut play: Play, mut body: Vec<u8>, at: u64) {
         let hash = std.crypto.sha256(plan.code).to_vec()
         if d.slips(40) { hash[0] ^= 1 }
         play.act(place, mut body, takes, .Bytes(hash))
-        name = if making.constructor_args.is_empty() && d.often(60) { "3" } else { "e" }
+        name = if making.constructor_args.is_empty() && (!d.has(CONSTRUCTORS) || d.often(60)) { "3" } else { "e" }
       }
       play.act(place, mut body, takes, .Bytes(salt))
       if name != "3" { play.act(place, mut body, takes, list(making.constructor_args)) }

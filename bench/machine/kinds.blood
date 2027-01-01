@@ -1,0 +1,130 @@
+namespace machine_bench
+
+// The kinds of calls that are made up. Each has a name, so that it can be run on its own.
+
+@derive(Copy, Eq)
+enum Kind { Mix, Maps, Compare, Numbers, Bytes, Crypto, Entries, Code, Calls, Again, Permissions, Assets, Making }
+
+/// Every kind with its name, how many of a hundred calls are of it, and what it is.
+const KINDS: [(Kind, str, u64, str); 13] = [
+  (.Mix, "mix", 14, "any functions of the host, one after the other"),
+  (.Maps, "maps", 9, "maps and lists, also in the memory of the contract"),
+  (.Compare, "compare", 7, "large values that are almost the same"),
+  (.Numbers, "numbers", 6, "arithmetic"),
+  (.Bytes, "bytes", 6, "bytes, texts and names"),
+  (.Crypto, "crypto", 4, "hashes, points and signatures"),
+  (.Entries, "entries", 13, "the ledger, lifetimes, restored entries and rent"),
+  (.Code, "code", 6, "uploads, and code with sections and jumps that seldom come"),
+  (.Calls, "calls", 13, "contracts that call each other"),
+  (.Again, "again", 6, "contracts that ask themselves, and store something of their own meanwhile"),
+  (.Permissions, "permissions", 5, "permissions of accounts and contracts"),
+  (.Assets, "assets", 7, "the contracts of assets"),
+  (.Making, "making", 4, "new contracts and what they do at the start"),
+]
+
+fn kind_of(name: str) -> Option<Kind> {
+  for (kind, own, _, _) in KINDS { if own == name { return .Some(kind) } }
+  .None
+}
+
+fn Kind.name(k: Kind) -> str {
+  for (kind, name, _, _) in KINDS { if kind == k { return name.clone() } }
+  ""
+}
+
+fn Dice.any_kind(mut d: Dice) -> Kind {
+  let left = d.below(100)
+  for (kind, _, share, _) in KINDS {
+    if left < share { return kind }
+    left -= share
+  }
+  .Mix
+}
+
+const ORDERED: str = "x.0 v.d v.e v.f v.b m.0 m.1 m.2 m.4 b.e v.6"
+
+/// If a call of this kind is about a function.
+fn Kind.is_about(k: Kind, f: u64) -> bool {
+  let (module, name, _, _, _) = HOST[f]
+  match k {
+    .Maps => module == "m" || module == "v",
+    .Compare => ORDERED.contains("$module.$name"),
+    .Numbers => module == "i",
+    .Bytes => module == "b" || module == "x",
+    .Crypto => module == "c" || module == "p",
+    .Entries => module == "l",
+    _ => true,
+  }
+}
+
+// what hardly ever goes well with values that were made up, and has a place in calls of its own
+const SELDOM_GOOD: str = "x.5 a._ a.0 a.a a.9 d._ d.0 l.3 l.4 l.5 l.a l.b l.e l.i l.j"
+
+/// One of the functions of the host that a call of this kind may use.
+fn Dice.host_function(mut d: Dice) -> u64 {
+  loop {
+    let f = if d.kind == .Maps && d.often(40) { d.below(4) + find_host("m", "9") } else { d.below(HOST.len()) }
+    let (module, name, _, _, since) = HOST[f]
+    // now and then also one that comes later
+    if since > d.version && !d.slips(2_000) { continue }
+    if !d.kind.is_about(f) && !d.often(4) { continue }
+    if SELDOM_GOOD.contains("$module.$name") && d.below(if d.is_calm { 25 } else { 3 }) != 0 { continue }
+    break f
+  }
+}
+
+const TRIES: u64 = 3
+
+/// Makes up a call of the kind that is asked for, or of any. Two times out of three it is the first of a
+/// few that goes well on the official host, if one does, as those that go well have more to show.
+fn Dice.any_case(mut d: Dice, mut b: Bench, wanted: Option<Kind>) -> Case needs { stellar.apply.Contracts } fails { stellar.xdr.Error } {
+  if d.version < stellar.machine.VERSION && d.often(3) {
+    let c = d.case_of(b.net, wanted)?
+    d.is_ahead = true
+    d.renew_arg(mut c)
+    b.start(c)
+    return c
+  }
+  d.is_ahead = d.version < stellar.machine.VERSION && d.often(5)
+  let tries: u64 = if d.often(67) && !d.is_ahead { TRIES } else { 1 }
+  let c = d.case_of(b.net, wanted)?
+  for _ in 1..tries {
+    b.start(c)
+    if stellar.apply.Contracts.call(b.room, c.terms, c.header, c.tx, c.scene).end is .Good(_) { break }
+    c = d.case_of(b.net, wanted)?
+  }
+  b.start(c)
+  c
+}
+
+/// Puts something that the network does not know yet into what a call asks for, and nowhere else.
+fn Dice.renew_arg(mut d: Dice, mut c: Case) {
+  let .InvokeHostFunction(op) = c.tx.body.operations[0].body.clone() else { return }
+  let newer: stellar.xdr.ScVal = if d.often(60) || d.has(NAMED_CODE) {
+    .Address(if d.often(50) || d.has(MUXED_ACCOUNTS) { .MuxedContract(stellar.xdr.MuxedContract { id: 1, contract_id: d.hash() }) } else { .LiquidityPool(d.hash()) })
+  } else { .ExecutableTag(d.bytes(d.below(9))) }
+  for _ in 0..d.below(3) { newer = .Vec(.Some([newer])) }
+  match op.host_function {
+    .InvokeContract(ask) => {
+      let args = ask.args.clone()
+      if args.is_empty() { args.push(move newer) } else { args[d.below(args.len())] = move newer }
+      op.host_function = .InvokeContract(stellar.xdr.InvokeContractArgs { args, ..ask.clone() })
+    },
+    .CreateContractV2(making) => { op.host_function = .CreateContractV2(stellar.xdr.CreateContractArgsV2 { constructor_args: [move newer], ..making.clone() }) },
+    .CreateContract(making) => {
+      op.host_function = .CreateContractV2(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: making.contract_id_preimage.clone(), executable: making.executable.clone(), constructor_args: if d.often(50) { [] } else { [move newer] } })
+    },
+    .UploadContractWasm(_) => {},
+  }
+  c.tx.body.operations[0].body = .InvokeHostFunction(move op)
+}
+
+fn Dice.case_of(mut d: Dice, net: Network, wanted: Option<Kind>) -> Case fails { stellar.xdr.Error } {
+  d.kind = wanted ?? d.any_kind()
+  let uploads = d.kind == .Code && d.often(50)
+  match d.kind {
+    .Calls | .Again | .Permissions | .Assets | .Making => d.play(net)?,
+    .Code if uploads => d.upload(net)?,
+    _ => d.case(net)?,
+  }
+}

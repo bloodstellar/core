@@ -9,10 +9,19 @@ const ACCOUNT_SIGNER: u64 = 72
 const SPONSOR: u64 = 33
 
 fn Host.check_account(mut h: Host, key: [u8; 32], payload: u64, signature: u64) fails { Fault } {
+  let n = h.count_signatures(signature)?
+  h.check_signatures(key, payload, signature, n)?
+}
+
+fn Host.count_signatures(mut h: Host, signature: u64) -> u64 fails { Fault } {
   need_type(signature, VEC_OBJECT)?
   h.vs.b.visit(2)?
   let n = h.vs.list(signature)?.len()
   if n > MOST_SIGNATURES || n == 0 { fail BAD_SIGNATURE }
+  n
+}
+
+fn Host.check_signatures(mut h: Host, key: [u8; 32], payload: u64, signature: u64, n: u64) fails { Fault } {
   let account = h.account(key)?
   let last: Option<u64> = .None
   let weight: u32 = 0
@@ -61,11 +70,12 @@ fn Host.account_at(mut h: Host, at: u64) -> stellar.xdr.AccountEntry fails { Fau
   h.vs.b.pay_items(1, account.home_domain.len())?
   h.vs.b.pay_items(ACCOUNT_SIGNER, account.signers.len())?
   for signer in account.signers { if signer.key is .Ed25519SignedPayload(signed) { h.vs.b.pay_items(1, signed.payload.len())? } }
-  if account.ext is .V1(first) && first.ext is .V2(second) { h.vs.b.pay_items(SPONSOR, second.signer_sponsoring_i_ds.len())? }
+  // before 26 the network forgot those who pay for the signers
+  if h.vs.b.version >= 26 && account.ext is .V1(first) && first.ext is .V2(second) { h.vs.b.pay_items(SPONSOR, second.signer_sponsoring_i_ds.len())? }
   account.clone()
 }
 
 fn Budget.account_key(mut b: Budget, key: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } {
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   .Account(stellar.xdr.LedgerKeyAccount { account_id: .PublicKeyTypeEd25519(key) })
 }

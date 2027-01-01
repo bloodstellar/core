@@ -47,6 +47,6 @@ jobs:
           out/engine edges
           out/engine random "$GITHUB_RUN_NUMBER" 20000
           out/machine count bench/town/contracts/counter.wasm
-          out/machine random "$((GITHUB_RUN_NUMBER * 10000))" 5000
+          for version in 20 21 22 23 24 25 26 27 28 29 30; do out/machine random "$((GITHUB_RUN_NUMBER * 10000))" 5000 "$version"; done
           out/town out/towns/30 "$GITHUB_RUN_NUMBER" 300 30
           out/apply-bench both replay out/towns/30

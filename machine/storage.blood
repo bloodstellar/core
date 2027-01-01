@@ -6,6 +6,9 @@ struct Names { list: Vec<stellar.xdr.LedgerKey>, size: u64 }
 const REACH_SIZE: u64 = 25
 const SPOT_SIZE: u64 = 68
 const RESTORED_SIZE: u64 = 24
+const LIFE_SIZE: u64 = 40
+// a lifetime takes as much in memory as in its wire form
+const LIFE: u64 = 36
 
 fn Names.new(size: u64) -> Names { Names { list: [], size } }
 
@@ -68,6 +71,9 @@ struct Store {
   writable: Vec<bool>
   names: Names
   spots: Vec<Option<Spot>>
+  // only filled before version 28: which of the entries of the call is in each place, and what has a lifetime
+  origins: Vec<Option<u64>> = []
+  lives: Names = Names.new(LIFE_SIZE)
   // what has been done since the call began, so that a part of it can be taken back
   changes: Vec<Change> = []
 }
@@ -107,7 +113,7 @@ fn check_kind(key: stellar.xdr.LedgerKey) fails { Fault } { if !(key is .Account
 fn Store.allow(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, use: Access) fails { Fault } {
   check_kind(key)?
   b.pay_key(key)?
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   let (at, is_new) = s.reach.put(mut b, key)?
   if is_new { slip_in(mut s.writable, at, use == .Write) } else { s.writable[at] = use == .Write }
 }
@@ -119,7 +125,7 @@ enum Access { Read, Write }
 fn Store.bring(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, held: stellar.apply.Held, sequence: u32) fails { Fault } {
   check_kind(key)?
   b.pay_key(key)?
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   let spot: Option<Spot> = .None
   if !held.entry.is_empty() {
     b.pay_items(1, held.entry.len())?
@@ -129,6 +135,45 @@ fn Store.bring(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, held: st
   }
   let (at, is_new) = s.names.put(mut b, key)?
   if is_new { slip_in(mut s.spots, at, move spot) } else { s.spots[at] = move spot }
+}
+
+/// Brings in all that the ledger has, as it was done before version 28: every entry is read at once and
+/// gets its place by the key that it has itself.
+fn Store.bring_all(mut s: Store, mut b: Budget, all: Vec<stellar.apply.Held>, sequence: u32) fails { Fault } {
+  for i in 0..all.len() {
+    let held = all[i]
+    if held.entry.is_empty() { continue }
+    let entry = b.read_entry(held.entry)?
+    let key = key_of(mut b, entry)?
+    b.pay(ALLOC, b.sizes.key)?
+    if lasts(key) {
+      if held.live_until == 0 { fail HOST_FAILED }
+      b.pay(READ, LIFE)?
+      b.pay(ALLOC, LIFE)?
+      // versions 23 to 27 meant to check this too, but the check was left out of what the network runs
+      if b.version < 23 && held.live_until < sequence { fail HOST_FAILED }
+      let _ = s.lives.put(mut b, key)?
+    }
+    if s.reach.seek(mut b, key)? is .Err(_) { fail HOST_FAILED }
+    let live_until: Option<u32> = if lasts(key) { .Some(held.live_until) } else { .None }
+    s.settle(mut b, key, .Some(Spot { raw: [], entry: .Some(move entry), live_until }), .Some(i))?
+  }
+  b.pay(COPY, REACH_SIZE * s.reach.list.len())?
+  for i in 0..s.reach.list.len() {
+    let key = s.reach.list[i].clone()
+    if s.names.seek(mut b, key)? is .Err(_) { s.settle(mut b, key, .None, .None)? }
+  }
+}
+
+fn Store.settle(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, move spot: Option<Spot>, origin: Option<u64>) fails { Fault } {
+  let (at, is_new) = s.names.put(mut b, key)?
+  if is_new {
+    slip_in(mut s.spots, at, move spot)
+    slip_in(mut s.origins, at, origin)
+  } else {
+    s.spots[at] = move spot
+    s.origins[at] = origin
+  }
 }
 
 /// If entries of this kind have a lifetime.
@@ -166,13 +211,22 @@ fn Store.look(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey) -> Option
 fn Store.open(mut s: Store, mut b: Budget, at: u64) -> bool fails { Fault } {
   let .Some(spot) = s.spots[at] else { fail HOST_FAILED }
   if spot.entry.is_some() { return false }
-  b.pay(READ, spot.raw.len())?
-  let entry = stellar.xdr.LedgerEntry.decode(spot.raw) catch { _ => fail HOST_FAILED }
-  if spot.raw.len() > SHORT_WIRE && entry.data is .ContractData(data) { need(MOST_STEPS - 3, std.num.max(steps_of(data.key), steps_of(data.val)))? }
-  b.pay(ALLOC, ENTRY)?
+  let entry = b.read_entry(spot.raw)?
   let live_until = spot.live_until
   s.spots[at] = .Some(Spot { raw: [], entry: .Some(move entry), live_until })
   true
+}
+
+fn Budget.read_entry(mut b: Budget, raw: Vec<u8>) -> stellar.xdr.LedgerEntry fails { Fault } {
+  b.pay(READ, raw.len())?
+  let entry = stellar.xdr.LedgerEntry.decode(raw) catch { _ => fail HOST_FAILED }
+  if is_doubtful(raw.len(), b.version) && entry.data is .ContractData(data) {
+    need_address(data.contract, MOST_STEPS - 3, b.version)?
+    need_value(data.key, MOST_STEPS - 3, b.version)?
+    need_value(data.val, MOST_STEPS - 3, b.version)?
+  }
+  b.pay(ALLOC, b.sizes.entry)?
+  entry
 }
 
 fn Store.entry(s: Store, at: u64) -> view stellar.xdr.LedgerEntry fails { Fault } {
@@ -200,7 +254,7 @@ fn Store.with_value(s: Store, at: u64, move val: stellar.xdr.ScVal) -> stellar.x
 fn key_of(mut b: Budget, entry: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerKey fails { Fault } {
   match entry.data {
     .ContractData(data) => {
-      b.pay(COPY, ADDRESS)?
+      b.pay(COPY, b.sizes.address)?
       b.pay_value(data.key)?
       .ContractData(stellar.xdr.LedgerKeyContractData { contract: data.contract, key: data.key.clone(), durability: data.durability })
     },
@@ -224,7 +278,7 @@ fn key_of(mut b: Budget, entry: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerKe
 fn Store.put(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, move entry: stellar.xdr.LedgerEntry, live_until: Option<u32>) fails { Fault } {
   let .Some(at) = s.reach.find(mut b, key)? else { fail NOT_IN_REACH }
   if !s.writable[at] { fail NOT_IN_REACH }
-  b.pay(ALLOC, HELD_ENTRY)?
+  if b.version >= 28 { b.pay(ALLOC, HELD_ENTRY)? }
   // all that is in reach has its place since the call began
   let (at, _) = s.names.put(mut b, key)?
   s.set(at, .Some(Spot { raw: [], entry: .Some(move entry), live_until }))
@@ -248,21 +302,21 @@ fn Store.prolong(mut s: Store, mut b: Budget, key: stellar.xdr.LedgerKey, until:
 /// The key of a piece of data of a contract.
 fn Budget.data_key(mut b: Budget, contract: [u8; 32], move key: stellar.xdr.ScVal, durability: stellar.xdr.ContractDataDurability) -> stellar.xdr.LedgerKey fails { Fault } {
   b.pay(COPY, HASH)?
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   .ContractData(stellar.xdr.LedgerKeyContractData { contract: .Contract(contract), key, durability })
 }
 
 /// The key of the code that someone has given a name.
 fn Budget.tag_key(mut b: Budget, code: stellar.xdr.ContractExecutableExternalRef) -> stellar.xdr.LedgerKey fails { Fault } {
-  b.pay(COPY, ADDRESS)?
+  b.pay(COPY, b.sizes.address)?
   b.pay_list(LIST, 1, code.tag.len())?
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   .ContractData(stellar.xdr.LedgerKeyContractData { contract: code.executable_owner, key: .ExecutableTag(code.tag.clone()), durability: .Persistent })
 }
 
 fn Budget.code_key(mut b: Budget, hash: [u8; 32]) -> stellar.xdr.LedgerKey fails { Fault } {
   b.pay(COPY, HASH)?
-  b.pay(ALLOC, KEY)?
+  b.pay(ALLOC, b.sizes.key)?
   .ContractCode(stellar.xdr.LedgerKeyContractCode { hash })
 }
 

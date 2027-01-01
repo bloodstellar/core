@@ -1,0 +1,98 @@
+namespace stellar.machine
+
+// Copies and comparisons cost by the size that something has on the network, which grows when it
+// gets another case. A new version of the protocol may so change what the oldest functions cost.
+
+/// What the network says that things take in memory, where that is not the same in all versions.
+@derive(Copy)
+struct Sizes {
+  value: u64
+  pair: u64
+  key: u64
+  entry: u64
+  instance: u64
+  executable: u64
+  address: u64
+  // something that only has a handle for the contract
+  object: u64
+  // a call that runs
+  context: u64
+  // an event with what the network notes about it
+  host_event: u64
+  // what the address of a new contract is made from, and what the contract itself is
+  preimage: u64
+  contract_args: u64
+  // a permission in the transaction, one that the network follows, and how that was before a call
+  permission: u64
+  tracker: u64
+  tracker_mark: u64
+  // a call in the tree of a permission, and the same as it was signed
+  node: u64
+  allowed: u64
+  // a permission that a contract gives
+  grant: u64
+}
+
+const SIZES_28: Sizes = Sizes {
+  value: 96,
+  pair: 192,
+  key: 152,
+  entry: 288,
+  instance: 96,
+  executable: 72,
+  address: 48,
+  object: 64,
+  context: 552,
+  host_event: 168,
+  preimage: 80,
+  contract_args: 176,
+  permission: 384,
+  tracker: 320,
+  tracker_mark: 96,
+  node: 208,
+  allowed: 200,
+  grant: 264,
+}
+
+const SIZES_27: Sizes = Sizes {
+  value: 64,
+  pair: 128,
+  key: 120,
+  entry: 256,
+  instance: 64,
+  executable: 33,
+  address: 48,
+  object: 64,
+  context: 512,
+  host_event: 136,
+  preimage: 80,
+  contract_args: 144,
+  permission: 320,
+  tracker: 288,
+  tracker_mark: 96,
+  node: 176,
+  allowed: 168,
+  grant: 232,
+}
+
+const SIZES_23: Sizes = Sizes { permission: 296, tracker: 280, tracker_mark: 40, ..SIZES_27 }
+
+const SIZES_22: Sizes = Sizes {
+  address: 33,
+  object: 48,
+  preimage: 65,
+  contract_args: 128,
+  permission: 264,
+  tracker: 256,
+  node: 160,
+  allowed: 152,
+  grant: 216,
+  ..SIZES_23
+}
+
+// contracts had no arguments to be made with
+const SIZES_20: Sizes = Sizes { contract_args: 98, permission: 240, tracker: 232, node: 136, allowed: 128, grant: 192, ..SIZES_22 }
+
+fn sizes_of_version(version: u32) -> Sizes {
+  if version >= 28 { SIZES_28 } else if version == 27 { SIZES_27 } else if version >= 23 { SIZES_23 } else if version == 22 { SIZES_22 } else { SIZES_20 }
+}

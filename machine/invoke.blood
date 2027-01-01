@@ -32,7 +32,7 @@ fn Host.answer(mut h: Host, shop: Shop, ask: stellar.xdr.HostFunction) -> u64 fa
 /// Who a new contract gets its address from. That of an asset comes from the asset alone.
 fn Host.deployer_of(mut h: Host, making: stellar.xdr.CreateContractArgsV2) -> Option<u64> fails { Fault } {
   let .Address(from) = making.contract_id_preimage else { return .None }
-  h.vs.b.pay(COPY, ADDRESS)?
+  h.vs.b.pay(COPY, h.vs.b.sizes.address)?
   .Some(h.vs.add_address(from.address)?)
 }
 
@@ -56,6 +56,7 @@ fn Host.take_in_name(mut h: Host, name: [u8]) -> u64 fails { Fault } {
   h.vs.b.pay(COMPARE, name.len())?
   if !is_name(name) { fail BAD_VALUE }
   h.vs.b.pay_list(LIST, 1, name.len())?
+  if name.len() > MOST_LETTERS { fail BAD_VALUE }
   h.vs.add(SYMBOL_OBJECT, .One(.Symbol(name.to_vec())))?
 }
 
@@ -75,7 +76,7 @@ fn Host.instance(mut h: Host, key: stellar.xdr.LedgerKey) -> stellar.xdr.ScContr
 /// Pays for a copy of the entry of a contract itself.
 fn Budget.pay_instance(mut b: Budget, data: stellar.xdr.ContractDataEntry) -> stellar.xdr.ScContractInstance fails { Fault } {
   let .ContractInstance(instance) = data.val else { fail HOST_FAILED }
-  b.pay(COPY, INSTANCE)?
+  b.pay(COPY, b.sizes.instance)?
   b.pay_inside_instance(instance)?
   instance.clone()
 }
@@ -96,19 +97,49 @@ fn Host.run_contract(mut h: Host, shop: Shop, contract: [u8; 32], name: u64, tex
   }
   // the memory that a contract starts with is its own, but only once it has started
   let before = h.frame.memory
-  h.vs.b.pay(COPY, HASH)?
-  let key = h.vs.b.code_key(hash)?
   let frame = Frame { contract: .Some(contract), name, args: move args, kept: instance.storage.clone(), may_lack: way == .Optional }
-  if h.store.has(mut h.vs.b, key)? && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
-    let state = h.start(shop, ready, Inputs.of(ready.module), mut frame)?
+  let kept = h.kept_ready(shop, hash)?
+  if kept is .Some(inputs) && shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) {
+    let state = h.start(shop, ready, inputs, mut frame)?
     return h.run(shop, ready.module, mut state, text, move frame, before)?
+  }
+  let (ready, inputs) = h.get_ready(hash, kept)?
+  let state = h.start(shop, ready, inputs, mut frame)?
+  h.run(shop, ready.module, mut state, text, move frame, before)?
+}
+
+/// Whether code is ready to start, and what its start costs then.
+fn Host.kept_ready(mut h: Host, shop: Shop, hash: [u8; 32]) -> Option<Inputs> fails { Fault } {
+  let version = h.vs.b.version
+  if version == 21 || version == 22 { h.fill_shelf(shop)? }
+  h.vs.b.pay(COPY, HASH)?
+  // nothing was kept in version 20
+  if version < 21 { return .None }
+  let key = h.vs.b.code_key(hash)?
+  if !h.store.has(mut h.vs.b, key)? { return .None }
+  if version >= 23 { return if shop.ready.get_view(stellar.apply.Name { hash }) is .Some(ready) { .Some(ready.inputs) } else { .None } }
+  let .Some(shelf) = h.shelf else { fail HOST_FAILED }
+  let .Ok(at) = h.vs.b.seek_code(shelf, hash)? else { return .None }
+  h.vs.b.pay(COPY, SHELVED)?
+  .Some(shelf[at].inputs)
+}
+
+/// Gets code ready that the ledger does not keep so. `kept` is there if that has been paid for.
+fn Host.get_ready(mut h: Host, hash: [u8; 32], kept: Option<Inputs>) -> (Code, Inputs) fails { Fault } {
+  if kept is .Some(inputs) {
+    for i in 0..h.store.spots.len() {
+      if h.store.names.list[i] is .ContractCode(name) && name.hash == hash {
+        let .ContractCode(entry) = h.store.entry(i)?.data else { fail HOST_FAILED }
+        return (make(entry.code, h.vs.b.version)?, inputs)
+      }
+    }
+    fail HOST_FAILED
   }
   let (code, inputs) = h.code(hash)?
   h.pay_parse(inputs)?
-  let ready = make(code)?
-  h.pay_imports(ready.module)?
-  let state = h.start(shop, ready, inputs, mut frame)?
-  h.run(shop, ready.module, mut state, text, move frame, before)?
+  let ready = make(code, h.vs.b.version)?
+  h.pay_imports(names_of_imports(ready.module).len())?
+  (ready, inputs)
 }
 
 /// The code that someone has given a name.
@@ -133,8 +164,10 @@ enum Inputs {
 // how many instructions and types there are is not asked for again when code starts
 const PARTS_ONCE: [u64; 2] = [0, 4]
 
-fn Inputs.of(module: stellar.engine.Module) -> Inputs {
-  let c = module.counts()
+/// What it depends on for code that the ledger keeps ready. Before version 26 that was its size.
+fn Inputs.of(module: stellar.engine.Module, size: u64, version: u32) -> Inputs {
+  if version < 26 { return .Bytes(size) }
+  let c = module.counts(version)
   .Parts([c.instructions, c.functions, c.globals, c.table_entries, c.types, c.data_segments, c.elem_segments, c.imports, c.exports, c.data_bytes])
 }
 
@@ -164,7 +197,8 @@ fn Host.pay_parse(mut h: Host, inputs: Inputs) fails { Fault } {
 
 fn Host.pay_start(mut h: Host, inputs: Inputs) fails { Fault } {
   match inputs {
-    .Bytes(n) => h.vs.b.pay(START_OLD, n)?,
+    // in version 20 this was a part of parsing
+    .Bytes(n) => { if h.vs.b.version >= 21 { h.vs.b.pay(START_OLD, n)? } },
     .Parts(parts) => { for i in 0..parts.len() { h.vs.b.pay(START + i, if i == PARTS_ONCE[0] || i == PARTS_ONCE[1] { 0 } else { parts[i] })? } },
   }
 }
@@ -182,18 +216,21 @@ fn Host.code(mut h: Host, hash: [u8; 32]) -> (Vec<u8>, Inputs) fails { Fault } {
 const IMPORT_SIZE: u64 = 40
 const LONG_NAME: u64 = 10
 
-/// Pays for looking at what a contract wants from the host.
-fn Host.pay_imports(mut h: Host, module: stellar.engine.Module) fails { Fault } {
+/// What a contract wants from the host, each name once.
+fn names_of_imports(module: stellar.engine.Module) -> Map<(str, str), bool> {
   let seen: Map<(str, str), bool> = Map.new()
   for import in module.imports() { if import.kind == .Function && import.module.len() < LONG_NAME && import.name.len() < LONG_NAME { let _ = seen.put((import.module.clone(), import.name.clone()), true) } }
-  h.vs.b.pay_list(LIST, IMPORT_SIZE, seen.len())?
+  seen
 }
+
+/// Pays for looking at so many names. Version 20 forgot to.
+fn Host.pay_imports(mut h: Host, n: u64) fails { Fault } { if h.vs.b.version >= 21 { h.vs.b.pay_list(LIST, IMPORT_SIZE, n)? } }
 
 /// Makes the state that a contract starts with, and finds out what it needs from the host.
 fn Host.start(mut h: Host, shop: Shop, code: Code, inputs: Inputs, mut frame: Frame) -> stellar.engine.Instance fails { Fault } {
   h.pay_start(inputs)?
   let module = code.module
-  h.pay_imports(module)?
+  h.pay_imports(names_of_imports(module).len())?
   for export in module.exports() { if export.kind == .Memory && export.name == "memory" { frame.has_memory = true } }
   for import in module.imports() {
     if import.kind != .Function { fail .Of(.WasmVm(.InvalidAction)) }
@@ -258,7 +295,7 @@ fn Host.go(mut h: Host, shop: Shop, module: stellar.engine.Module, mut state: st
     .Err(.Host) => { fail std.mem.take(mut h.fault) ?? fault_of(.Host) },
     .Err(trap) => { fail fault_of(trap) },
   }
-  if !module.gives_long(function) || !is_good(result) { fail BAD_TYPE }
+  if !module.gives_long(function) || !is_good(result, h.vs.b.version) { fail BAD_TYPE }
   h.known(result)?
 }
 

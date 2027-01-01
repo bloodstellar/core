@@ -1,0 +1,146 @@
+namespace stellar.machine
+
+fn person(n: u8) -> stellar.xdr.ScAddress { .Account(.PublicKeyTypeEd25519([n; 32])) }
+
+fn making_of(executable: stellar.xdr.ContractExecutable) -> stellar.xdr.CreateContractArgsV2 {
+  stellar.xdr.CreateContractArgsV2 {
+    contract_id_preimage: .Address(stellar.xdr.ContractIdPreimageFromAddress { address: person(3), salt: [4; 32] }),
+    executable: executable.clone(),
+    constructor_args: [.Bytes(Vec.filled(500, 1))],
+  }
+}
+
+/// A call of `NAME` in the contract that runs, which another one has called.
+fn Host.run_below(mut h: Host) -> u64 fails { Fault } {
+  let above = h.vs.add_address(.Contract([2; 32]))?
+  let own = h.vs.add_address(.Contract(CONTRACT))?
+  h.auth.calls.push(.Call { address: above, name: NAME })
+  h.auth.calls.push(.Call { address: own, name: NAME })
+  own
+}
+
+fn grant_for(giver: u64, contract: u64, name: u64) -> Grant {
+  Grant { address: giver, tree: Tree { nodes: [Node { asked: .Call { address: contract, name, args: [] }, below: [] }] } }
+}
+
+test "a failed call that had given a permission ends everything before version 23" {
+  for (version, is_good) in [(20u32, false), (22, false), (23, true), (VERSION, true)] {
+    let h = host_of(version, WASM)?
+    let own = h.run_below()?
+    h.auth.grants.push(grant_for(own, own, NAME))
+    let frame = h.frame.clone()
+    let mark = h.enter_auth(frame)?
+    h.auth.grants[0].tree.nodes[0].is_used = true
+    h.auth.grants.push(grant_for(own, own, NAME))
+    let end = try h.undo_auth(mark)
+    if is_good {
+      assert end.is_ok() && h.auth.grants.len() == 1 && !h.auth.grants[0].tree.nodes[0].is_used
+    } else {
+      assert end is .Err(.Of(.Auth(.InternalError)))
+    }
+  }
+}
+
+test "a contract that asks for what it has just allowed itself breaks the call before version 26" {
+  for (version, is_early) in [(20u32, true), (25, true), (26, false), (VERSION, false)] {
+    for fits in [true, false] {
+      let h = host_of(version, WASM)?
+      let own = h.run_below()?
+      h.auth.grants.push(grant_for(own, own, if fits { NAME } else { VOID }))
+      let end = try h.require(Shop.new(version), own, [])
+      if is_early && fits { assert end is .Err(.Of(.Auth(.InternalError))) } else { assert end is .Err(.Of(.Auth(.InvalidAction))) }
+    }
+  }
+}
+
+test "the arguments of a new contract are compared for one price before version 26" {
+  for (version, is_early) in [(22u32, true), (25, true), (26, false)] {
+    let h = host_of(version, COMPARE)?
+    let making = making_of(.Wasm([5; 32]))
+    let before = h.vs.b.work
+    assert h.vs.b.is_same_contract(making, making)?
+    assert (h.vs.b.work == before + 1) == is_early
+    let other = making.clone()
+    other.constructor_args[0] = .Void
+    assert !h.vs.b.is_same_contract(making, other)?
+    other.constructor_args = []
+    assert !h.vs.b.is_same_contract(making, other)?
+    assert !h.vs.b.is_same_contract(making, making_of(.Wasm([6; 32])))?
+  }
+}
+
+test "accounts sign for a new contract without its arguments before version 22" {
+  for (version, is_early) in [(20u32, true), (21, true), (22, false)] {
+    let h = host_of(version, WASM)?
+    let address = h.vs.add_address(person(3))?
+    let tree = Tree { nodes: [Node { asked: .Make(making_of(.Wasm([5; 32]))), below: [] }] }
+    h.auth.permissions.push(Permission { address, tree, signature: VOID, proof: .Plain })
+    assert (h.wire_of_tree(0, 0)?.function is .CreateContractHostFn(_)) == is_early
+  }
+}
+
+test "a number is used once in every version" {
+  for version in 20..VERSION + 1 {
+    let h = host_of(version, WASM)?
+    let address = h.vs.add_address(person(3))?
+    let name: stellar.xdr.LedgerKey = .ContractData(stellar.xdr.LedgerKeyContractData { contract: person(3), key: .LedgerKeyNonce(stellar.xdr.ScNonceKey { nonce: 7 }), durability: .Temporary })
+    h.store.open_place(mut h.vs.b, name)?
+    h.use_nonce(address, 7, 50)?
+    assert (try h.use_nonce(address, 7, 50)) is .Err(.Of(.Auth(.ExistingValue)))
+  }
+}
+
+test "grants know what their version of the protocol can make" {
+  for (version, cases) in [(21u32, 1u64), (22, 2), (VERSION, 2)] {
+    let h = host_of(version, WASM)?
+    let hash = h.vs.copy_bytes(Vec.filled(32, 5))?
+    let wasm = h.name("Wasm")?
+    let code = h.vs.new_list([wasm, hash])?
+    let none = h.vs.new_list([])?
+    let plain: Vec<(str, u64)> = [("executable", code), ("salt", hash)]
+    let long: Vec<(str, u64)> = [("constructor_args", none), ("executable", code), ("salt", hash)]
+    let good: u64 = 0
+    for (name, pairs) in [("CreateContractHostFn", plain), ("CreateContractWithCtorHostFn", long)] {
+      let title = h.name(name)?
+      let inside = h.new_table(pairs)?
+      let grant = h.vs.new_list([title, inside])?
+      if (try h.read_grant(grant)).is_ok() { good += 1 }
+    }
+    assert good == cases
+  }
+}
+
+test "nobody can give a permission to make the contract of an asset" {
+  for (version, is_early) in [(20u32, true), (22, true), (23, false), (VERSION, false)] {
+    let h = host_of(version, WASM)?
+    let salt = h.vs.copy_bytes(Vec.filled(32, 5))?
+    let nodes: Vec<Node> = []
+    let end = try h.grant_tree(mut nodes, person(3), .Make { code: .Asset, salt, args: .None })
+    if is_early { assert end is .Err(.Of(.Auth(.InternalError))) } else { assert end is .Err(.Of(.Auth(.InvalidInput))) }
+  }
+}
+
+test "grants could be of any depth before version 26" {
+  for (version, is_good) in [(20u32, true), (25, true), (26, false), (VERSION, false)] {
+    let depth: u64 = 20_000
+    let h = host_of(version, WASM)?
+    h.vs.b.most_work = 1 << 60
+    h.vs.b.most_memory = 1 << 60
+    let own = h.run_below()?
+    let below = h.vs.new_list([])?
+    for _ in 0..depth {
+      let none = h.vs.new_list([])?
+      let context = h.new_table([("args", none), ("contract", own), ("fn_name", h.name("f")?)])?
+      let whole = h.new_table([("context", context), ("sub_invocations", below)])?
+      let title = h.name("Contract")?
+      let one = h.vs.new_list([title, whole])?
+      below = h.vs.new_list([one])?
+    }
+    let end = try h.grant(below)
+    if is_good {
+      assert end.is_ok() && h.auth.grants[0].tree.nodes.len() == depth
+    } else {
+      assert end is .Err(.Of(.Context(.ExceededLimit)))
+    }
+  }
+}

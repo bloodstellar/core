@@ -8,6 +8,8 @@ struct Case {
   scene: stellar.apply.Scene
   codes: Vec<Vec<u8>>
   steps: Vec<str> = []
+  // if these are functions of the host that are called in this order
+  is_line: bool = false
   // if the network has made the code ready before
   is_ready: bool
   most: u32
@@ -16,10 +18,10 @@ struct Case {
 /// A network of today, and a transaction on it that does nothing yet.
 struct Network { terms: stellar.apply.Terms, header: stellar.xdr.LedgerHeader, tx: stellar.apply.Tx }
 
-fn network() -> Network needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
+fn network(version: u32) -> Network needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
   let (l, buckets) = stellar.apply.genesis([7; 32])?
   let raw: Vec<u8> = []
-  stellar.xdr.LedgerUpgrade.write(.Version(stellar.machine.VERSION), mut raw)
+  stellar.xdr.LedgerUpgrade.write(.Version(version), mut raw)
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: 1_700_000_000, upgrades: [raw], ext: .Basic }
   let _ = l.close(mut buckets, value, [])?
   let .Some(terms) = l.terms()? else { fail .End }
@@ -59,6 +61,7 @@ const RARE: [(str, u64); 9] = [
 ]
 
 fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
+  d.is_calm = d.often(CALM)
   let contract: stellar.xdr.ScAddress = .Contract(d.hash())
   let pool: Vec<stellar.xdr.ScVal> = []
   for _ in 0..3 { pool.push(d.value(d.below(3))) }
@@ -67,6 +70,7 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     pool[1] = .Vec(.Some([pool[0].clone(), .Address(other), pool[2].clone()]))
     pool[0] = .Address(other)
   }
+  if d.kind == .Compare { d.make_alike(mut pool) }
   let (code, steps) = d.probe(pool)
   let hash = std.crypto.sha256(code)
 
@@ -77,57 +81,57 @@ fn Dice.case(mut d: Dice, net: Network) -> Case fails { stellar.xdr.Error } {
     for key in pool { if d.often(50) && !(key is .LedgerKeyContractInstance) { d.put_pair(mut pairs, key, 1) } }
     storage = .Some(move pairs)
   }
-  let executable: stellar.xdr.ContractExecutable = if d.below(150) == 0 { .StellarAsset } else { .Wasm(hash) }
+  let executable: stellar.xdr.ContractExecutable = if d.slips(100) { .StellarAsset } else { .Wasm(hash) }
   let instance: Option<stellar.xdr.ScVal> = .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable, storage }))
-  if d.below(60) == 0 { instance = .None }
-  if d.below(60) != 0 { entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, move instance, d.often(93))) }
-  if d.below(60) != 0 {
-    let ext: stellar.xdr.ContractCodeEntryExt = if d.often(80) {
-      .V1(stellar.xdr.ContractCodeEntryV1 { ext: .V0, cost_inputs: d.inputs() })
-    } else {
-      .V0
-    }
+  if d.slips(40) { instance = .None }
+  if !d.slips(40) { entries.push(d.data(contract, .LedgerKeyContractInstance, .Persistent, move instance, d.is_right(80))) }
+  if !d.slips(40) {
+    let ext = d.code_ext()
     let data: Option<stellar.xdr.LedgerEntryData> = .Some(.ContractCode(stellar.xdr.ContractCodeEntry { ext, hash, code: code.clone() }))
-    if d.below(60) == 0 { data = .None }
+    if d.slips(40) { data = .None }
     entries.push(Entry { key: .ContractCode(stellar.xdr.LedgerKeyContractCode { hash }), data, is_writable: d.often(10) })
   }
   for key in pool {
     for durability in [stellar.xdr.ContractDataDurability.Temporary, stellar.xdr.ContractDataDurability.Persistent] {
-      if d.often(8) || is_twice(entries, contract, key, durability) { continue }
-      let val: Option<stellar.xdr.ScVal> = if d.often(50) { .Some(d.value(2)) } else { .None }
-      entries.push(d.data(contract, key, durability, move val, d.often(90)))
+      if d.slips(8) || is_twice(entries, contract, key, durability) { continue }
+      let val: Option<stellar.xdr.ScVal> = if d.often(if d.is_calm { 85 } else { 50 }) { .Some(d.value(2)) } else { .None }
+      entries.push(d.data(contract, key, durability, move val, d.is_right(75)))
     }
   }
   for _ in 0..d.below(4) { entries.push(d.other_entry()) }
+  let codes: Vec<Vec<u8>> = [code]
+  if d.kind == .Code || d.often(15) { d.idle_code(mut entries, mut codes) }
   // another contract, that does the same
   if d.often(80) { entries.push(d.data(other, .LedgerKeyContractInstance, .Persistent, .Some(.ContractInstance(stellar.xdr.ScContractInstance { executable: .Wasm(hash), storage: .None })), d.often(50))) }
-  let is_mix = d.often(70)
+  let is_mix = d.often(if d.kind == .Entries || d.kind == .Code { 55 } else { 90 })
   let (name, wanted): (str, u64) = if is_mix {
     ("mix", PARAMS)
   } else {
-    let (name, wanted) = if d.often(94) { WANTED[d.below(WANTED.len())] } else { RARE[d.below(RARE.len())] }
+    let (name, wanted) = if d.is_right(85) { WANTED[d.below(WANTED.len())] } else { RARE[d.below(RARE.len())] }
     (name.clone(), wanted)
   }
   let args: Vec<stellar.xdr.ScVal> = []
   for i in 0..wanted {
     if is_mix {
-      args.push(if d.often(99) { pool[i].clone() } else { d.value(2) })
+      args.push(if d.is_right(98) { pool[i].clone() } else { d.value(2) })
     } else if i > 0 && i + 1 == wanted {
-      args.push(.U32((if d.often(97) { d.below(3) } else { 3 }).to_u32()))
+      args.push(.U32((if d.is_right(90) { d.below(3) } else { 3 }).to_u32()))
     } else {
-      args.push(if d.often(75) { pool[d.below(3)].clone() } else { d.value(2) })
+      args.push(if d.is_right(60) { pool[d.below(3)].clone() } else { d.value(2) })
     }
   }
-  if d.below(60) == 0 { args.push(.Void) }
-  if d.below(400) == 0 { args = Vec.filled(33, .Void) }
+  if d.slips(30) { args.push(.Void) }
+  if d.slips(200) { args = Vec.filled(33, .Void) }
   let ask: stellar.xdr.HostFunction = .InvokeContract(stellar.xdr.InvokeContractArgs {
-    contract_address: if d.below(100) == 0 { d.address() } else { contract },
+    contract_address: if d.slips(50) { d.address() } else { contract },
     function_name: std.bytes.of_str(name),
     args,
   })
   // counting with points takes much more than all else
-  let most: u32 = if is_mix && has_points(steps) && d.often(97) { 400_000_000 } else { 8_000_000 }
-  d.finish(net, move entries, ask, [], [code], if is_mix { steps } else { [] }, most)?
+  let most: u32 = if is_mix && has_points(steps) && d.is_right(95) { 400_000_000 } else if d.is_calm { 40_000_000 } else { 8_000_000 }
+  let c = d.finish(net, move entries, ask, [], codes, if is_mix { steps } else { [] }, most)?
+  c.is_line = is_mix
+  c
 }
 
 /// Makes a call out of what is asked for and what the ledger has.
@@ -159,7 +163,7 @@ fn Dice.finish(
   }
 
   let header = net.header.clone()
-  if d.often(20) { header.ledger_seq = SEQUENCES[d.below(SEQUENCES.len())] }
+  if d.often(if d.is_calm { 3 } else { 20 }) { header.ledger_seq = SEQUENCES[d.below(SEQUENCES.len())] }
   let read_only: Vec<stellar.xdr.LedgerKey> = []
   let read_write: Vec<stellar.xdr.LedgerKey> = []
   let held: Vec<stellar.apply.Held> = []
@@ -168,7 +172,7 @@ fn Dice.finish(
     for entry in entries {
       if entry.is_writable != is_writable { continue }
       if is_writable {
-        if entry.data.is_some() && lasts(entry.key) && d.often(8) { restored.push(read_write.len().to_u32()) }
+        if entry.data.is_some() && lasts(entry.key) && d.has(RESTORING) && d.often(if d.kind == .Entries || d.kind == .Code { 30 } else { 8 }) { restored.push(read_write.len().to_u32()) }
         read_write.push(entry.key.clone())
       } else {
         read_only.push(entry.key.clone())
@@ -188,6 +192,8 @@ fn Dice.finish(
   tx.body.operations = [stellar.xdr.Operation { source_account: .None, body: .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: ask.clone(), auth: auth.clone() }) }]
   let terms = net.terms.clone()
   if d.often(20) { header.scp_value.close_time = d.number() }
+  // networks give calls more memory than they start with
+  if d.is_right(60) { terms.settings.compute.tx_memory_limit = 41_943_040 }
   if d.often(40) { d.change_terms(mut terms) }
   Case {
     terms,
@@ -238,8 +244,9 @@ fn Dice.change_prices(mut d: Dice, wire: [u8]) -> Vec<u8> {
   let out: Vec<u8> = wire.to_vec()
   // every price is three numbers of 4, 8 and 8 bytes
   let is_all = d.often(20)
-  for _ in 0..if is_all { 4 * KINDS } else { d.below(12) } {
-    let at = 4 + d.below(KINDS) * 20
+  let kinds = kinds_of(wire)
+  for _ in 0..if is_all { 4 * kinds } else { d.below(12) } {
+    let at = 4 + d.below(kinds) * 20
     let (base, slope) = if !is_all && d.often(5) { (d.next() >> 1, d.next() >> 1) } else { (d.below(3_000), d.below(5_000)) }
     let entry: Vec<u8> = []
     stellar.xdr.ContractCostParamEntry.write(stellar.xdr.ContractCostParamEntry { ext: .V0, const_term: base.to_i64(), linear_term: slope.to_i64() }, mut entry)
