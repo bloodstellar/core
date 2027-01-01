@@ -3,6 +3,7 @@ namespace machine_bench
 /// The machine in Blood as the one that tries calls.
 fn try_here(c: Case, scene: stellar.apply.Scene, keys: Vec<stellar.xdr.LedgerKey>, consent: stellar.apply.Consent) -> stellar.apply.Attempt { provide { stellar.machine.Trials } { stellar.apply.Rehearsals.rehearse(c.terms, c.header, c.tx, scene, keys, consent) } }
 
+const MOST_MEMORY: u32 = 200_000_000
 const MOST_TRIES: u64 = 2000
 
 /// Tries a call on both machines, and shows them another entry for as long as they ask for one.
@@ -14,6 +15,8 @@ fn try_rehearsal(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>, te
       return
     },
   }
+  // some of these contracts take all the memory that they can get
+  c.terms.settings.compute.tx_memory_limit = std.num.min(c.terms.settings.compute.tx_memory_limit, MOST_MEMORY)
   let .V1(data) = c.tx.body.ext else { return }
   let all = data.resources.footprint.read_only.clone()
   for key in data.resources.footprint.read_write { all.push(key.clone()) }
