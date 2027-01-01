@@ -36,13 +36,12 @@ fn run(directory: str, port: u16, cores: u64) needs { std.sys.Clock, std.sys.Fs,
   let listener = http.listen(port) ?? fail Problem { text: "cannot listen on port $port" }
   defer std.sys.Net.close_quiet(move listener)
   std.sys.Net.set_nonblocking(listener, true) ?? fail Problem { text: "cannot listen on port $port" }
-  let raw = listener.borrow().raw_fd()
   let window = board.with({ mut board => board.window })
   std.sys.Stdio.eprintln("serving ledgers ${window.oldest.sequence} to ${window.latest.sequence} at http://127.0.0.1:$port")
   // one task takes in new ledgers, and each core has one for its connections
   let tasks = cores + 1
   let _ = std.tasks.all_n<(), Problem>(tasks, tasks, { i =>
-    try { if i == 0 { follow(board, directory) } else { serve(board, directory, raw)? } }
+    try { if i == 0 { follow(board, directory) } else { serve(board, directory, listener)? } }
   })?
 }
 

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2027-01-01)
+
+For Blood 0.0.30, and still the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood` and `toolchain` to `0.0.30`, then run `blood pkg update`.
 
 - `stellar.live` listens to a node of a public network as a peer and tells what it hears: waiting transactions, votes of validators, and ledgers as soon as the usual validators have signed them. `live` shows that in a terminal, or prints it as text.
 - `stellar.overlay` no longer fails on a message of which the last one to four bytes have yet to come.

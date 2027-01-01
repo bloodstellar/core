@@ -176,10 +176,10 @@ layer Api(board: view std.sync.Mutex<Board>, move directory: str, move desks: st
 }
 
 /// Serves one core. All cores take their connections from the same listener.
-fn serve(board: view std.sync.Mutex<Board>, directory: str, listener: i32) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Problem } {
+fn serve(board: view std.sync.Mutex<Board>, directory: str, listener: view std.os.Fd) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Problem } {
   try {
-    let reactor = http.Reactor.open(http.Config { max_body: MOST_BODY }, listener, MOST_CONNECTIONS)?
-    let sockets = http.SocketTransport { listener }
+    let reactor = http.Reactor.open(http.Config { max_body: MOST_BODY }, listener.borrow().raw_fd(), MOST_CONNECTIONS)?
+    let sockets = http.SocketTransport { listener: listener.borrow() }
     defer reactor.close_sockets(sockets)
     let date = http.DateCache.new()
     let now = date.now()
