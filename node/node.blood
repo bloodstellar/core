@@ -66,7 +66,7 @@ pub fn Node.from_store(network: [u8; 32], checkpoint: u32) -> Node needs { Archi
 }
 
 /// Forgets every entry that the store has as well, if this node uses one.
-pub fn Node.forget(mut n: Node) needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+pub fn Node.forget(mut n: Node) needs { stellar.buckets.Store } fails { Problem } {
   let .Some(older) = n.past.take() else { return }
   n.past = .Some(renew(mut n.ledger, n.buckets, older)?)
 }

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `follow` no longer needs more memory the longer it runs. It forgets what its files have as well every 64 ledgers, which takes less time than one ledger, and begins with 0.2 GB less.
+- `follow` no longer stops at a ledger in which one order goes through more than about a hundred offers.
+- `follow` tells programs that ask for ledgers out of range so in the words of the official server.
+- `stellar.apply` has `Ledger.forget` in place of `Ledger.emptied`, and `Ledger.foresee` can look at more offers.
+
 ## 0.5.0 (2027-01-01)
 
 Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Code that uses `Node.catch_up` or makes a `Closed` of `stellar.node` has to change, see below.

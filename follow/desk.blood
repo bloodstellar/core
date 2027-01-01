@@ -44,7 +44,7 @@ struct Follower {
   node: stellar.node.Node
   // where its buckets are, or nothing if they are in memory
   folder: str
-  // the ledger with which the memory was last empty
+  // the ledger after which it last forgot what the buckets have as well
   renewed: u32
   // when the archive was last asked
   asked: u64 = 0
@@ -102,11 +102,9 @@ fn Follower.tend(mut f: Follower) needs { stellar.node.Archive, stellar.apply.Co
       say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(f.node)} s after its time. The network has the same ledger ${f.confirmed}")
     } else { say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us") }
   }
-  if !f.folder.is_empty() && f.node.sequence() - f.renewed >= FORGETS && !f.node.is_behind() {
-    let start = std.perf.now_ns()
+  if !f.folder.is_empty() && f.node.sequence() - f.renewed >= FORGETS {
     f.node.forget()?
     clear(f.folder, f.node.buckets_in_use())?
     f.renewed = f.node.sequence()
-    say("began anew with ledger ${f.renewed} in ${tenths(std.perf.now_ns() - start)} s")
   }
 }

@@ -1,0 +1,97 @@
+namespace stellar.node
+
+const COIN: i64 = 10_000_000
+// more than one try could find if each found only one of them
+const SELLERS: u8 = 150
+const USD: [u8; 4] = [85, 83, 68, 0]
+
+fn key_of(n: u8) -> [u8; 32] { std.crypto.ed25519_public([n; 32]) }
+
+fn muxed(n: u8) -> stellar.xdr.MuxedAccount { .Ed25519(key_of(n)) }
+
+// the currency of the account that owns everything at first, which is number nine
+fn dollars() -> stellar.xdr.AlphaNum4 { stellar.xdr.AlphaNum4 { asset_code: USD, issuer: .PublicKeyTypeEd25519(key_of(9)) } }
+
+fn signed(source: u8, sequence: i64, bodies: Vec<stellar.xdr.OperationBody>) -> stellar.apply.Tx fails { Problem } {
+  let tx = stellar.xdr.Transaction {
+    source_account: muxed(source),
+    fee: 100 * bodies.len().to_u32(),
+    seq_num: sequence,
+    cond: .None,
+    memo: .None,
+    operations: [stellar.xdr.Operation { source_account: .None, body: body.clone() } for body in bodies],
+    ext: .V0,
+  }
+  let hash = read(.Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [] }))?.hash
+  let key = key_of(source)
+  let signature = std.crypto.ed25519_sign_bytes([source; 32], hash).to_vec()
+  read(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [stellar.xdr.DecoratedSignature { hint: [key[28], key[29], key[30], key[31]], signature }] }))?
+}
+
+fn read(envelope: stellar.xdr.TransactionEnvelope) -> stellar.apply.Tx fails { Problem } {
+  stellar.apply.Tx.of([9; 32], envelope) catch { _ => fail Problem { text: "no such transaction" } }
+}
+
+fn close(mut n: Node, move upgrades: Vec<Vec<u8>>, order: Vec<stellar.apply.Tx>) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let close_time = 1_600_000_000 + n.sequence().to_u64() * 5
+  let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time, upgrades, ext: .Basic }
+  if n.past is .Some(past) { return past.close(mut n.ledger, mut n.buckets, value, order)? }
+  n.ledger.close(mut n.buckets, value, order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: why } }
+}
+
+// A network with many who each offer one lumen for a dollar.
+fn market() -> Node needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let n = Node.first([9; 32])?
+  let upgrade: Vec<u8> = []
+  stellar.xdr.LedgerUpgrade.write(.Version(19), mut upgrade)
+  let _ = close(mut n, [upgrade], [])?
+  for half in 0u8..2 {
+    let made: Vec<stellar.xdr.OperationBody> = []
+    for i in 0..SELLERS / 2 {
+      made.push(.CreateAccount(stellar.xdr.CreateAccountOp { destination: .PublicKeyTypeEd25519(key_of(10 + half * (SELLERS / 2) + i)), starting_balance: 100 * COIN }))
+    }
+    let _ = close(mut n, [], [signed(9, half.to_i64() + 1, made)?])?
+  }
+  let offers: Vec<stellar.apply.Tx> = []
+  for i in 0..SELLERS {
+    let began: i64 = if i < SELLERS / 2 { 3 } else { 4 }
+    offers.push(signed(10 + i, (began << 32) + 1, [
+      .ChangeTrust(stellar.xdr.ChangeTrustOp { line: .CreditAlphanum4(dollars()), limit: 1000 * COIN }),
+      .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: .Native, buying: .CreditAlphanum4(dollars()), amount: COIN, price: stellar.xdr.Price { n: 1, d: 1 }, offer_id: 0 }),
+    ])?)
+  }
+  let _ = close(mut n, [], offers)?
+  n
+}
+
+test "a ledger that asks for what it needs goes the way of one that has everything" {
+  provide { stellar.machine.Machine, stellar.buckets.NoStore } {
+    let whole = market()?
+    let partial = market()?
+    partial.past = .Some(renew(mut partial.ledger, partial.buckets, Past.of(partial.buckets)?)?)
+    assert partial.ledger.accounts.rows.is_empty() && partial.ledger.lines.rows.is_empty()
+
+    // an order that goes through every offer
+    let all: stellar.xdr.OperationBody = .ManageSellOffer(stellar.xdr.ManageSellOfferOp { selling: .CreditAlphanum4(dollars()), buying: .Native, amount: SELLERS.to_i64() * COIN, price: stellar.xdr.Price { n: 1, d: 1 }, offer_id: 0 })
+    // then one of them leaves, and someone pays an account that is no more
+    let gone: stellar.xdr.OperationBody = .Payment(stellar.xdr.PaymentOp { destination: muxed(10), asset: .Native, amount: COIN })
+    let steps = [
+      signed(9, 3, [all])?,
+      signed(10, (3i64 << 32) + 2, [
+        .Payment(stellar.xdr.PaymentOp { destination: muxed(9), asset: .CreditAlphanum4(dollars()), amount: COIN }),
+        .ChangeTrust(stellar.xdr.ChangeTrustOp { line: .CreditAlphanum4(dollars()), limit: 0 }),
+        .AccountMerge(muxed(9)),
+      ])?,
+      signed(9, 4, [gone.clone()])?,
+      signed(9, 5, [gone])?,
+    ]
+    for i in 0..steps.len() {
+      let results = close(mut whole, [], [steps[i].clone()])?
+      let _ = close(mut partial, [], [steps[i].clone()])?
+      assert (results[0].result.result is .TxSuccess(_)) == (i < 2)
+      assert stellar.apply.header_hash(partial.ledger.header)? == stellar.apply.header_hash(whole.ledger.header)?
+      // the third one finds what is gone in the ledger, the last one in the buckets
+      if i == 2 { partial.forget()? }
+    }
+  }
+}
