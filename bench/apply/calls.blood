@@ -1,4 +1,4 @@
-namespace apply_bench
+namespace replays
 
 /// Runs the contracts of 64 ledgers of mainnet that end with a checkpoint, and
 /// compares what each did with what the network recorded. With `wanted` it only

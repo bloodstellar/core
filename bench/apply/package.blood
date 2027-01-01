@@ -1,15 +1,13 @@
 Package {
-  name: "apply_bench"
+  name: "replays"
   version: "0.2.0"
-  entry: "apply_bench.main"
   deps: [
     Dep { name: "stellar.xdr" },
     Dep { name: "stellar.state" },
     Dep { name: "stellar.apply" },
-    Dep { name: "stellar.machine" },
     Dep { name: "stellar.tx" },
-    Dep { name: "stellar.host", allow_ffi: true },
     Dep { name: "stellar.archive" },
     Dep { name: "stellar.buckets" },
   ]
+  test_deps: [Dep { name: "stellar.machine" }]
 }

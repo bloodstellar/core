@@ -27,9 +27,9 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.ledger` | Finds the contract calls in a ledger without decoding all of it |
 | `stellar.state`, `stellar.buckets` | The entries of the ledger, and the bucket list that sums them up |
 | `stellar.apply` | Applies transactions and upgrades, and closes ledgers |
-| `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own |
+| `stellar.host` | Runs contracts in the official Rust host, each protocol version in its own. Only needed to compare with it |
 | `stellar.engine` | Runs WebAssembly, and counts its work as the network does |
-| `stellar.machine` | Runs contracts without the official host. It is new and does calls of protocol 20 to 30, with every function that contracts can ask for. Nothing uses it unless you ask for it |
+| `stellar.machine` | Runs contracts without the official host. It does calls of protocol 20 to 30, with every function that contracts can ask for, and finds out what a call needs |
 | `stellar.curves` | Points, pairings and scalars of BLS12-381 and BN254, to check public proofs and signatures |
 | `stellar.lattice` | Checks ML-DSA signatures |
 | `stellar.scp` | The Stellar Consensus Protocol |
@@ -48,11 +48,10 @@ out/live
 
 ## Try it
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.30 and Rust, which builds the official contract host once. This downloads 230 MB, builds futurenet anew from its first ledger, and compares each of the 602,239 headers with the one that the network has:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30, and no Rust. This downloads 230 MB, builds futurenet anew from its first ledger, and compares each of the 602,239 headers with the one that the network has:
 
 ```sh
 git clone https://github.com/bloodstellar/core && cd core
-sh host/native/build.sh
 blood build apply_bench.main -o out/apply-bench --release --opt 2
 sh bench/history.sh data/futurenet 602239
 out/apply-bench replay data/futurenet

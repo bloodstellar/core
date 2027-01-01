@@ -1,0 +1,12 @@
+Package {
+  name: "both"
+  version: "0.2.0"
+  entry: "both.main"
+  deps: [
+    Dep { name: "stellar.xdr" },
+    Dep { name: "stellar.apply" },
+    Dep { name: "stellar.machine" },
+    Dep { name: "stellar.host", allow_ffi: true },
+    Dep { name: "replays" },
+  ]
+}

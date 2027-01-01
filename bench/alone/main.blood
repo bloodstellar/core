@@ -1,0 +1,12 @@
+namespace apply_bench
+
+/// Closes ledgers again with nothing but Blood.
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+  let args = std.os.args()
+  try { provide { stellar.machine.Machine } { replays.run(args)? } } catch {
+    e => {
+      std.sys.Stdio.eprintln(e.text)
+      std.sys.Process.exit(1)
+    },
+  }
+}

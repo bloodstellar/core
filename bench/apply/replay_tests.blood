@@ -1,9 +1,9 @@
-namespace apply_bench
+namespace replays
 
 // The first two checkpoints of futurenet, from history.stellar.org. The network
 // goes to version 30 in ledger 77, and runs its first contracts soon after.
 test "futurenet from its first ledger to its first contracts" {
-  provide { std.sys.SystemFs, stellar.host.Native, stellar.host.Hosts } {
+  provide { std.sys.SystemFs, stellar.machine.Machine } {
     let r = Replay.new(std.crypto.sha256(std.bytes.of_str(FUTURENET)))?
     r.run("bench/apply/testdata/futurenet", 127)?
     assert r.ledger.header.ledger_seq == 127
@@ -19,7 +19,7 @@ const TOWN: str = "A town of its own ; January 2027"
 // 30.0.0: `record` when it went through their ledgers, `asked` when it was then sent some more
 // transactions, and `own` for the ledgers that it closed with those.
 test "a town lives through every version as the official node tells it" {
-  provide { std.sys.SystemFs, stellar.host.Native, stellar.host.Hosts } {
+  provide { std.sys.SystemFs, stellar.machine.Machine } {
     let scratch = std.compress.zstd.DecompressScratch.new()
     let r = Replay.new(std.crypto.sha256(TOWN))?
     r.ledger.watched = true

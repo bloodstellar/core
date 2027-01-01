@@ -1,0 +1,10 @@
+Package {
+  name: "apply_bench"
+  version: "0.2.0"
+  entry: "apply_bench.main"
+  deps: [
+    Dep { name: "stellar.apply" },
+    Dep { name: "stellar.machine" },
+    Dep { name: "replays" },
+  ]
+}

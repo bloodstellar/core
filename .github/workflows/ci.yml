@@ -36,6 +36,7 @@ jobs:
           blood build scp_bench.main -o out/scp-bench --release
           blood build arc_bench.main -o out/arc-bench --release
           blood build apply_bench.main -o out/apply-bench --release
+          blood build both.main -o out/both --release
           blood build town.main -o out/town --release
           blood build engine_bench.main -o out/engine --release
           blood build machine_bench.main -o out/machine --release
@@ -49,4 +50,22 @@ jobs:
           out/machine count bench/town/contracts/counter.wasm
           for version in 20 21 22 23 24 25 26 27 28 29 30; do out/machine random "$((GITHUB_RUN_NUMBER * 10000))" 5000 "$version"; done
           out/town out/towns/30 "$GITHUB_RUN_NUMBER" 300 30
-          out/apply-bench both replay out/towns/30
+          out/both replay out/towns/30
+
+  # fails to link if any of this needs the official host again
+  blood-alone:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - run: |
+          blood build apply_bench.main -o out/apply-bench --release
+          blood build town.main -o out/town --release
+      - run: blood test replays --timeout=500
+      - name: Make a town for each version with contracts, and close its ledgers again
+        run: |
+          for version in $(seq 20 30); do
+            out/town "out/towns/$version" "$GITHUB_RUN_NUMBER" 60 "$version"
+            out/apply-bench replay "out/towns/$version"
+          done
