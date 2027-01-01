@@ -138,7 +138,7 @@ priv fn Ledger.invoke(
   mut raised: Map<Name, u32>,
   mut effects: Effects,
 ) -> ([u8; 32], i64) needs { Contracts } fails { Denied } {
-  let scene = Scene { network: l.network, source: tx.call(0).source, seed, held: [], restored: [] }
+  let scene = Scene { network: l.network, source: tx.call(0).source, seed, held: [], restored: [], traced: effects.wanted && l.traced }
   let footprint = data.resources.footprint
   let read: u64 = 0
   let most = data.resources.disk_read_bytes.to_u64()
@@ -157,6 +157,7 @@ priv fn Ledger.invoke(
   let ran = Contracts.call(l.room, terms, l.header, tx, scene)
   effects.instructions = ran.instructions
   effects.memory = ran.memory
+  effects.seen = ran.seen.clone()
   let over = ran.instructions > data.resources.instructions.to_u64() ||
     ran.memory > terms.settings.compute.tx_memory_limit.to_u64()
   let left = match move ran.end {

@@ -43,14 +43,28 @@ struct Item {
 struct Shelf {
   first: u32 = 0
   texts: Vec<str> = []
+  kept: Vec<Kept> = []
 }
 
-fn Shelf.put(mut s: Shelf, n: stellar.node.Node, closed: stellar.node.Closed) {
+/// A ledger as programs want it that read everything.
+struct Kept {
+  hash: str
+  time: u64
+  header: Vec<u8> = []
+  record: Vec<u8> = []
+}
+
+fn Shelf.put(mut s: Shelf, closed: stellar.node.Closed) {
   // after a gap it begins anew, so that the place of a ledger tells its number
   if s.first.to_u64() + s.texts.len() != closed.sequence.to_u64() { s = Shelf { first: closed.sequence } }
-  s.texts.push(std.json.encode(told(n, closed)))
+  let wire: Vec<u8> = []
+  // it has one, as it was hashed in it
+  stellar.xdr.LedgerHeaderHistoryEntry.write(closed.header, mut wire) catch { _ => {} }
+  s.texts.push(std.json.encode(told(closed)))
+  s.kept.push(Kept { hash: std.enc.hex_32(closed.header.hash), time: closed.header.header.scp_value.close_time, header: wire, record: closed.record.clone() ?? [] })
   if s.texts.len() <= MOST_TOLD { return }
   s.texts.drop_front(1)
+  s.kept.drop_front(1)
   s.first += 1
 }
 
@@ -63,11 +77,11 @@ fn Shelf.find(s: Shelf, sequence: Option<u64>) -> Option<str> {
   .Some(s.texts[wanted - first].clone())
 }
 
-fn told(n: stellar.node.Node, closed: stellar.node.Closed) -> Told {
-  let h = n.ledger.header
+fn told(closed: stellar.node.Closed) -> Told {
+  let h = closed.header.header
   let t = Told {
     sequence: closed.sequence,
-    hash: std.enc.hex_32(n.hash),
+    hash: std.enc.hex_32(closed.header.hash),
     time: h.scp_value.close_time,
     version: h.ledger_version,
     base_fee: h.base_fee,

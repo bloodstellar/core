@@ -20,6 +20,8 @@ pub struct Scene {
   pub held: Vec<Held>
   /// Which of the entries it may write just came back from the archive.
   pub restored: Vec<u32>
+  /// Whether someone wants to know what happens on the way.
+  pub traced: bool = false
 }
 
 /// What a contract leaves behind.
@@ -44,6 +46,9 @@ pub struct Ran {
   pub end: End
   pub instructions: u64
   pub memory: u64
+  /// What the contracts and the machine reported on the way, as diagnostic events. Nothing of that is
+  /// part of what the network agrees on.
+  pub seen: Vec<Vec<u8>> = []
 }
 
 /// The machine that contracts run on. It has to count every instruction exactly

@@ -26,9 +26,9 @@ fn heard() -> Vec<Heard> needs { Archive } fails { Problem, stellar.xdr.Error } 
 test "a node catches up with an archive" {
   provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let n = Node.first(network())?
-    assert n.catch_up()? == 62 && n.sequence() == 63
-    assert n.catch_up()? == 64 && n.sequence() == 127
-    assert n.catch_up()? == 0 && n.sequence() == 127
+    assert n.catch_up()?.len() == 62 && n.sequence() == 63
+    assert n.catch_up()?.len() == 64 && n.sequence() == 127
+    assert n.catch_up()?.len() == 0 && n.sequence() == 127
   }
 }
 
@@ -65,7 +65,7 @@ test "a node goes on with what it heard once the archive has the ledgers before"
     let n = Node.first(network())?
     for ledger in heard()? { n.hear(ledger.clone()) }
     assert n.is_behind()
-    assert n.catch_up()? == 62 && !n.is_behind()
+    assert n.catch_up()?.len() == 62 && !n.is_behind()
     while n.advance()? is .Some(_) {}
     assert n.sequence() == 127
   }

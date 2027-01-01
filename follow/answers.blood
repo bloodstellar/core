@@ -75,7 +75,8 @@ fn look_up(mut n: stellar.node.Node, shelf: Shelf, method: str, params: std.json
   try {
     match method {
       "getHealth" if is_late => fail Refused { code: NOT_READY, why: "the state is older than the network" },
-      "getHealth" => "\"status\":\"healthy\",\"latestLedger\":$seq,\"latestLedgerCloseTime\":\"$time\",\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":1",
+      "getHealth" => "\"status\":\"healthy\",\"latestLedger\":$seq,\"latestLedgerCloseTime\":\"$time\",${oldest(shelf, n)}",
+      "getLedgers" => shelf.pages(params)?,
       "getLatestLedger" => "\"id\":\"${std.enc.hex_32(n.hash)}\",\"protocolVersion\":$version,\"sequence\":$seq,\"closeTime\":\"$time\"",
       "getNetwork" => "\"passphrase\":${quoted(passphrase_of(n.network))},\"protocolVersion\":$version",
       // only here, for programs that show what happens; it is known from the ledgers closed since the start

@@ -1,7 +1,7 @@
 namespace stellar.machine
 
 // What someone gets to see who looks for a mistake: who called whom, what came back, and what contracts have
-// logged. It costs the contracts nothing and is only written down for a call that is tried.
+// logged. It costs the contracts nothing and is only written down if someone wants it.
 
 /// `before` is how many events there were when this was reported.
 struct Report { before: u64, event: stellar.xdr.ContractEvent, is_undone: bool = false }

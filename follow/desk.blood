@@ -14,13 +14,15 @@ service Desk {
   fn ask(question: str) -> str
 }
 
-/// A node with the state of ledger `newest`, which stays in `folder` if there is one.
+/// A node with the state of ledger `newest`, which stays in `folder` if there is one. If it is
+/// `watched`, it can tell everything that the ledgers after that did.
 layer Desk.Open(
   network: [u8; 32],
   newest: u32,
   folder: str,
+  watched: bool,
 ): Desk needs { stellar.node.Archive, stellar.apply.Contracts, stellar.apply.Rehearsals, stellar.buckets.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
-  let node: std.sync.Shared<std.sync.Mutex<Follower>> = opened(network, newest, folder)?
+  let node: std.sync.Shared<std.sync.Mutex<Follower>> = opened(network, newest, folder, watched)?
   defer closed(move node)
 
   fn hear(heard: stellar.node.Heard) { std.sync.Shared.with_mutex(node, { mut f => f.node.hear(heard.clone()) }) }
@@ -32,8 +34,8 @@ layer Desk.Open(
   fn ask(question: str) -> str { std.sync.Shared.with_mutex(node, { mut f => answer(mut f.node, f.shelf, question) }) }
 }
 
-fn opened(network: [u8; 32], newest: u32, folder: str) -> std.sync.Shared<std.sync.Mutex<Follower>> needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
-  std.sync.Shared.new_mutex(Follower.start(network, newest, folder)?)
+fn opened(network: [u8; 32], newest: u32, folder: str, watched: bool) -> std.sync.Shared<std.sync.Mutex<Follower>> needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  std.sync.Shared.new_mutex(Follower.start(network, newest, folder, watched)?)
 }
 
 fn closed(move node: std.sync.Shared<std.sync.Mutex<Follower>>) { std.sync.Shared.release_mutex(move node) }
@@ -54,10 +56,11 @@ struct Follower {
   shelf: Shelf = Shelf {}
 }
 
-fn Follower.start(network: [u8; 32], newest: u32, folder: str) -> Follower needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+fn Follower.start(network: [u8; 32], newest: u32, folder: str, watched: bool) -> Follower needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
   let began = std.perf.now_ns()
   say("fetching the state of ledger $newest")
   let node = if !folder.is_empty() { stellar.node.Node.from_store(network, newest)? } else { stellar.node.Node.at(network, newest)? }
+  if watched { node.watch() }
   let renewed = node.sequence()
   say("has the state of ledger $newest after ${tenths(std.perf.now_ns() - began)} s")
   Follower { node, folder: folder.clone(), renewed }
@@ -79,20 +82,21 @@ fn Follower.missing(mut f: Follower) -> Option<u32> needs { std.sys.Stdio } {
 fn Follower.tend(mut f: Follower) needs { stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
   if f.node.is_behind() && (f.asked == 0 || std.perf.now_ns() - f.asked >= ASK_ARCHIVE) {
     f.asked = std.perf.now_ns()
-    let count = f.node.catch_up() catch {
+    let closed = f.node.catch_up() catch {
       why => {
         if !why.passes { fail why }
         say(why.text)
-        0
+        []
       },
     }
-    if count > 0 { say("closed $count ledgers from the archive, up to ${f.node.sequence()}") }
+    for one in closed { f.shelf.put(one) }
+    if !closed.is_empty() { say("closed ${closed.len()} ledgers from the archive, up to ${f.node.sequence()}") }
   }
   loop {
     let start = std.perf.now_ns()
     let .Some(closed) = f.node.advance()? else { break }
     let took = std.perf.now_ns() - start
-    f.shelf.put(f.node, closed)
+    f.shelf.put(closed)
     if f.node.confirmed > f.confirmed {
       f.confirmed = f.node.confirmed
       say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(f.node)} s after its time. The network has the same ledger ${f.confirmed}")
