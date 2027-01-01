@@ -1,6 +1,6 @@
 Package {
   name: "scp_bench"
-  version: "0.3.0"
+  version: "0.4.0"
   entry: "scp_bench.main"
   deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.scp" }]
 }
