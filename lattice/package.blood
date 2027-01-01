@@ -1,1 +1,1 @@
-Package { name: "stellar.lattice", version: "0.2.0", caps: [] }
+Package { name: "stellar.lattice", version: "0.3.0", caps: [] }
