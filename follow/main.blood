@@ -70,7 +70,7 @@ fn follow(
   // two peers, as one of them may be slow
   let feed = stellar.live.Feed.open(network, [])
   defer feed.close()
-  let other = stellar.live.Feed.open(network, [])
+  let other = feed.beside(network)
   defer other.close()
   let end = std.perf.now_ns() + seconds * SECOND
   provide { Desk.Open(network.id(), newest_checkpoint(root)?, folder) } {
