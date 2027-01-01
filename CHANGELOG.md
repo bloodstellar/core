@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2027-01-01)
+
+Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Code that uses `Node.catch_up` or makes a `Closed` of `stellar.node` has to change, see below.
 
 - `follow` keeps everything that the last 72 ledgers did and tells it with `getLedgers`, as the official server does: results, changes, events, and what contracts reported on the way. Only what a server measures of itself, such as the time that a call took, is left out.
 - `Node.watch` of `stellar.node` turns this on for a program of your own. `Closed` has two new fields, `header` and `record`, and `Node.catch_up` gives the ledgers that it closed instead of their number. Code that makes a `Closed` or uses that number has to change.

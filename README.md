@@ -49,7 +49,7 @@ out/live
 
 ## Follow mainnet
 
-`follow` closes every new ledger of mainnet on your computer, seconds after the validators have agreed on it, and checks that the network got the same hash. Programs can ask it for entries of the ledger and try calls, as they would ask an RPC server. It needs no database and no stellar-core. The first start downloads 4.7 GB. Have 40 GB of disk and 3 GB of memory free.
+`follow` closes every new ledger of mainnet on your computer, seconds after the validators have agreed on it, and checks that the network got the same hash. Programs can ask it for entries of the ledger, try calls, and read everything that the last ledgers did, as they would ask an RPC server. It needs no database and no stellar-core. The first start downloads 4.7 GB. Have 40 GB of disk and 3 GB of memory free.
 
 ```sh
 blood build follow.main -o out/follow --release --opt 2
@@ -57,7 +57,7 @@ out/follow mainnet data/mainnet 8000
 curl -s localhost:8000 -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}'
 ```
 
-It does not vote, cannot send transactions, and knows only the newest state. [A node that follows mainnet](https://github.com/bloodstellar/docs/blob/main/core/node.md) has the rest.
+It does not vote, cannot send transactions, and keeps only the newest state and the last 72 ledgers. [A node that follows mainnet](https://github.com/bloodstellar/docs/blob/main/core/node.md) has the rest.
 
 ## Try it
 
@@ -77,7 +77,7 @@ Add the packages that you want to your `package.blood`, then run `blood pkg lock
 ```blood
 Dep {
   name: "stellar.xdr"
-  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.4.0", path: "xdr" }
+  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.5.0", path: "xdr" }
 }
 ```
 
@@ -95,6 +95,7 @@ Dep {
 | The hosts of protocol 20 to 29, on mainnet | 69,882 calls that could be judged. Only 17 of them are of version 20 and 45 of version 21, as few contracts ran then | the same |
 | The WebAssembly engine of the official host | 2,000,000 made-up files in `stellar.engine` | all the same |
 | Mainnet, live | 1,414 ledgers that `follow` closed as they came, in its first hours | all the same |
+| A public server, live | All that `follow` tells of 68 ledgers with 14,746 transactions | the same, but for what a server measures of itself |
 | stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
 
 [How it is checked](https://github.com/bloodstellar/docs/blob/main/core/verification.md) tells what each of these covers, what it does not, and how to repeat it. Measurements against Rust and Go are in [benchmarks](https://github.com/bloodstellar/docs/blob/main/core/benchmarks.md).
@@ -103,6 +104,7 @@ Dep {
 
 | Release | Blood | Stellar protocol | Compared with |
 |---|---|---|---|
+| 0.5.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.4.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.3.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.2.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
