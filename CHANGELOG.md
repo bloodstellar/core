@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `stellar.machine.Trials` tries calls without the official host: it finds out which entries, permissions and work a call needs, and says why it fails. With `stellar.machine.Machine`, a program can now try calls and close ledgers in Blood alone.
+
 ## 0.2.0 (2027-01-01)
 
 For Blood 0.0.30, and still the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood` and `toolchain` to `0.0.30`, then run `blood pkg update`.

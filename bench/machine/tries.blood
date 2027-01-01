@@ -31,6 +31,11 @@ fn try_rehearsal(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>, te
   for _ in 0..MOST_TRIES {
     let theirs = stellar.apply.Rehearsals.rehearse(c.terms, c.header, c.tx, scene, keys, consent)
     let ours = try_here(c, scene, keys, consent)
+    if is_over(theirs) && !is_over(ours) {
+      t.calls += 1
+      add_one(mut t.ends, "the official host gave up, which also counts work that nobody pays for")
+      return
+    }
     let what = other_attempt(ours, theirs, tells_all)
     if !what.is_empty() {
       t.calls += 1
@@ -52,6 +57,8 @@ fn try_rehearsal(mut t: Tally, mut b: Bench, seed: u64, wanted: Option<Kind>, te
   std.sys.Stdio.eprintln("$seed: always wants more")
 }
 
+fn is_over(a: stellar.apply.Attempt) -> bool { a is .Failed { error: .Budget(.ExceededLimit), .. } }
+
 /// What is not the same about two attempts.
 fn other_attempt(ours: stellar.apply.Attempt, theirs: stellar.apply.Attempt, tells_all: bool) -> str needs { std.sys.Stdio } {
   let what = ""
@@ -72,7 +79,8 @@ fn other_attempt(ours: stellar.apply.Attempt, theirs: stellar.apply.Attempt, tel
     },
     (.Failed { error: a, seen: x }, .Failed { error: b, seen: y }) => {
       if error_text(a) != error_text(b) { what.push("${error_text(a)} in place of ${error_text(b)}. ") }
-      what.push(other_reports(x, y, tells_all))
+      // the official host leaves out all reports once there is too much work that nobody pays for
+      if !y.is_empty() { what.push(other_reports(x, y, tells_all)) }
     },
     (.Missing(a), .Missing(b)) => { if key_text(a) != key_text(b) { what.push("wants ${key_text(a)} in place of ${key_text(b)}. ") } },
     // what the official host cannot even read, because it came with a later version
