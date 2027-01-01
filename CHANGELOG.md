@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2027-01-01)
+
+Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Code that works with buckets, makes a `stellar.live.Ledger` or matches on every `Network` has to change, see below.
 
 - `follow` is a node that follows mainnet: it keeps the whole state on your disk, closes each ledger by itself as soon as the validators have agreed on it, and checks that the network got the same hash. Programs on the same computer can ask it for entries and try calls over JSON-RPC. It also follows futurenet, whose state is small enough for memory.
 - `stellar.node` is the package behind it.

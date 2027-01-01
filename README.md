@@ -77,7 +77,7 @@ Add the packages that you want to your `package.blood`, then run `blood pkg lock
 ```blood
 Dep {
   name: "stellar.xdr"
-  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.3.0", path: "xdr" }
+  source: .Git { url: "https://github.com/bloodstellar/core.git", tag: "v0.4.0", path: "xdr" }
 }
 ```
 
@@ -103,6 +103,7 @@ Dep {
 
 | Release | Blood | Stellar protocol | Compared with |
 |---|---|---|---|
+| 0.4.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.3.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.2.0 | 0.0.30 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1, the contract hosts of protocol 20 to 30 |
 | 0.1.0 | 0.0.28 | 0 to 30 | stellar-core 30.0.0, stellar-rpc 30.0.1 |
