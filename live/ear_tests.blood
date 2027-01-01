@@ -235,6 +235,17 @@ test "a set that does not come is asked for again, by and by not any more, and a
   assert closed(mut ear).is_empty()
 }
 
+test "the first peer is asked for older ledgers only if they are wanted" {
+  let ear = listener()
+  ear.greet()
+  assert ear.replies.len() == 1
+  ear.since = 1
+  ear.greet()
+  let _ = ear.replies.pop_front()
+  let .Some(.GetScpState(from)) = ear.replies.pop_front() else { assert false; return }
+  assert from == 1
+}
+
 test "the peer gets back what it used up" {
   let ear = listener()
   let nothing: stellar.xdr.StellarMessage = .FloodAdvert(stellar.xdr.FloodAdvert { tx_hashes: [] })

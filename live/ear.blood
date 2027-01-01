@@ -92,6 +92,9 @@ pub struct Ear {
   // sorted by index
   slots: Vec<Slot>
   newest: u64
+  /// The first ledger that a peer is asked for when none is known yet. Without it, a peer only
+  /// tells of those that are still to come.
+  pub since: u32 = 0
 }
 
 /// `trusted` is the quorum set that decides when a ledger counts as closed.
@@ -129,7 +132,8 @@ pub fn Ear.greet(mut ear: Ear) {
   ear.replies.clear()
   ear.replies.push_back(.SendMoreExtended(stellar.xdr.SendMoreExtended { num_messages: GRANTED_MESSAGES, num_bytes: GRANTED_BYTES }))
   // the ledgers between two peers, as far as the new one still has them
-  if ear.newest > 0 { ear.replies.push_back(.GetScpState((ear.newest + 1).to_u32())) }
+  let from_ = if ear.newest > 0 { (ear.newest + 1).to_u32() } else { ear.since }
+  if from_ > 0 { ear.replies.push_back(.GetScpState(from_)) }
   for i in 0..ear.slots.len() {
     if ear.slots[i].done { continue }
     if ear.slots[i].agreed is .Some(agreed) {

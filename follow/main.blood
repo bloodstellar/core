@@ -66,12 +66,14 @@ fn follow(
   seconds: u64,
   port: u16,
 ) needs { http.Client, std.sys.Fs, stellar.node.Archive, stellar.apply.Contracts, stellar.apply.Rehearsals, stellar.buckets.Store, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
-  // it listens first, so that what closes while the state comes in is not missed
   // two peers, as one of them may be slow
   let feed = stellar.live.Feed.open(network, [])
   defer feed.close()
   let other = feed.beside(network)
   defer other.close()
+  // nobody listens while the state comes in, and ledgers close meanwhile
+  feed.look_back(1)
+  other.look_back(1)
   let end = std.perf.now_ns() + seconds * SECOND
   provide { Desk.Open(network.id(), newest_checkpoint(root)?, folder) } {
     if port != 0 {

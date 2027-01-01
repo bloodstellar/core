@@ -1,0 +1,64 @@
+namespace follow
+
+// the first two checkpoints of futurenet, from history.stellar.org
+const BEGINNING: str = "bench/apply/testdata/futurenet"
+
+fn network() -> [u8; 32] { std.crypto.sha256("Test SDF Future Network ; October 2022") }
+
+// the account that holds all coins of a new network, whose key is the hash of the network
+fn root() -> str fails { stellar.xdr.Error } {
+  let key: stellar.xdr.LedgerKey = .Account(stellar.xdr.LedgerKeyAccount { account_id: .PublicKeyTypeEd25519(std.crypto.ed25519_public(network())) })
+  base64({ mut out => stellar.xdr.LedgerKey.write(key, mut out)? })?
+}
+
+fn field(answer: str, path: Vec<str>) -> std.json.Value {
+  let v = std.json.Value.parse(answer) ?? .Null
+  for name in path { v = v.get(name) ?? .Null }
+  v
+}
+
+test "questions are answered from the state of the last ledger" {
+  provide { std.sys.Host, stellar.node.Folder(BEGINNING), stellar.machine.Machine, stellar.machine.Trials, stellar.buckets.NoStore } {
+    let n = stellar.node.Node.first(network())?
+    let _ = n.catch_up()?
+    let shelf = Shelf {}
+
+    let latest = answer(mut n, shelf, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"getLatestLedger\"}")
+    assert field(latest, ["id"]).encode() == "7"
+    assert field(latest, ["result", "sequence"]).encode() == "63"
+    assert field(latest, ["result", "id"]).as_str() == .Some(std.enc.hex_32(n.hash))
+
+    let found = answer(mut n, shelf, "{\"id\":1,\"method\":\"getLedgerEntries\",\"params\":{\"keys\":[\"${root()?}\"]}}")
+    let entry = field(found, ["result", "entries"]).at(0) ?? .Null
+    let data = stellar.xdr.LedgerEntryData.decode(bytes_of((entry.get("xdr") ?? .Null).as_str() ?? "")?)?
+    assert data is .Account(_)
+
+    // its last ledger closed years ago, and whoever asks has to know that
+    assert field(answer(mut n, shelf, "{\"id\":1,\"method\":\"getHealth\"}"), ["error", "code"]).encode() == "$NOT_READY"
+  }
+}
+
+test "questions that make no sense are refused, each with its code" {
+  provide { std.sys.Host, stellar.node.Folder(BEGINNING), stellar.machine.Machine, stellar.machine.Trials, stellar.buckets.NoStore } {
+    let n = stellar.node.Node.first(network())?
+    let shelf = Shelf {}
+    let cases: Vec<(str, i64)> = [
+      ("no json", NO_JSON),
+      ("{\"id\":1}", NO_QUESTION),
+      ("{\"id\":1,\"method\":\"sendLove\"}", NO_METHOD),
+      ("{\"id\":1,\"method\":\"getLedgerEntries\"}", NO_SENSE),
+      ("{\"id\":1,\"method\":\"getLedgerEntries\",\"params\":{\"keys\":[\"AAAA\"]}}", NO_SENSE),
+      ("{\"id\":1,\"method\":\"simulateTransaction\",\"params\":{\"transaction\":\"?\"}}", NO_SENSE),
+      ("{\"id\":1,\"method\":\"getClosedLedger\",\"params\":{\"sequence\":5}}", NO_SENSE),
+    ]
+    for (question, code) in cases { assert field(answer(mut n, shelf, question), ["error", "code"]).encode() == "$code" }
+    let both = std.json.Value.parse(answer(mut n, shelf, "[{\"id\":1,\"method\":\"getLatestLedger\"},{\"id\":2,\"method\":\"sendLove\"}]"))?
+    assert both.len() == 2
+  }
+}
+
+test "what is asked for on top is what the official server asks for" {
+  // 91,406 instructions of a call for a balance, and 9,134,954 of one to a pool
+  assert more(91_406, MORE_WORK, LEAST_MORE_WORK) == 141_406
+  assert more(9_134_954, MORE_WORK, LEAST_MORE_WORK) == 9_500_352
+}

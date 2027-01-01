@@ -10,7 +10,19 @@ const NOT_READY: i64 = -32603
 const MOST_KEYS: u64 = 200
 const LEDGER_SECONDS: u64 = 5
 const MOST_AGE: u64 = 20
-const SPARE_BYTES: u32 = 500
+
+// What is asked for beyond what a call used, in hundredths of it, and what it is at least. They are
+// those of the official server, so that programs pay the same here.
+const MORE_WORK: u64 = 104
+const LEAST_MORE_WORK: u64 = 50_000
+const MORE_BYTES: u64 = 110
+const LEAST_MORE_BYTES: u64 = 500
+const MORE_RENT: i64 = 115
+
+const MOST_SIGNATURES: u64 = 20
+
+// The official server leaves out the kind of the envelope, which takes four bytes.
+const KIND_BYTES: u64 = 4
 
 struct Refused { code: i64, why: str }
 
@@ -197,18 +209,17 @@ fn estimate(
   bring(mut n, named)?
   let tried = rehearse(mut n, tx, consent)?
   let resources = tried.resources.clone()
-  let more = std.num.max(resources.instructions / 10 + 100_000, spare)
-  resources.instructions = std.num.min(resources.instructions.saturating_add(more), most)
+  let work = more(resources.instructions.to_u64(), MORE_WORK, std.num.max(LEAST_MORE_WORK, spare.to_u64()))
+  resources.instructions = std.num.min(work, most.to_u64()).to_u32()
   let size = tried.value.len()
   for event in tried.events { size += event.len() }
   let ext: stellar.xdr.SorobanTransactionDataExt = if tried.restored.is_empty() { .V0 } else {
     .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: tried.restored.clone() })
   }
-  let data = stellar.xdr.SorobanTransactionData { ext, resources, resource_fee: tried.rent + tried.rent / 10 + terms.event_fee(size) }
-  // more may still be written into it, such as until when it counts; what is left over of a fee
-  // is given back
-  let unpaid = as_sent(n, stellar.xdr.Transaction { ext: .V1(data.clone()), ..draft.clone() })?
-  unpaid.size += SPARE_BYTES
+  let data = stellar.xdr.SorobanTransactionData { ext, resources, resource_fee: (tried.rent + terms.event_fee(size)) * MORE_RENT / 100 }
+  // whoever signs it may write more into it; what is left over of a fee is given back
+  let unpaid = largest(n, draft, data)?
+  unpaid.size = more(unpaid.size.to_u64() - KIND_BYTES, MORE_BYTES, LEAST_MORE_BYTES).to_u32()
   data.resource_fee += terms.fixed_fee(unpaid, n.ledger.header.ledger_version)
   Estimate { value: tried.value.clone(), seen: reports(tried.seen)?, auth: tried.auth.clone(), data, changes: tried.changes.clone() }
 }
@@ -233,6 +244,35 @@ fn rehearse(mut n: stellar.node.Node, tx: stellar.apply.Tx, consent: stellar.app
 fn as_sent(n: stellar.node.Node, tx: stellar.xdr.Transaction) -> stellar.apply.Tx fails { stellar.xdr.Error } {
   let signature = stellar.xdr.DecoratedSignature { hint: [0; 4], signature: Vec.filled(64, 0) }
   stellar.apply.Tx.of(n.ledger.network, .Tx(stellar.xdr.TransactionV1Envelope { tx: tx.clone(), signatures: [signature] }))?
+}
+
+fn more(used: u64, hundredths: u64, least: u64) -> u64 { std.num.max(used * hundredths / 100, used + least) }
+
+// The same call in the largest transaction that could still carry it.
+fn largest(n: stellar.node.Node, draft: stellar.xdr.Transaction, data: stellar.xdr.SorobanTransactionData) -> stellar.apply.Tx fails { stellar.xdr.Error } {
+  let source: stellar.xdr.MuxedAccount = .MuxedEd25519(stellar.xdr.MuxedAccountMed25519 { id: 0, ed25519: [0; 32] })
+  let signer: stellar.xdr.SignerKey = .Ed25519SignedPayload(stellar.xdr.SignerKeyEd25519SignedPayload { ed25519: [0; 32], payload: Vec.filled(64, 0) })
+  let signature = stellar.xdr.DecoratedSignature { hint: [0; 4], signature: Vec.filled(64, 0) }
+  let archived = match data.ext {
+    .V0 => [],
+    .V1(ext) => ext.archived_soroban_entries.clone(),
+  }
+  let tx = stellar.xdr.Transaction {
+    source_account: source,
+    cond: .V2(stellar.xdr.PreconditionsV2 {
+      time_bounds: .Some(stellar.xdr.TimeBounds { min_time: 0, max_time: 0 }),
+      ledger_bounds: .Some(stellar.xdr.LedgerBounds { min_ledger: 0, max_ledger: 0 }),
+      min_seq_num: .Some(0),
+      min_seq_age: 0,
+      min_seq_ledger_gap: 0,
+      extra_signers: [signer.clone(), signer],
+    }),
+    memo: .Hash([0; 32]),
+    operations: [stellar.xdr.Operation { source_account: .Some(source), body: draft.operations[0].body.clone() }],
+    ext: .V1(stellar.xdr.SorobanTransactionData { ext: .V1(stellar.xdr.SorobanResourcesExtV0 { archived_soroban_entries: archived }), ..data.clone() }),
+    ..draft.clone()
+  }
+  stellar.apply.Tx.of(n.ledger.network, .Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: Vec.filled(MOST_SIGNATURES, signature) }))?
 }
 
 fn reports(seen: Vec<Vec<u8>>) -> Vec<stellar.xdr.DiagnosticEvent> fails { stellar.xdr.Error } { [stellar.xdr.DiagnosticEvent.decode(event)? for event in seen] }
