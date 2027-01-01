@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `follow` keeps everything that the last 72 ledgers did and tells it with `getLedgers`, as the official server does: results, changes, events, and what contracts reported on the way. Only what a server measures of itself, such as the time that a call took, is left out.
+- `Node.watch` of `stellar.node` turns this on for a program of your own. `Closed` has two new fields, `header` and `record`, and `Node.catch_up` gives the ledgers that it closed instead of their number. Code that makes a `Closed` or uses that number has to change.
+- `stellar.apply` can write down what contracts report while a ledger closes, with `Ledger.traced`. `Scene`, `Ran` and `Effects` have new fields for it, all with a default.
+- `stellar.machine` says why calls fail in more cases, in the words of the official host. `simulateTransaction` of `follow` tells these too.
+- `apply-bench records` compares what two servers tell of the same ledgers.
+
 ## 0.4.0 (2027-01-01)
 
 Still for Blood 0.0.30 and the versions 0 to 30 of the Stellar protocol. To move to it, change the tag in your `package.blood`, then run `blood pkg update`. Code that works with buckets, makes a `stellar.live.Ledger` or matches on every `Network` has to change, see below.
