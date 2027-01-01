@@ -5,13 +5,8 @@ namespace stellar.node
 pub fn state_of(
   network: [u8; 32],
   seq: u32,
-) -> (stellar.apply.Ledger, stellar.buckets.Buckets) needs { Archive, stellar.apply.Contracts } fails { Problem } {
-  let .Some(has) = Archive.fetch("history-${hex(seq)}.json")? else { fail Problem { text: "no state of ledger $seq" } }
-  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
-  let name = "ledger-${hex(seq)}.xdr.gz"
-  let headers = unpacked(needed(name)?, name)?
-  let header = last_header(headers) catch { e => fail Problem { text: "the header of ledger $seq: $e" } }
-  if header.ledger_seq != seq { fail Problem { text: "$name ends with ledger ${header.ledger_seq}" } }
+) -> (stellar.apply.Ledger, stellar.buckets.Buckets) needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let (state, header) = checkpoint_of(seq)?
   let buckets = stellar.buckets.Buckets.new()
   for i in 0..state.live.len() {
     buckets.live.levels[i].curr = bucket_of(state.live[i].curr)?
@@ -39,6 +34,65 @@ pub fn state_of(
   }
   ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the state of ledger $seq: $why" } }
   (ledger, buckets)
+}
+
+/// The same, but all that is large stays in the store, where every bucket of the state has to be.
+/// The ledger asks the `Past` for what it lacks.
+pub fn state_in_store(
+  network: [u8; 32],
+  seq: u32,
+) -> (stellar.apply.Ledger, stellar.buckets.Buckets, Past) needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
+  let (state, header) = checkpoint_of(seq)?
+  let buckets = stellar.buckets.Buckets.new()
+  for i in 0..state.live.len() {
+    buckets.live.levels[i].curr = stored(state.live[i].curr)?
+    buckets.live.levels[i].snap = stored(state.live[i].snap)?
+    if state.next[i] is .Some(hash) { buckets.live.expect(i, stored(hash)?) }
+  }
+  for i in 0..state.hot.len() {
+    buckets.archive.levels[i].curr = stored(state.hot[i].curr)?
+    buckets.archive.levels[i].snap = stored(state.hot[i].snap)?
+  }
+  if buckets.hash(header.ledger_version) != header.bucket_list_hash { fail Problem { text: "the state of ledger $seq is not the one that its header names" } }
+  try {
+    buckets.live.resume(seq)?
+    buckets.archive.resume(seq)?
+  } catch {
+    stellar.buckets.Error.Broken(why) => fail Problem { text: "the merges of ledger $seq: $why" },
+    stellar.buckets.Error.Wire(why) => fail Problem { text: "the merges of ledger $seq: $why" },
+  }
+  let past = Past.of(state)?
+  let ledger = stellar.apply.Ledger.new(network, header)
+  past.begin(mut ledger)?
+  (ledger, buckets, past)
+}
+
+fn stored(hash: [u8; 32]) -> stellar.buckets.Bucket needs { stellar.buckets.Store } fails { Problem } {
+  let bucket = stellar.buckets.Bucket.in_store(hash) catch { why => fail lost(why) }
+  if bucket.size() > stellar.buckets.Store.room() { return bucket }
+  let bytes = bucket.part(0, bucket.size()) catch { why => fail lost(why) }
+  stellar.buckets.Bucket.of(bytes) catch { why => fail Problem { text: "bucket ${std.enc.hex_32(hash)}: $why" } }
+}
+
+/// The buckets that make up the state after a checkpoint.
+pub fn names_of(seq: u32) -> Vec<[u8; 32]> needs { Archive } fails { Problem } {
+  let (state, _) = checkpoint_of(seq)?
+  let names: Vec<[u8; 32]> = []
+  for levels in [state.live, state.hot] {
+    for level in levels { for hash in [level.curr, level.snap] { if hash != [0; 32] && !names.contains(hash) { names.push(hash) } } }
+  }
+  for next in state.next { if next is .Some(hash) && !names.contains(hash) { names.push(hash) } }
+  names
+}
+
+fn checkpoint_of(seq: u32) -> (stellar.archive.HistoryState, stellar.xdr.LedgerHeader) needs { Archive } fails { Problem } {
+  let .Some(has) = Archive.fetch("history-${hex(seq)}.json")? else { fail Problem { text: "no state of ledger $seq" } }
+  let state = stellar.archive.HistoryState.read(has) catch { e => fail Problem { text: "the state of ledger $seq: $e" } }
+  let name = "ledger-${hex(seq)}.xdr.gz"
+  let headers = unpacked(needed(name)?, name)?
+  let header = last_header(headers) catch { e => fail Problem { text: "the header of ledger $seq: $e" } }
+  if header.ledger_seq != seq { fail Problem { text: "$name ends with ledger ${header.ledger_seq}" } }
+  (state, header)
 }
 
 pub fn bucket_of(hash: [u8; 32]) -> stellar.buckets.Bucket needs { Archive } fails { Problem } {

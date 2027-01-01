@@ -135,7 +135,9 @@ fn pass(mut walks: Vec<stellar.buckets.Walk>, at: u64) needs { stellar.buckets.S
 }
 
 /// A store that is a folder with unpacked buckets.
-pub layer Unpacked(dir: str): stellar.buckets.Store needs { std.sys.Fs } {
+///
+/// `room` is how large two buckets may be together that it leaves in memory.
+pub layer Unpacked(dir: str, room: u64): stellar.buckets.Store needs { std.sys.Fs } {
   fn length(bucket: [u8; 32]) -> Option<u64> fails { stellar.buckets.Lost } {
     let stat = std.sys.Fs.stat("$dir/bucket-${std.enc.hex_32(bucket)}.xdr") catch {
       std.sys.IoError { kind: .NotFound, .. } => return .None,
@@ -150,5 +152,28 @@ pub layer Unpacked(dir: str): stellar.buckets.Store needs { std.sys.Fs } {
       defer std.sys.Fs.close_quiet(fd)
       std.sys.Fs.read_exact_at(fd, at, length)?
     } catch { why => fail stellar.buckets.Lost { text: "bucket ${std.enc.hex_32(bucket)} cannot be read: $why" } }
+  }
+
+  fn room() -> u64 { room }
+
+  fn begin() -> u64 fails { stellar.buckets.Lost } {
+    let id: u64 = 0
+    try {
+      while std.sys.Fs.exists("$dir/draft-$id.xdr")? { id += 1 }
+      std.sys.Fs.write_atomic("$dir/draft-$id.xdr", [])?
+    } catch { why => fail stellar.buckets.Lost { text: "no new bucket can be written: $why" } }
+    id
+  }
+
+  fn append(draft: u64, bytes: [u8]) fails { stellar.buckets.Lost } {
+    try {
+      let fd = std.sys.Fs.open("$dir/draft-$draft.xdr", .Append)?
+      defer std.sys.Fs.close_quiet(fd)
+      std.sys.Fs.write_all(fd, bytes)?
+    } catch { why => fail stellar.buckets.Lost { text: "a bucket cannot be written: $why" } }
+  }
+
+  fn keep(draft: u64, bucket: [u8; 32]) fails { stellar.buckets.Lost } {
+    std.sys.Fs.rename("$dir/draft-$draft.xdr", "$dir/bucket-${std.enc.hex_32(bucket)}.xdr") catch { why => fail stellar.buckets.Lost { text: "a bucket cannot be kept: $why" } }
   }
 }

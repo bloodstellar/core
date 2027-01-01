@@ -6,6 +6,7 @@ Package {
     Dep { name: "stellar.xdr" },
     Dep { name: "stellar.apply" },
     Dep { name: "stellar.archive" },
+    Dep { name: "stellar.buckets" },
     Dep { name: "stellar.machine" },
     Dep { name: "stellar.node", caps: [.Fs] },
     Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] },

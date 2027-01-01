@@ -35,7 +35,7 @@ priv fn leaves_first(ledger: u32, level: u64) -> bool {
 }
 
 /// Adds what a ledger did.
-pub fn BucketList.add(mut l: BucketList, ledger: u32, version: u32, batch: Batch) fails { Error } {
+pub fn BucketList.add(mut l: BucketList, ledger: u32, version: u32, batch: Batch) needs { Store } fails { Error } {
   for step in 1..LEVELS {
     // the oldest level first, so that nothing moves twice
     let level = LEVELS - step
@@ -51,7 +51,7 @@ pub fn BucketList.add(mut l: BucketList, ledger: u32, version: u32, batch: Batch
 }
 
 /// Starts to merge what the level above has handed down.
-priv fn BucketList.prepare(mut l: BucketList, ledger: u32, level: u64) fails { Error } {
+priv fn BucketList.prepare(mut l: BucketList, ledger: u32, level: u64) needs { Store } fails { Error } {
   let last = level == LEVELS - 1
   let newer = l.levels[level - 1].snap
   let young = l.levels[..level - 1]
@@ -83,16 +83,16 @@ pub fn BucketList.all(l: BucketList) -> Vec<Bucket> {
     found.push(level.snap.clone())
     if l.owed(i) is .Some(_) && level.next is .Some(next) { found.push(next.clone()) }
   }
-  found.retain({ bucket => !bucket.bytes.is_empty() })
+  found.retain({ bucket => !bucket.is_empty() })
   found
 }
 
 /// Starts again what was going on when `ledger` had closed, for a list whose
 /// buckets come from somewhere else. What it already expects stays as it is.
-pub fn BucketList.resume(mut l: BucketList, ledger: u32) fails { Error } {
+pub fn BucketList.resume(mut l: BucketList, ledger: u32) needs { Store } fails { Error } {
   for level in 1..LEVELS {
     if l.levels[level].next is .Some(_) { continue }
-    if l.levels[level - 1].snap.bytes.is_empty() { return }
+    if l.levels[level - 1].snap.is_empty() { return }
     if l.levels[level - 1].snap.version() < NO_SHADOWS { fail .Broken("a merge that depends on younger levels") }
     l.prepare(ledger, level)?
   }
@@ -101,7 +101,7 @@ pub fn BucketList.resume(mut l: BucketList, ledger: u32) fails { Error } {
 /// How many bytes all buckets take up.
 pub fn BucketList.stored(l: BucketList) -> u64 {
   let sum: u64 = 0
-  for level in l.levels { sum += level.curr.bytes.len() + level.snap.bytes.len() }
+  for level in l.levels { sum += level.curr.size() + level.snap.size() }
   sum
 }
 
@@ -135,7 +135,7 @@ pub fn Buckets.rhythm(b: Buckets) -> u32 { half(std.num.max(b.live.oldest(), b.a
 // the last level that anything is in
 priv fn BucketList.oldest(l: BucketList) -> u64 {
   let oldest: u64 = 0
-  for i in 0..LEVELS { if !(l.levels[i].curr.bytes.is_empty() && l.levels[i].snap.bytes.is_empty() && l.levels[i].next is .None) { oldest = i } }
+  for i in 0..LEVELS { if !(l.levels[i].curr.is_empty() && l.levels[i].snap.is_empty() && l.levels[i].next is .None) { oldest = i } }
   oldest
 }
 

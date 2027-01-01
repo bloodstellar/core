@@ -24,7 +24,7 @@ fn heard() -> Vec<Heard> needs { Archive } fails { Problem, stellar.xdr.Error } 
 }
 
 test "a node catches up with an archive" {
-  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine } {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let n = Node.first(network())?
     assert n.catch_up()? == 62 && n.sequence() == 63
     assert n.catch_up()? == 64 && n.sequence() == 127
@@ -33,7 +33,7 @@ test "a node catches up with an archive" {
 }
 
 test "a node closes what it hears, in order" {
-  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine } {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let whole = Node.first(network())?
     let _ = whole.catch_up()?
     let _ = whole.catch_up()?
@@ -59,7 +59,7 @@ test "a node closes what it hears, in order" {
 }
 
 test "a node goes on with what it heard once the archive has the ledgers before" {
-  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine } {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let n = Node.first(network())?
     for ledger in heard()? { n.hear(ledger.clone()) }
     assert n.is_behind()
@@ -70,7 +70,7 @@ test "a node goes on with what it heard once the archive has the ledgers before"
 }
 
 test "a node stops when the network has another ledger" {
-  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine } {
+  provide { std.sys.SystemFs, Folder(FUTURENET), stellar.machine.Machine, stellar.buckets.NoStore } {
     let n = Node.first(network())?
     let _ = n.catch_up()?
     let all = heard()?

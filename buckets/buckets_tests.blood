@@ -45,7 +45,7 @@ fn value_of(entry: stellar.xdr.LedgerEntry) -> str {
 }
 
 fn told_together(older: Bucket, newer: Bucket, young: [Level], last: bool) -> str {
-  let .Some(both) = (try merge(older, newer, young, last)).ok() else { return "refused" }
+  let .Some(both) = (try { provide { NoStore } { merge(older, newer, young, last)? } }).ok() else { return "refused" }
   told(both)
 }
 
@@ -139,15 +139,15 @@ test "a list started again goes on as before" {
   for ledger in 1..200u32 {
     let n = (ledger % 50).to_u8()
     let batch = Batch { made: [note(n, "$ledger", "x", ledger)] }
-    whole.add(ledger, 23, batch) ?? ()
+    provide { NoStore } { whole.add(ledger, 23, batch) ?? () }
     if ledger == 77 {
       for i in 0..LEVELS {
         half.levels[i].curr = Bucket.of(whole.levels[i].curr.bytes.clone())?
         half.levels[i].snap = Bucket.of(whole.levels[i].snap.bytes.clone())?
       }
-      half.resume(ledger) ?? ()
+      provide { NoStore } { half.resume(ledger) ?? () }
     }
-    if ledger > 77 { half.add(ledger, 23, batch) ?? () }
+    if ledger > 77 { provide { NoStore } { half.add(ledger, 23, batch) ?? () } }
   }
   assert whole.hash() == half.hash()
 }
@@ -157,8 +157,8 @@ fn whole(l: BucketList) -> str {
   let all = Bucket.new()
   for i in 0..LEVELS {
     let level = l.levels[LEVELS - 1 - i]
-    all = merge(all, level.snap, [], false) ?? Bucket.new()
-    all = merge(all, level.curr, [], false) ?? Bucket.new()
+    all = provide { NoStore } { merge(all, level.snap, [], false) ?? Bucket.new() }
+    all = provide { NoStore } { merge(all, level.curr, [], false) ?? Bucket.new() }
   }
   told(all)
 }
@@ -172,8 +172,8 @@ test "ledgers can be left out in the rhythm of the buckets" {
     if ledger % 700 == 0 { ahead += later.rhythm() * 5 }
     let batch = Batch {}
     if ledger % 7 == 0 { batch.changed = [note((ledger % 50).to_u8(), "x", "$ledger", ledger)] }
-    now.live.add(ledger, 23, batch)?
-    later.live.add(ledger + ahead, 23, batch)?
+    provide { NoStore } { now.live.add(ledger, 23, batch)? }
+    provide { NoStore } { later.live.add(ledger + ahead, 23, batch)? }
     if ledger % 97 == 0 { assert whole(later.live) == whole(now.live) }
   }
   assert ahead > 5_000

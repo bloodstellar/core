@@ -16,14 +16,16 @@ const LAST_PART: u32 = 0x8000_0000
 
 pub enum Error {
   Wire(stellar.xdr.Error)
-  /// Two buckets cannot belong to the same list.
+  /// Two buckets cannot belong to the same list, or the store lost one.
   Broken(str)
 }
 
 /// What a stretch of ledgers did to the entries, sorted by entry and hashed.
 pub struct Bucket {
-  /// Every entry behind its length.
+  /// Every entry behind its length. Empty if the bucket is in the store.
   pub bytes: Vec<u8>
+  /// How many bytes it has in the store, if it is there.
+  pub stored: u64 = 0
   pub hash: [u8; 32]
   pub meta: stellar.xdr.BucketMetadata
 }
@@ -53,6 +55,30 @@ pub fn Bucket.of(move bytes: Vec<u8>) -> Bucket fails { stellar.xdr.Error } {
 priv fn own_meta(bytes: [u8], mut at: u64) -> Option<stellar.xdr.BucketMetadata> fails { stellar.xdr.Error } {
   if stellar.xdr.read_i32(bytes, mut at)? != META { return .None }
   .Some(stellar.xdr.BucketMetadata.read(bytes, mut at)?)
+}
+
+/// A bucket that stays in the store.
+pub fn Bucket.in_store(hash: [u8; 32]) -> Bucket needs { Store } fails { Lost } {
+  let bucket = Bucket.new()
+  if hash == [0; 32] { return bucket }
+  let .Some(size) = Store.length(hash)? else { fail Lost { text: "bucket ${std.enc.hex_32(hash)} is missing" } }
+  let start = Store.read(hash, 0, std.num.min(size, 64))?
+  let at: u64 = 4
+  try { if own_meta(start, mut at)? is .Some(meta) { bucket.meta = meta } } catch { why => fail Lost { text: "bucket ${std.enc.hex_32(hash)}: $why" } }
+  bucket.hash = hash
+  bucket.stored = size
+  bucket
+}
+
+pub fn Bucket.size(b: Bucket) -> u64 { b.stored + b.bytes.len() }
+
+pub fn Bucket.is_empty(b: Bucket) -> bool { b.size() == 0 }
+
+/// Up to `length` bytes from `at` on.
+pub fn Bucket.part(b: Bucket, at: u64, length: u64) -> Vec<u8> needs { Store } fails { Lost } {
+  let end = std.num.min(at + length, b.size())
+  if b.stored > 0 { return Store.read(b.hash, at, end - at)? }
+  b.bytes[at..end].to_vec()
 }
 
 pub fn Bucket.version(b: Bucket) -> u32 { b.meta.ledger_version }
@@ -161,7 +187,10 @@ priv fn Reader.step(mut r: Reader, bytes: [u8]) fails { stellar.xdr.Error } {
 /// Two buckets as one. What `newer` says about an entry counts. Until version
 /// 11 an entry was left out if the levels in `young`, which are younger than
 /// both, say something about it. The last level does not remember what is gone.
-fn merge(older: Bucket, newer: Bucket, young: [Level], last: bool) -> Bucket fails { Error } {
+///
+/// What does not fit into memory is read from the store and written there.
+fn merge(older: Bucket, newer: Bucket, young: [Level], last: bool) -> Bucket needs { Store } fails { Error } {
+  if older.stored + newer.stored > 0 || older.size() + newer.size() > Store.room() { return merge_in_store(older, newer, last)? }
   let version = std.num.max(older.version(), newer.version())
   let shadows: Vec<Reader> = []
   if newer.version() < NO_SHADOWS {

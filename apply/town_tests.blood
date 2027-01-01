@@ -22,7 +22,7 @@ fn muxed(n: u8) -> stellar.xdr.MuxedAccount { .Ed25519(key_of(n)) }
 fn usd(issuer: u8) -> stellar.xdr.Asset { issued_by(id(issuer), USD) }
 
 fn Town.new(version: u32) -> Town fails { Error } {
-  let (l, buckets) = provide { NoContracts } { genesis(TOWN)? }
+  let (l, buckets) = provide { NoContracts, stellar.buckets.NoStore } { genesis(TOWN)? }
   let t = Town { l, buckets }
   t.upgrade([.Version(version)])?
   t
@@ -47,7 +47,7 @@ fn Town.close_with(
 ) -> Vec<stellar.xdr.TransactionResultResult> fails { Error } {
   let close_time = 1_600_000_000 + t.l.header.ledger_seq.to_u64() * 5
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time, upgrades, ext: .Basic }
-  let results = provide { NoContracts } { t.l.close(mut t.buckets, value, txs)? }
+  let results = provide { NoContracts, stellar.buckets.NoStore } { t.l.close(mut t.buckets, value, txs)? }
   [pair.result.result.clone() for pair in results]
 }
 

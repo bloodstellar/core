@@ -5,7 +5,25 @@ pub service Store {
   /// How many bytes a bucket has, or `.None` if it is not here.
   fn length(bucket: [u8; 32]) -> Option<u64> fails { Lost }
   fn read(bucket: [u8; 32], at: u64, length: u64) -> Vec<u8> fails { Lost }
+  /// How many bytes two buckets may have together to be merged in memory.
+  fn room() -> u64
+  /// Starts a bucket whose hash is not known yet, and gives what it goes by until then.
+  fn begin() -> u64 fails { Lost }
+  fn append(draft: u64, bytes: [u8]) fails { Lost }
+  fn keep(draft: u64, bucket: [u8; 32]) fails { Lost }
 }
+
+/// For networks whose whole state fits into memory.
+pub layer NoStore: Store {
+  fn length(_bucket: [u8; 32]) -> Option<u64> fails { Lost } { .None }
+  fn read(_bucket: [u8; 32], _at: u64, _length: u64) -> Vec<u8> fails { Lost } { fail nowhere() }
+  fn room() -> u64 { std.u64.MAX }
+  fn begin() -> u64 fails { Lost } { fail nowhere() }
+  fn append(_draft: u64, _bytes: [u8]) fails { Lost } { fail nowhere() }
+  fn keep(_draft: u64, _bucket: [u8; 32]) fails { Lost } { fail nowhere() }
+}
+
+priv fn nowhere() -> Lost { Lost { text: "there is no store for buckets" } }
 
 /// A store could not do what it was asked for.
 pub struct Lost { pub text: str }
@@ -42,10 +60,10 @@ pub fn Shelf.find(s: Shelf, key: [u8]) -> Option<Vec<u8>> needs { Store } fails 
   if found is .Some(body) { .Some(body.to_vec()) } else { .None }
 }
 
-/// Goes through all entries of one kind, in their order.
+/// Goes through the entries of a bucket, in their order, or through those of one kind.
 pub struct Walk {
-  bucket: [u8; 32]
-  kind: i32
+  bucket: Bucket
+  only: Option<i32>
   at: u64
   end: u64
   bytes: Vec<u8> = []
@@ -64,7 +82,7 @@ pub fn Shelf.walk(s: Shelf, kind: i32) -> Walk needs { Store } fails { Lost } {
     let (start, _) = s.index.span(block)
     start
   } else { 0 }
-  let w = Walk { bucket: s.bucket, kind, at, end: s.index.length }
+  let w = Walk { bucket: Bucket { bytes: [], hash: s.bucket, meta: Bucket.new().meta, stored: s.index.length }, only: .Some(kind), at, end: s.index.length }
   w.step()?
   w
 }
@@ -86,12 +104,14 @@ pub fn Walk.step(mut w: Walk) needs { Store } fails { Lost } {
     let change = stellar.xdr.load_i32(body, 0)
     if change == META { continue }
     let kind = stellar.xdr.load_i32(body, if change == GONE { 4 } else { 8 })
-    if kind < w.kind { continue }
-    if kind > w.kind {
-      w.done = true
-      return
+    if w.only is .Some(wanted) {
+      if kind < wanted { continue }
+      if kind > wanted {
+        w.done = true
+        return
+      }
     }
-    sort_key(body, mut w.key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(w.bucket)}: $why" } }
+    sort_key(body, mut w.key) catch { why => fail Lost { text: "bucket ${std.enc.hex_32(w.bucket.hash)}: $why" } }
     return
   }
 }
@@ -105,11 +125,63 @@ priv fn Walk.refill(mut w: Walk) -> bool needs { Store } fails { Lost } {
   w.bytes.drop_front(w.next)
   w.next = 0
   if w.at == w.end {
-    if !w.bytes.is_empty() { fail Lost { text: "bucket ${std.enc.hex_32(w.bucket)} is cut off" } }
+    if !w.bytes.is_empty() { fail Lost { text: "bucket ${std.enc.hex_32(w.bucket.hash)} is cut off" } }
     return false
   }
-  let more = Store.read(w.bucket, w.at, std.num.min(PIECE, w.end - w.at))?
+  let more = w.bucket.part(w.at, PIECE)?
   w.at += more.len()
   w.bytes.push_bytes(more)
   true
+}
+
+priv fn walk_all(b: Bucket) -> Walk needs { Store } fails { Lost } {
+  let w = Walk { bucket: b.clone(), only: .None, at: 0, end: b.size() }
+  w.step()?
+  w
+}
+
+/// Writes a bucket into the store, piece by piece.
+priv struct Draft {
+  id: u64
+  hash: std.crypto.Sha256
+  bytes: Vec<u8> = []
+  size: u64 = 0
+}
+
+priv fn Draft.pour(mut d: Draft) needs { Store } fails { Lost } {
+  d.hash.update(d.bytes)
+  d.size += d.bytes.len()
+  Store.append(d.id, d.bytes)?
+  d.bytes.clear()
+}
+
+// The same as `merge`, for versions that do not look at younger levels.
+fn merge_in_store(older: Bucket, newer: Bucket, last: bool) -> Bucket needs { Store } fails { Error } {
+  if newer.version() < NO_SHADOWS { fail .Broken("a large merge that depends on younger levels") }
+  let version = std.num.max(older.version(), newer.version())
+  let ext = if newer.meta.ext is .V1(_) { newer.meta.ext } else { older.meta.ext }
+  let meta = stellar.xdr.BucketMetadata { ledger_version: version, ext }
+  try {
+    let d = Draft { id: Store.begin()?, hash: std.crypto.Sha256.new(), bytes: start(meta) }
+    let (a, b) = (walk_all(older)?, walk_all(newer)?)
+    while !a.done || !b.done {
+      let order: std.Ordering = if a.done { .Greater } else if b.done { .Less } else { std.bytes.cmp(a.key, b.key) }
+      let kind: Option<i32> = match order {
+        .Less => .Some(stellar.xdr.load_i32(a.body(), 0)),
+        .Greater => .Some(stellar.xdr.load_i32(b.body(), 0)),
+        .Equal => together(stellar.xdr.load_i32(a.body(), 0), stellar.xdr.load_i32(b.body(), 0))?,
+      }
+      if kind is .Some(kind) && !(last && kind == GONE) { put_entry(mut d.bytes, kind, if order == .Less { a.body() } else { b.body() }) }
+      if d.bytes.len() >= PIECE { d.pour()? }
+      if order != .Greater { a.step()? }
+      if order != .Less { b.step()? }
+    }
+    d.pour()?
+    let hash = d.hash.finish()
+    Store.keep(d.id, hash)?
+    Bucket { bytes: [], hash, meta, stored: d.size }
+  } catch {
+    Lost { text } => fail .Broken(text),
+    _ => ?,
+  }
 }

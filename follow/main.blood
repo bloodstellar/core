@@ -28,7 +28,7 @@ layer Web(root: str): stellar.node.Archive needs { http.Client } {
 pub fn main() needs { std.os.Libc, std.sys.Env } {
   let args = std.os.args()
   let seconds = if args.len() == 2 { std.text.parse_u64(args[1]) ?? 0 } else { std.u32.MAX.to_u64() }
-  provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, Web(ROOT), stellar.machine.Machine } {
+  provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, Web(ROOT), stellar.machine.Machine, stellar.buckets.NoStore } {
     // the state of the other networks is too large to hold in memory
     if args.is_empty() || args.len() > 2 || args[0] != "futurenet" || seconds == 0 {
       std.sys.Stdio.eprintln("usage: follow futurenet [SECONDS]")
@@ -43,7 +43,7 @@ pub fn main() needs { std.os.Libc, std.sys.Env } {
   }
 }
 
-fn follow(seconds: u64) needs { http.Client, stellar.node.Archive, stellar.apply.Contracts, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
+fn follow(seconds: u64) needs { http.Client, stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
   let network = stellar.live.Network.Futurenet
   // it listens first, so that what closes while the state comes in is not missed
   let feed = stellar.live.Feed.open(network, [])

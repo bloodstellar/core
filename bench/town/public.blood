@@ -29,7 +29,7 @@ fn Town.begin_at(
         buckets.archive.levels[i].snap = quiet.clone()
       }
       buckets.archive.levels[level].curr = stellar.buckets.Bucket.fresh(23, .HotArchive, stellar.buckets.Batch { changed: damaged.clone() })?
-      buckets.archive.resume(first - 1) catch { _ => fail Problem { text: "the archive cannot be made" } }
+      provide { stellar.buckets.NoStore } { buckets.archive.resume(first - 1)? } catch { _ => fail Problem { text: "the archive cannot be made" } }
     }
     // the next offer after the relic has the next number
     let header = stellar.xdr.LedgerHeader { ledger_seq: first - 1, id_pool: RELIC.to_u64(), bucket_list_hash: buckets.hash(0), ..t.ledger.header.clone() }

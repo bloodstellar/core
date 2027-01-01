@@ -128,3 +128,15 @@ pub fn sort_key_of(body: [u8]) -> Vec<u8> fails { stellar.xdr.Error } {
   sort_key(body, mut key)?
   key
 }
+
+/// How many bytes the entry that starts at `at` takes up, with its length.
+pub fn length_at(bytes: [u8], at: u64 = 0) -> u64 { 4 + (stellar.xdr.load_u32(bytes, at) ^ LAST_PART).to_u64() }
+
+/// If the entry that starts at `at` is not all in `bytes`.
+pub fn cut_off_at(bytes: [u8], at: u64) -> bool { bytes.len() - at < 4 || bytes.len() - at < length_at(bytes, at) }
+
+/// The entry that starts at `at`, which moves behind it.
+pub fn entry_at(bytes: [u8], mut at: u64) -> [u8] from { bytes } fails { stellar.xdr.Error } {
+  let length = (stellar.xdr.read_u32(bytes, mut at)? ^ LAST_PART).to_u64()
+  stellar.xdr.take(bytes, mut at, length)?
+}

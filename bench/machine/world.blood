@@ -19,11 +19,11 @@ struct Case {
 struct Network { terms: stellar.apply.Terms, header: stellar.xdr.LedgerHeader, tx: stellar.apply.Tx }
 
 fn network(version: u32) -> Network needs { stellar.apply.Contracts } fails { stellar.apply.Error, stellar.xdr.Error } {
-  let (l, buckets) = stellar.apply.genesis([7; 32])?
+  let (l, buckets) = provide { stellar.buckets.NoStore } { stellar.apply.genesis([7; 32])? }
   let raw: Vec<u8> = []
   stellar.xdr.LedgerUpgrade.write(.Version(version), mut raw)
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: 1_700_000_000, upgrades: [raw], ext: .Basic }
-  let _ = l.close(mut buckets, value, [])?
+  let _ = provide { stellar.buckets.NoStore } { l.close(mut buckets, value, [])? }
   let .Some(terms) = l.terms()? else { fail .End }
   let body = stellar.xdr.Transaction {
     source_account: .Ed25519([1; 32]),

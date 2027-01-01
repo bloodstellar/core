@@ -36,14 +36,14 @@ pub struct Node {
 }
 
 /// Begins with the first ledger of a network.
-pub fn Node.first(network: [u8; 32]) -> Node needs { stellar.apply.Contracts } fails { Problem } {
+pub fn Node.first(network: [u8; 32]) -> Node needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let (ledger, buckets) = stellar.apply.genesis(network) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the first ledger: $why" } }
   let hash = hash_of(ledger.header)?
   Node { network, ledger, buckets, hash }
 }
 
 /// Begins with the state that the archive keeps of a checkpoint.
-pub fn Node.at(network: [u8; 32], checkpoint: u32) -> Node needs { Archive, stellar.apply.Contracts } fails { Problem } {
+pub fn Node.at(network: [u8; 32], checkpoint: u32) -> Node needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let (ledger, buckets) = state_of(network, checkpoint)?
   let hash = hash_of(ledger.header)?
   Node { network, ledger, buckets, hash }
@@ -65,7 +65,7 @@ pub fn Node.hear(mut n: Node, move heard: Heard) {
 pub fn Node.is_behind(n: Node) -> bool { !n.ahead.is_empty() && n.ahead[0].sequence > n.sequence() + 1 }
 
 /// Closes the next ledger, if it was heard. Fails if the network has another ledger before it.
-pub fn Node.advance(mut n: Node) -> Option<Closed> needs { stellar.apply.Contracts } fails { Problem } {
+pub fn Node.advance(mut n: Node) -> Option<Closed> needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   if n.ahead.is_empty() || n.ahead[0].sequence != n.sequence() + 1 { return .None }
   let heard = n.ahead.try_remove(0) ?? return .None
   let before = hash_before(heard)
@@ -89,7 +89,7 @@ fn hash_before(heard: Heard) -> Option<[u8; 32]> {
   }
 }
 
-fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.apply.TxSet>) -> Closed needs { stellar.apply.Contracts } fails { Problem } {
+fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.apply.TxSet>) -> Closed needs { stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let seq = n.sequence() + 1
   let order: Vec<stellar.apply.Tx> = if set is .Some(txs) { txs.plan(n.network, n.ledger.header) catch { e => fail Problem { text: "the transactions of ledger $seq: $e" } } } else { [] }
   let results = n.ledger.close(mut n.buckets, value.clone(), order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "ledger $seq cannot close: $why" } }
@@ -99,7 +99,7 @@ fn Node.close(mut n: Node, value: stellar.xdr.StellarValue, set: Option<stellar.
 
 /// Closes the ledgers up to the next checkpoint with what the archive has of them, and compares
 /// each with the one there. Gives how many it closed, which is none if the archive is not as far.
-pub fn Node.catch_up(mut n: Node) -> u32 needs { Archive, stellar.apply.Contracts } fails { Problem } {
+pub fn Node.catch_up(mut n: Node) -> u32 needs { Archive, stellar.apply.Contracts, stellar.buckets.Store } fails { Problem } {
   let end = checkpoint_at(n.sequence() + 1)
   let name = "${hex(end)}.xdr.gz"
   let .Some(headers) = Archive.fetch("ledger-$name")? else { return 0 }
