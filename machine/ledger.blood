@@ -99,6 +99,7 @@ fn Host.extend(mut h: Host, key: stellar.xdr.LedgerKey, more: Extension) fails {
     .By { to, least, most } => (to, most < least),
   }
   if is_wrong { fail .Of(.Storage(.InvalidInput)) }
+  if h.store.found.is_some() { h.store.renew(mut h.vs.b, key)? }
   let .Some(at) = h.store.reach_for(mut h.vs.b, key)? else { fail NOT_THERE }
   let sequence = h.now.sequence
   let .Some(old) = h.store.lifetime(at) else { fail HOST_FAILED }

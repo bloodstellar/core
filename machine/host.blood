@@ -12,6 +12,8 @@ struct Host {
   auth: Auth
   now: Now
   events: Vec<Event> = []
+  // what people who look for a mistake get to see, if the call is only tried
+  reports: Option<Vec<Report>> = .None
   // until when new entries last
   temporary_until: Option<u32>
   persistent_until: Option<u32>
@@ -63,7 +65,7 @@ fn Host.dispatch(mut h: Host, shop: Shop, f: Function, args: [u64], mut memory: 
   for i in 0..args.len() { real[i] = if letters[i] == PLAIN { args[i] } else { h.seen(args[i], letters[i])? } }
   let a = real[0..args.len()]
   let result = match f.part {
-    .Context => h.on_context(f.import, a)?,
+    .Context => if f.import == .LogFromLinearMemory { h.log(memory, a) } else { h.on_context(f.import, a)? },
     .Calls => h.on_call(shop, f.import, a)?,
     .Auth => h.on_auth(shop, f.import, a)?,
     .Code => h.on_code(f.import, a)?,

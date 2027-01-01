@@ -1,0 +1,107 @@
+namespace stellar.machine
+
+// What someone gets to see who looks for a mistake: who called whom, what came back, and what contracts have
+// logged. It costs the contracts nothing and is only written down for a call that is tried.
+
+/// `before` is how many events there were when this was reported.
+struct Report { before: u64, event: stellar.xdr.ContractEvent, is_undone: bool = false }
+
+/// What a call has used, to go back there.
+@derive(Copy)
+struct Spent { work: u64, memory: u64, peak: u64, depth: u32, most_work: u64, most_memory: u64 }
+
+/// Lets everything from here on cost nothing.
+fn Budget.pause(mut b: Budget) -> Spent {
+  let spent = Spent { work: b.work, memory: b.memory, peak: b.peak, depth: b.depth, most_work: b.most_work, most_memory: b.most_memory }
+  b.most_work = std.u64.MAX
+  b.most_memory = std.u64.MAX
+  b.depth = 0
+  spent
+}
+
+fn Budget.go_on(mut b: Budget, spent: Spent) {
+  b.work = spent.work
+  b.memory = spent.memory
+  b.peak = spent.peak
+  b.depth = spent.depth
+  b.most_work = spent.most_work
+  b.most_memory = spent.most_memory
+}
+
+/// Part of a report: a value of a contract, or one from the machine.
+enum Told {
+  Value(u64)
+  Plain(stellar.xdr.ScVal)
+}
+
+/// Reports something. What cannot be written down is left out.
+fn Host.report(mut h: Host, who: Option<[u8; 32]>, topics: Vec<Told>, said: Vec<Told>) {
+  if h.reports.is_none() { return }
+  let spent = h.vs.b.pause()
+  let event = try { h.vs.report_of(who, topics, said)? }
+  h.vs.b.go_on(spent)
+  if event is .Ok(event) {
+    let before = h.events.len()
+    if h.reports.take() is .Some(all) {
+      all.push(Report { before, event: event.clone() })
+      h.reports = .Some(move all)
+    }
+  }
+}
+
+fn Values.report_of(mut vs: Values, who: Option<[u8; 32]>, topics: Vec<Told>, said: Vec<Told>) -> stellar.xdr.ContractEvent fails { Fault } {
+  let topics = vs.told(topics)?
+  let values = vs.told(said)?
+  let data: stellar.xdr.ScVal = match values.len() {
+    0 => .Void,
+    1 => values[0].clone(),
+    _ => .Vec(.Some(move values)),
+  }
+  stellar.xdr.ContractEvent { ext: .V0, contract_id: who, type_: .Diagnostic, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) }
+}
+
+fn Values.told(mut vs: Values, list: Vec<Told>) -> Vec<stellar.xdr.ScVal> fails { Fault } {
+  let out: Vec<stellar.xdr.ScVal> = Vec.with_capacity(list.len())
+  for item in list {
+    out.push(match item {
+      .Value(v) => vs.give_out(v, .Other)?,
+      .Plain(v) => v.clone(),
+    })
+  }
+  out
+}
+
+fn word(text: str) -> Told { .Plain(.Symbol(std.bytes.of_str(text))) }
+
+fn Host.report_call(mut h: Host, contract: [u8; 32], name: u64, args: Vec<u64>) {
+  if h.reports.is_none() { return }
+  let said: Vec<Told> = [Told.Value(v) for v in args]
+  h.report(h.frame.contract, [word("fn_call"), .Plain(.Bytes(contract.to_vec())), .Value(name)], said)
+}
+
+fn Host.report_return(mut h: Host, contract: [u8; 32], name: u64, value: u64) { h.report(.Some(contract), [word("fn_return"), .Value(name)], [.Value(value)]) }
+
+/// Reports an error that the one who called does not get to see.
+fn Host.report_error(mut h: Host, error: stellar.xdr.ScError, text: str, about: Option<u64>, hidden: stellar.xdr.ScError) {
+  let said: Vec<Told> = [.Plain(.String(std.bytes.of_str(text)))]
+  if about is .Some(v) { said.push(.Value(v)) }
+  said.push(.Plain(.SError(hidden)))
+  h.report(h.frame.contract, [word("error"), .Plain(.SError(error))], said)
+}
+
+/// What a contract logs: a text and some values, both in its memory. Whether that works is no concern of the contract.
+fn Host.log(mut h: Host, memory: [u8], a: [u64]) -> u64 {
+  if h.reports.is_none() { return VOID }
+  let spent = h.vs.b.pause()
+  let read = try {
+    let text = h.read_bytes(memory, index(a[0]), index(a[1]))?
+    (text, h.read_values(memory, index(a[2]), index(a[3]))?)
+  }
+  h.vs.b.go_on(spent)
+  if read is .Ok((text, values)) {
+    let said: Vec<Told> = [.Plain(.String(std.bytes.of_str(std.text.from_utf8_lossy(text))))]
+    for v in values { said.push(.Value(v)) }
+    h.report(h.frame.contract, [word("log")], said)
+  }
+  VOID
+}

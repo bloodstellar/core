@@ -76,12 +76,14 @@ struct Auth {
   grants: Vec<Grant> = []
   calls: Vec<Called> = []
   checks: Vec<Check> = []
+  // if permissions are found out and not checked
+  noted: Option<FoundOut> = .None
 }
 
 /// How a permission was used before a call.
 struct PermissionMark { used: Vec<bool>, is_verified: bool, signers: Vec<bool>, path: Vec<u64> }
 
-struct AuthMark { permissions: Vec<Option<PermissionMark>>, grants: Vec<Vec<bool>> }
+struct AuthMark { permissions: Vec<Option<PermissionMark>>, grants: Vec<Vec<bool>>, noted: Option<(Vec<Permission>, FoundOut)> = .None }
 
 const NODE_MARK: u64 = 48
 const SIGNER_ITEM: u64 = 64
@@ -155,7 +157,12 @@ fn Host.learn_tree(mut h: Host, mut nodes: Vec<Node>, v: stellar.xdr.SorobanAuth
   h.vs.b.pay_list(OUTCOME_LIST, h.vs.b.sizes.node + OUTCOME, v.sub_invocations.len())?
   let below: Vec<u64> = Vec.with_capacity(v.sub_invocations.len())
   for sub in v.sub_invocations { below.push(h.learn_tree(mut nodes, sub)?) }
-  let asked: Asked = match v.function {
+  nodes[at] = Node { asked: h.learn_asked(v.function)?, below: move below }
+  at
+}
+
+fn Host.learn_asked(mut h: Host, function: stellar.xdr.SorobanAuthorizedFunction) -> Asked fails { Fault } {
+  match function {
     .ContractFn(f) => {
       let address = h.vs.add_address(f.contract_address)?
       let name = h.take_in_name(f.function_name)?
@@ -164,8 +171,6 @@ fn Host.learn_tree(mut h: Host, mut nodes: Vec<Node>, v: stellar.xdr.SorobanAuth
     .CreateContractHostFn(c) => .Make(stellar.xdr.CreateContractArgsV2 { contract_id_preimage: c.contract_id_preimage.clone(), executable: c.executable.clone(), constructor_args: [] }),
     .CreateContractV2HostFn(c) => .Make(c.clone()),
   }
-  nodes[at] = Node { asked, below: move below }
-  at
 }
 
 /// Lets all permissions know that a call begins.
@@ -176,6 +181,10 @@ fn Host.enter_auth(mut h: Host, frame: Frame) -> AuthMark fails { Fault } {
     h.vs.b.pay_list(LIST, 16, 1)?
     h.auth.calls.push(.Call { address, name: frame.name })
     h.enter_trees()?
+  }
+  if h.auth.noted is .Some(noted) {
+    let grants = h.mark_grants()?
+    return AuthMark { permissions: [], grants, noted: .Some((h.auth.permissions.clone(), noted.clone())) }
   }
   h.vs.b.pay_list(LIST, h.vs.b.sizes.tracker_mark + MAYBE, h.auth.permissions.len())?
   let permissions: Vec<Option<PermissionMark>> = Vec.with_capacity(h.auth.permissions.len())
@@ -193,10 +202,14 @@ fn Host.enter_auth(mut h: Host, frame: Frame) -> AuthMark fails { Fault } {
     if p.proof == .Shared { h.vs.b.pay_list(LIST, HANDLE, p.path.len())? }
     permissions.push(.Some(PermissionMark { used, is_verified: p.is_verified, signers, path: p.path.clone() }))
   }
+  AuthMark { permissions, grants: h.mark_grants()? }
+}
+
+fn Host.mark_grants(mut h: Host) -> Vec<Vec<bool>> fails { Fault } {
   h.vs.b.pay_list(OUTCOME_LIST, NODE_MARK, h.auth.grants.len())?
   let grants: Vec<Vec<bool>> = Vec.with_capacity(h.auth.grants.len())
   for g in h.auth.grants { grants.push(g.tree.mark(mut h.vs.b)?) }
-  AuthMark { permissions, grants }
+  grants
 }
 
 fn Host.enter_trees(mut h: Host) fails { Fault } {
@@ -231,6 +244,12 @@ fn Tree.undo(mut t: Tree, used: Vec<bool>) {
 /// Makes everything unused that a call which has failed did use. Before version 23 the whole transaction
 /// fails if the call itself had given a permission, because the network did not expect more than before.
 fn Host.undo_auth(mut h: Host, mark: AuthMark) fails { Fault } {
+  if mark.noted is .Some((permissions, noted)) {
+    h.auth.permissions = permissions.clone()
+    // a number that was given out is not given out again
+    let nonces = match h.auth.noted { .Some(now) => now.nonces.clone(), .None => noted.nonces.clone() }
+    h.auth.noted = .Some(FoundOut { nonces, ..noted.clone() })
+  }
   for i in 0..mark.permissions.len() {
     let .Some(old) = mark.permissions[i] else { continue }
     h.auth.permissions[i].tree.undo(old.used)
@@ -357,6 +376,7 @@ fn Host.require(mut h: Host, shop: Shop, address: u64, move args: Vec<u64>) fail
       if h.vs.order(giver, address)? is .Equal && h.auth.grants[i].tree.allows(mut h.vs, asked, true)? { return }
     }
   }
+  if h.auth.noted.is_some() { return h.note_permission(address, asked)? }
   let is_going = for p in h.auth.permissions {
     if p.is_busy || !(h.vs.order(p.address, address)? is .Equal) { continue }
     if p.tree.nodes[0].is_used && !p.tree.is_over && !p.tree.is_matched() { break true }
@@ -379,7 +399,14 @@ fn Host.require(mut h: Host, shop: Shop, address: u64, move args: Vec<u64>) fail
 /// Finds out whether a permission really comes from its account, and makes sure that it is used only once.
 fn Host.verify(mut h: Host, shop: Shop, i: u64) fails { Fault } {
   if h.auth.permissions[i].proof == .Source { return }
-  h.authenticate(shop, i) catch { fault => fail if can_go_on(fault) { NOT_ALLOWED } else { fault } }
+  h.authenticate(shop, i) catch {
+    fault => {
+      if !can_go_on(fault) { fail fault }
+      let .Of(error) = fault
+      h.report_error(.Auth(.InvalidAction), "failed account authentication with error", .Some(h.auth.permissions[i].address), error)
+      fail NOT_ALLOWED
+    },
+  }
   let (address, nonce, until) = (h.auth.permissions[i].address, h.auth.permissions[i].nonce, h.auth.permissions[i].until)
   if h.now.sequence > until || until > h.now.last_ledger()? { fail BAD_PERMISSION }
   h.use_nonce(address, nonce, until)?

@@ -12,8 +12,6 @@ const EVENT: u64 = 49
 
 fn Host.on_context(mut h: Host, import: Import, a: [u64]) -> u64 fails { Fault } {
   match import {
-    // only someone who looks for a mistake sees what is logged
-    .LogFromLinearMemory => VOID,
     .ObjCmp => {
       let order = match (is_object(a[0]), is_object(a[1])) {
         (true, true) => {
@@ -72,11 +70,17 @@ fn Now.last_ledger(now: Now) -> u32 fails { Fault } {
   last.to_u32()
 }
 
+/// Writes down all events that count.
+fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } { [said.event.clone() for said in h.tell_all()? if !said.is_undone] }
+
+/// What a contract has said, in its final form.
+struct Said { event: stellar.xdr.ContractEvent, is_undone: bool }
+
 /// Writes down all events. The network does so even if the call has failed, and also with those that
 /// do not count because of that.
-fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
+fn Host.tell_all(mut h: Host) -> Vec<Said> fails { Fault } {
   h.vs.b.depth = 0
-  let out: Vec<stellar.xdr.ContractEvent> = Vec.with_capacity(h.events.len())
+  let out: Vec<Said> = Vec.with_capacity(h.events.len())
   for event in h.events {
     h.vs.b.visit(1)?
     let topics = h.vs.give_out_list(event.topics)?
@@ -84,9 +88,9 @@ fn Host.tell(mut h: Host) -> Vec<stellar.xdr.ContractEvent> fails { Fault } {
     h.vs.b.visit(1)?
     h.vs.b.pay(COPY, HASH)?
     h.vs.b.pay_list(LIST, h.vs.b.sizes.host_event, 1)?
-    if event.is_undone { continue }
     let type_: stellar.xdr.ContractEventType = if event.speaker == .System { .System } else { .Contract }
-    out.push(stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(event.contract), type_, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) })
+    let event_ = stellar.xdr.ContractEvent { ext: .V0, contract_id: .Some(event.contract), type_, body: .V0(stellar.xdr.ContractEventV0 { topics, data }) }
+    out.push(Said { event: event_, is_undone: event.is_undone })
   }
   out
 }
