@@ -94,7 +94,7 @@ fn as_when_done(held: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerEntry {
 // adds what is under a key, also if nobody pays for it any more
 fn Ledger.reveal(mut l: Ledger, terms: Terms, key: stellar.xdr.LedgerKey, mut scene: Scene) fails { stellar.xdr.Error } {
   let name = piece_name(key)?
-  if is_piece(key) && !l.pieces.knows(name) { l.wanted.insert(name, stellar.state.key_bytes(key)?) }
+  if is_piece(key) && !(l.pieces.knows(name) && l.archived.knows(name)) { l.wanted.insert(name, stellar.state.key_bytes(key)?) }
   if !is_piece(key) {
     let entry: Vec<u8> = []
     if l.read(key)? is .Some(held) { stellar.xdr.LedgerEntry.write(as_when_done(held), mut entry)? }
