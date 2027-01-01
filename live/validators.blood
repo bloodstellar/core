@@ -9,11 +9,14 @@ pub enum Network {
 }
 
 /// What stands for the network in everything that is signed for it.
-pub fn Network.id(network: Network) -> [u8; 32] {
+pub fn Network.id(network: Network) -> [u8; 32] { std.crypto.sha256(network.passphrase()) }
+
+/// The text that a network is named by.
+pub fn Network.passphrase(network: Network) -> str {
   match network {
-    .Mainnet => std.crypto.sha256("Public Global Stellar Network ; September 2015"),
-    .Testnet => std.crypto.sha256("Test SDF Network ; September 2015"),
-    .Futurenet => std.crypto.sha256("Test SDF Future Network ; October 2022"),
+    .Mainnet => "Public Global Stellar Network ; September 2015",
+    .Testnet => "Test SDF Network ; September 2015",
+    .Futurenet => "Test SDF Future Network ; October 2022",
   }
 }
 

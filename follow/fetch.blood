@@ -1,0 +1,105 @@
+namespace follow
+
+const PIECE: u64 = 1 << 20
+
+const PARTIAL: u16 = 206
+
+// how often a file is asked for again without a byte more of it
+const MOST_FAILS: u64 = 6
+const REST: std.time.Duration = std.time.seconds(2)
+
+/// Takes out the buckets that nobody needs any more, and what is left of those that never got ready.
+fn clear(folder: str, wanted: Vec<[u8; 32]>) needs { std.sys.Fs } fails { stellar.node.Problem } {
+  let kept = ["bucket-${std.enc.hex_32(hash)}.xdr" for hash in wanted]
+  try {
+    for entry in std.sys.Fs.list(folder)? {
+      let is_ours = entry.name.ends_with(".xdr") && (entry.name.starts_with("bucket-") || entry.name.starts_with("draft-"))
+      if is_ours && !kept.contains(entry.name) { std.sys.Fs.remove("$folder/${entry.name}")? }
+    }
+  } catch { why => fail stellar.node.Problem { text: "$folder: $why" } }
+}
+
+/// Makes the folder have these buckets and no others.
+fn fill(root: str, folder: str, wanted: Vec<[u8; 32]>) needs { http.Client, stellar.buckets.Store, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { stellar.node.Problem } {
+  clear(folder, wanted)?
+  let missing: Vec<[u8; 32]> = []
+  for hash in wanted {
+    if (stellar.buckets.Store.length(hash) catch { why => fail lost(why) }) is .None { missing.push(hash) }
+  }
+  for i in 0..missing.len() {
+    say("fetching bucket ${i + 1} of ${missing.len()}, ${std.enc.hex_32(missing[i])}")
+    fetch_bucket(root, missing[i])?
+  }
+}
+
+/// A file that is unpacked while it comes in, as the largest ones have more than memory holds.
+struct Inflow {
+  draft: u64
+  gzip: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+  hash: std.crypto.Sha256 = std.crypto.Sha256.new()
+  // bytes of the packed file so far
+  taken: u64 = 0
+}
+
+fn fetch_bucket(root: str, hash: [u8; 32]) needs { http.Client, stellar.buckets.Store, std.sys.Clock, std.sys.Stdio } fails { stellar.node.Problem } {
+  let name = "bucket-${std.enc.hex_32(hash)}.xdr.gz"
+  let path = stellar.node.path_of(name) ?? fail stellar.node.Problem { text: "$name has no place in the archive" }
+  let inflow = Inflow { draft: stellar.buckets.Store.begin() catch { why => fail lost(why) } }
+  let fails_left = MOST_FAILS
+  loop {
+    let before = inflow.taken
+    take(mut inflow, "$root/$path") catch {
+      why => {
+        if !why.passes { fail why }
+        if inflow.taken > before { fails_left = MOST_FAILS }
+        if fails_left == 0 { fail why }
+        fails_left -= 1
+        say("${why.text}. Goes on from byte ${inflow.taken}")
+        std.sys.Clock.sleep(REST)
+        continue
+      },
+    }
+    break
+  }
+  finish(mut inflow, name, hash)?
+}
+
+fn finish(mut inflow: Inflow, name: str, hash: [u8; 32]) needs { stellar.buckets.Store } fails { stellar.node.Problem } {
+  loop {
+    let out: Vec<u8> = []
+    let _ = inflow.gzip.finish_bounded(PIECE, mut out) catch { why => fail broken(name, why) }
+    put(mut inflow, out)?
+    if inflow.gzip.is_finished() { break }
+  }
+  if inflow.hash.finish() != hash { fail stellar.node.Problem { text: "$name holds something else" } }
+  stellar.buckets.Store.keep(inflow.draft, hash) catch { why => fail lost(why) }
+}
+
+fn broken(name: str, why: std.compress.gzip.Error) -> stellar.node.Problem { stellar.node.Problem { text: "$name cannot be unpacked: $why" } }
+
+fn lost(why: stellar.buckets.Lost) -> stellar.node.Problem { stellar.node.Problem { text: why.text.clone() } }
+
+fn put(mut inflow: Inflow, bytes: Vec<u8>) needs { stellar.buckets.Store } fails { stellar.node.Problem } {
+  if bytes.is_empty() { return }
+  inflow.hash.update(bytes)
+  stellar.buckets.Store.append(inflow.draft, bytes) catch { why => fail lost(why) }
+}
+
+fn cut(url: str, why: http.ClientError) -> stellar.node.Problem { stellar.node.Problem { text: "$url: ${why.describe()}", passes: true } }
+
+/// Takes what follows after the bytes that are here already.
+fn take(mut inflow: Inflow, url: str) needs { http.Client, stellar.buckets.Store } fails { stellar.node.Problem } {
+  let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming()).with_header("Range", "bytes=${inflow.taken}-") catch { _ => fail stellar.node.Problem { text: "$url cannot be asked for" } }
+  let answer = http.Client.open(request) catch { why => fail cut(url, why) }
+  let (status, _, body) = http.OpenedResponse.into_parts(move answer)
+  defer http.Client.close_body(move body) ?? ()
+  if status != PARTIAL { fail stellar.node.Problem { text: "$url: the archive answers with status $status", passes: true } }
+  loop {
+    let chunk = http.Client.read_body(mut body, PIECE) catch { why => fail cut(url, why) }
+    inflow.taken += chunk.data.len()
+    let out: Vec<u8> = []
+    let _ = inflow.gzip.push_bounded(chunk.data, 0, mut out) catch { why => fail broken(url, why) }
+    put(mut inflow, out)?
+    if chunk.done { return }
+  }
+}

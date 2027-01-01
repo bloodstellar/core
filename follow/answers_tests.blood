@@ -28,6 +28,9 @@ test "questions are answered from the state of the last ledger" {
     assert field(latest, ["result", "sequence"]).encode() == "63"
     assert field(latest, ["result", "id"]).as_str() == .Some(std.enc.hex_32(n.hash))
 
+    let named = answer(mut n, shelf, "{\"id\":1,\"method\":\"getNetwork\"}")
+    assert field(named, ["result", "passphrase"]).as_str() == .Some("Test SDF Future Network ; October 2022")
+
     let found = answer(mut n, shelf, "{\"id\":1,\"method\":\"getLedgerEntries\",\"params\":{\"keys\":[\"${root()?}\"]}}")
     let entry = field(found, ["result", "entries"]).at(0) ?? .Null
     let data = stellar.xdr.LedgerEntryData.decode(bytes_of((entry.get("xdr") ?? .Null).as_str() ?? "")?)?

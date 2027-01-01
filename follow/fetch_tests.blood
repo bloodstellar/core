@@ -1,0 +1,85 @@
+namespace follow
+
+const ROOT: str = "https://archive.test"
+const WORDS: str = "what every bucket of this test has in it, again and again. "
+
+struct Draft {
+  bytes: Vec<u8> = []
+  name: Option<[u8; 32]> = .None
+}
+
+/// Holds one bucket.
+layer OneBucket: stellar.buckets.Store {
+  let draft: std.sync.Shared<std.sync.Mutex<Draft>> = std.sync.Shared.new_mutex(Draft {})
+
+  fn length(bucket: [u8; 32]) -> Option<u64> fails { stellar.buckets.Lost } {
+    std.sync.Shared.with_mutex(draft, { mut d => if d.name == .Some(bucket) { .Some(d.bytes.len()) } else { .None } })
+  }
+  fn read(_bucket: [u8; 32], at: u64, length: u64) -> Vec<u8> fails { stellar.buckets.Lost } {
+    std.sync.Shared.with_mutex(draft, { mut d => d.bytes.view_of()[at..at + length].to_vec() })
+  }
+  fn room() -> u64 { 0 }
+  fn begin() -> u64 fails { stellar.buckets.Lost } { 0 }
+  fn append(_draft: u64, bytes: [u8]) fails { stellar.buckets.Lost } { std.sync.Shared.with_mutex(draft, { mut d => d.bytes.push_bytes(bytes) }) }
+  fn keep(_draft: u64, bucket: [u8; 32]) fails { stellar.buckets.Lost } { std.sync.Shared.with_mutex(draft, { mut d => d.name = .Some(bucket) }) }
+}
+
+fn plain() -> Vec<u8> {
+  let out: Vec<u8> = []
+  for _ in 0..50_000 { out.push_bytes(std.bytes.of_str(WORDS)) }
+  out
+}
+
+fn gzip(bytes: [u8]) -> Vec<u8> {
+  let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+  std.compress.deflate.deflate_into(bytes, mut out)
+  for word in [std.hash.crc32(bytes), bytes.len.to_u32()] {
+    for shift in [0u32, 8, 16, 24] { out.push((word >> shift & 0xff).to_u8()) }
+  }
+  out
+}
+
+fn place(hash: [u8; 32]) -> str { "$ROOT/${stellar.node.path_of("bucket-${std.enc.hex_32(hash)}.xdr.gz") ?? ""}" }
+
+test "a file goes on where the connection broke off" {
+  let bytes = plain()
+  let hash = std.crypto.sha256(bytes)
+  let packed = gzip(bytes)
+  let inflow = Inflow { draft: 0 }
+  let half = packed.len() / 2
+  provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(1000)), OneBucket } {
+    http.ClientStubCtrl.add_route(http.StubRoute { matcher: .Any, reply: .BodyErr { status: PARTIAL, prefix: packed.view_of()[0..half].to_vec(), kind: .BodyRead { detail: "gone" } } })
+    let why = try { take(mut inflow, place(hash))?; "" } catch { stellar.node.Problem { text, passes } => if passes { text } else { "" } }
+    assert why.contains("gone")
+    assert inflow.taken == half
+
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_bytes(.Get, .Any, PARTIAL, packed.view_of()[half..packed.len()].to_vec())
+    take(mut inflow, place(hash))?
+    let asked = http.ClientStubCtrl.requests()
+    assert asked[1].headers.get("Range") == .Some("bytes=$half-")
+    finish(mut inflow, "the file", hash)?
+    assert stellar.buckets.Store.length(hash)? == .Some(bytes.len())
+    assert stellar.buckets.Store.read(hash, 0, bytes.len())? == bytes
+  }
+}
+
+test "a file with something else in it is not kept" {
+  let hash = std.crypto.sha256("another file")
+  provide { http.Client.Stub(http.ClientStubConfig.empty()), OneBucket, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    http.ClientStubCtrl.on_bytes(.Get, .Any, PARTIAL, gzip(plain()))
+    let why = try { fetch_bucket(ROOT, hash)?; "" } catch { stellar.node.Problem { text, .. } => text }
+    assert why.contains("holds something else")
+    assert stellar.buckets.Store.length(hash)? == .None
+  }
+}
+
+test "an archive that never answers is given up" {
+  let hash = std.crypto.sha256("a file")
+  provide { http.Client.Stub(http.ClientStubConfig.empty()), OneBucket, std.sys.Clock.Test, std.sys.Stdio.Null } {
+    http.ClientStubCtrl.on_error(.Get, .Any, .Transport { detail: "nobody there" })
+    let why = try { fetch_bucket(ROOT, hash)?; "" } catch { stellar.node.Problem { text, .. } => text }
+    assert why.contains("nobody there")
+    assert http.ClientStubCtrl.requests().len() == MOST_FAILS + 1
+  }
+}

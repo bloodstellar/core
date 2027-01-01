@@ -66,6 +66,22 @@ pub fn Node.forget(mut n: Node) needs { stellar.apply.Contracts, stellar.buckets
   n.past = .Some(renew(mut n.ledger, n.buckets, older)?)
 }
 
+/// The buckets that the state is made of, and those that are about to take their place.
+pub fn Node.buckets_in_use(n: Node) -> Vec<[u8; 32]> {
+  let names: Vec<[u8; 32]> = []
+  add_names(n.buckets.live, mut names)
+  add_names(n.buckets.archive, mut names)
+  names
+}
+
+fn add_names(list: stellar.buckets.BucketList, mut names: Vec<[u8; 32]>) {
+  for level in list.levels {
+    names.push(level.curr.hash)
+    names.push(level.snap.hash)
+    if level.next is .Some(next) { names.push(next.hash) }
+  }
+}
+
 pub fn Node.sequence(n: Node) -> u32 { n.ledger.header.ledger_seq }
 
 /// Remembers a ledger until its turn comes.

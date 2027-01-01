@@ -105,6 +105,9 @@ pub fn Feed.beside(feed: Feed, network: Network) -> Feed needs { std.sys.Random 
 /// have them. Nodes keep about the last twelve.
 pub fn Feed.look_back(mut feed: Feed, since: u32) { feed.ear.since = since }
 
+/// Asks the peer of the moment at once for ledgers from `since` on that were missed.
+pub fn Feed.ask_again(mut feed: Feed, since: u32) { if feed.phase is .Joined { feed.ear.ask_again(since) } }
+
 /// The next piece of news, or `.None` if there is none within `wait` nanoseconds. It connects
 /// and reconnects by itself. Only looking up the name of a peer can take longer than `wait`.
 pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.os.Libc, std.sys.Dns, std.sys.Random } {

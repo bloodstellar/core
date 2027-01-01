@@ -77,6 +77,7 @@ fn look_up(mut n: stellar.node.Node, shelf: Shelf, method: str, params: std.json
       "getHealth" if is_late => fail Refused { code: NOT_READY, why: "the state is older than the network" },
       "getHealth" => "\"status\":\"healthy\",\"latestLedger\":$seq,\"latestLedgerCloseTime\":\"$time\",\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":1",
       "getLatestLedger" => "\"id\":\"${std.enc.hex_32(n.hash)}\",\"protocolVersion\":$version,\"sequence\":$seq,\"closeTime\":\"$time\"",
+      "getNetwork" => "\"passphrase\":${quoted(passphrase_of(n.network))},\"protocolVersion\":$version",
       // only here, for programs that show what happens; it is known from the ledgers closed since the start
       "getClosedLedger" => "\"ledger\":${shelf.find(number_in(params, "sequence")?) ?? fail senseless("this ledger is not kept here")},\"latestLedger\":$seq",
       "getLedgerEntries" => entries(mut n, params)?,
@@ -88,6 +89,13 @@ fn look_up(mut n: stellar.node.Node, shelf: Shelf, method: str, params: std.json
     stellar.node.Problem { text, .. } => fail senseless(text),
     _ => fail senseless("something has no wire form"),
   }
+}
+
+fn passphrase_of(id: [u8; 32]) -> str {
+  for network in [stellar.live.Network.Mainnet, .Testnet, .Futurenet] {
+    if network.id() == id { return network.passphrase() }
+  }
+  ""
 }
 
 // if several ledgers should have closed since

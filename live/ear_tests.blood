@@ -235,6 +235,27 @@ test "a set that does not come is asked for again, by and by not any more, and a
   assert closed(mut ear).is_empty()
 }
 
+test "a ledger that was given up can still be had" {
+  let set = set_of([])
+  let ear = listener()
+  agree(mut ear, 7, value(hash_of(set), .Basic), 5)
+  for i in 1u64..100 { ear.tick(i * ASK_AGAIN) }
+  ear.replies.clear()
+
+  ear.ask_again(7)
+  let .Some(.GetScpState(from)) = ear.replies.pop_front() else { assert false; return }
+  assert from == 7
+  ear.tick(200 * ASK_AGAIN)
+  let .Some(.GetTxSet(_)) = ear.replies.pop_front() else { assert false; return }
+  ear.hear(.GeneralizedTxSet(set.clone()), 500, 7)
+  assert closed(mut ear).len() == 1
+
+  // what was told already is not told twice
+  ear.ask_again(7)
+  ear.hear(.GeneralizedTxSet(set), 500, 7)
+  assert closed(mut ear).is_empty()
+}
+
 test "the first peer is asked for older ledgers only if they are wanted" {
   let ear = listener()
   ear.greet()

@@ -30,6 +30,7 @@ fn serve(mut feed: stellar.live.Feed, mut other: stellar.live.Feed, end: u64, po
         listen(mut feed, 0)
         listen(mut other, 0)
         try { Desk.tend()? } catch { why => { trouble = .Some(why) } }
+        ask_again(mut feed, mut other)
         if trouble is .Some(_) || std.perf.now_ns() >= end { .Stop } else { .Continue }
       })?
     } catch { _ => fail stellar.node.Problem { text: "cannot answer on port $port" } }

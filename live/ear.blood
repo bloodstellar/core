@@ -68,6 +68,8 @@ struct Slot {
   agreed: Option<Agreed>
   value: Option<stellar.xdr.StellarValue>
   done: bool
+  // if it is done only because its set never came
+  gave_up: bool = false
 }
 
 /// Makes news out of the messages of peers. It does no input or output itself: `replies` is
@@ -142,6 +144,19 @@ pub fn Ear.greet(mut ear: Ear) {
   }
 }
 
+/// Asks the peer once more for what it still has of the ledgers from `since` on.
+pub fn Ear.ask_again(mut ear: Ear, since: u32) {
+  ear.replies.push_back(.GetScpState(since))
+  for i in 0..ear.slots.len() {
+    if ear.slots[i].gave_up {
+      ear.slots[i].gave_up = false
+      ear.slots[i].done = false
+    }
+    if ear.slots[i].done { continue }
+    if ear.slots[i].agreed is .Some(agreed) { ear.slots[i].agreed = .Some(Agreed { asked: 0, tries: 0, ..agreed }) }
+  }
+}
+
 /// Takes in one message that came at `at`. `size` is how many bytes it has by itself.
 pub fn Ear.hear(mut ear: Ear, message: stellar.xdr.StellarMessage, size: u64, at: u64) {
   match message {
@@ -179,6 +194,7 @@ pub fn Ear.tick(mut ear: Ear, now: u64) {
     if agreed.tries > 0 && now < agreed.asked + ASK_AGAIN { continue }
     if agreed.tries == MOST_TRIES {
       ear.slots[i].done = true
+      ear.slots[i].gave_up = true
       continue
     }
     ear.replies.push_back(.GetTxSet(agreed.set))

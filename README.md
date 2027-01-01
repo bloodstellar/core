@@ -38,7 +38,7 @@ To write contracts, see [sdk](https://github.com/bloodstellar/sdk). Everything e
 | `stellar.node` | Follows a network: closes each new ledger by itself and checks it against the next one |
 | `stellar.archive` | Checks files of the history archive |
 
-And four programs: `rpc`, a server for the read side of Stellar's RPC, `follow`, which follows futurenet and closes its ledgers, `live`, which shows mainnet in a terminal as one of its nodes tells of it, without an RPC server, and `watch`, which listens to the votes of a live node.
+And four programs: `rpc`, a server for the read side of Stellar's RPC, `follow`, a node that [follows mainnet](#follow-mainnet), `live`, which shows mainnet in a terminal as one of its nodes tells of it, without an RPC server, and `watch`, which listens to the votes of a live node.
 
 To see mainnet, with `q` to leave:
 
@@ -46,6 +46,18 @@ To see mainnet, with `q` to leave:
 blood build view.main -o out/live --release --opt 2
 out/live
 ```
+
+## Follow mainnet
+
+`follow` closes every new ledger of mainnet on your computer, seconds after the validators have agreed on it, and checks that the network got the same hash. Programs can ask it for entries of the ledger and try calls, as they would ask an RPC server. It needs no database and no stellar-core. The first start downloads 4.7 GB. Have 40 GB of disk and 3 GB of memory free.
+
+```sh
+blood build follow.main -o out/follow --release --opt 2
+out/follow mainnet data/mainnet 8000
+curl -s localhost:8000 -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}'
+```
+
+It does not vote, cannot send transactions, and knows only the newest state. [A node that follows mainnet](https://github.com/bloodstellar/docs/blob/main/core/node.md) has the rest.
 
 ## Try it
 
@@ -82,6 +94,7 @@ Dep {
 | The host of protocol 30, on mainnet | 158,762 calls of 2,520 ledgers in protocol 30, spread over five weeks | the same, 21 of them but for rent. Another 29,865 cannot be judged, as what they read is not shown any more |
 | The hosts of protocol 20 to 29, on mainnet | 69,882 calls that could be judged. Only 17 of them are of version 20 and 45 of version 21, as few contracts ran then | the same |
 | The WebAssembly engine of the official host | 2,000,000 made-up files in `stellar.engine` | all the same |
+| Mainnet, live | 1,414 ledgers that `follow` closed as they came, in its first hours | all the same |
 | stellar-rpc 30.0.1 | Answers on 256 recent ledgers and eight older periods | the same bytes |
 
 [How it is checked](https://github.com/bloodstellar/docs/blob/main/core/verification.md) tells what each of these covers, what it does not, and how to repeat it. Measurements against Rust and Go are in [benchmarks](https://github.com/bloodstellar/docs/blob/main/core/benchmarks.md).
