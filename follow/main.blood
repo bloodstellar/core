@@ -100,8 +100,12 @@ fn follow(
 }
 
 fn make(folder: str) needs { std.sys.Fs } fails { stellar.node.Problem } {
+  let parts = folder.split("/")
   try {
-    if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir(folder)? }
+    for i in 1..parts.len() + 1 {
+      let part = std.text.join(parts[0..i].to_vec(), "/")
+      if !part.is_empty() && !std.sys.Fs.exists(part)? { std.sys.Fs.create_dir(part)? }
+    }
   } catch { why => fail stellar.node.Problem { text: "$folder: $why" } }
 }
 
