@@ -63,7 +63,8 @@ pub service Rehearsals {
 const MOST_TRIES: u64 = 1000
 
 /// Tries the one call of a transaction as if the next ledger had it, which would close at
-/// `close_time`. Of the resources in the transaction only the instructions count.
+/// `close_time`. Of the resources in the transaction only the instructions count. A partial ledger
+/// says in `lacks` what it has to know before it can go on, if it answers with a missing key.
 pub fn Ledger.rehearse(mut l: Ledger, tx: Tx, close_time: u64, consent: Consent) -> Attempt needs { Rehearsals } fails { Error } {
   let .Some(terms) = l.terms()? else { return .Broken("a contract before there were any") }
   let header = l.header.clone()
@@ -75,6 +76,7 @@ pub fn Ledger.rehearse(mut l: Ledger, tx: Tx, close_time: u64, consent: Consent)
     let attempt = Rehearsals.rehearse(terms, header, tx, scene, keys, consent)
     let .Missing(key) = attempt else { return attempt }
     try { l.reveal(terms, key, mut scene)? } catch { why => fail unreadable(why) }
+    if l.is_lacking() { return .Missing(key.clone()) }
     keys.push(key.clone())
   }
   .Broken("the call uses too much of the ledger")
@@ -92,6 +94,7 @@ fn as_when_done(held: stellar.xdr.LedgerEntry) -> stellar.xdr.LedgerEntry {
 // adds what is under a key, also if nobody pays for it any more
 fn Ledger.reveal(mut l: Ledger, terms: Terms, key: stellar.xdr.LedgerKey, mut scene: Scene) fails { stellar.xdr.Error } {
   let name = piece_name(key)?
+  if is_piece(key) && !l.pieces.knows(name) { l.wanted.insert(name, stellar.state.key_bytes(key)?) }
   if !is_piece(key) {
     let entry: Vec<u8> = []
     if l.read(key)? is .Some(held) { stellar.xdr.LedgerEntry.write(as_when_done(held), mut entry)? }

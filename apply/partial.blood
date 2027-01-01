@@ -54,6 +54,21 @@ pub fn Ledger.lacks(mut l: Ledger) -> Vec<stellar.xdr.LedgerKey> fails { Error }
   keys
 }
 
+/// If nobody has to bring anything for a key.
+pub fn Ledger.knows_all(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } { l.is_listed(key)? && (!is_piece(key) || l.archived.is_listed(piece_name(key)?)) }
+
+priv fn Ledger.is_listed(l: Ledger, key: stellar.xdr.LedgerKey) -> bool fails { stellar.xdr.Error } {
+  match key {
+    .Account(k) => l.accounts.is_listed(k.account_id),
+    .Trustline(k) => l.lines.is_listed(LineKey { owner: k.account_id, asset: k.asset }),
+    .Data(k) => l.data.is_listed(DataKey { owner: k.account_id, name: k.data_name.clone() }),
+    .ClaimableBalance(k) => l.claims.is_listed(claim_name(k.balance_id)),
+    .Ttl(k) => l.lives.is_listed(Name { hash: k.key_hash }),
+    .ContractData(_) | .ContractCode(_) => l.pieces.is_listed(piece_name(key)?),
+    .Offer(_) | .LiquidityPool(_) | .ConfigSetting(_) => true,
+  }
+}
+
 /// Learns what there is under a key, and for a piece of a contract also what the archive has. What
 /// the ledger knows already is newer, and stays.
 pub fn Ledger.supply(
@@ -64,15 +79,7 @@ pub fn Ledger.supply(
 ) fails { stellar.xdr.Error } {
   l.mark_partial(false)
   defer l.mark_partial(true)
-  let is_known = match key {
-    .Account(k) => l.accounts.is_listed(k.account_id),
-    .Trustline(k) => l.lines.is_listed(LineKey { owner: k.account_id, asset: k.asset }),
-    .Data(k) => l.data.is_listed(DataKey { owner: k.account_id, name: k.data_name.clone() }),
-    .ClaimableBalance(k) => l.claims.is_listed(claim_name(k.balance_id)),
-    .Ttl(k) => l.lives.is_listed(Name { hash: k.key_hash }),
-    .ContractData(_) | .ContractCode(_) => l.pieces.is_listed(piece_name(key)?),
-    .Offer(_) | .LiquidityPool(_) | .ConfigSetting(_) => true,
-  }
+  let is_known = l.is_listed(key)?
   if !is_known {
     match move entry {
       .Some(found) => l.put(found)?,

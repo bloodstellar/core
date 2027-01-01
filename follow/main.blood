@@ -37,17 +37,18 @@ pub fn main() needs { std.os.Libc, std.sys.Env } {
   let args = std.os.args()
   let is_mainnet = args.len() > 1 && args[0] == "mainnet"
   let at: u64 = if is_mainnet { 2 } else { 1 }
-  let seconds = if args.len() == at + 1 { std.text.parse_u64(args[at]) ?? 0 } else { std.u32.MAX.to_u64() }
-  provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, stellar.machine.Machine } {
-    if args.is_empty() || args.len() > at + 1 || !is_mainnet && args[0] != "futurenet" || seconds == 0 {
-      std.sys.Stdio.eprintln("usage:\n  follow futurenet [SECONDS]\n  follow mainnet FOLDER [SECONDS]")
+  let seconds = if args.len() > at { std.text.parse_u64(args[at]) ?? 0 } else { std.u32.MAX.to_u64() }
+  let port = if args.len() > at + 1 { std.text.parse_u64(args[at + 1]) ?? std.u64.MAX } else { 0 }
+  provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live, stellar.machine.Machine, stellar.machine.Trials } {
+    if args.is_empty() || args.len() > at + 2 || port > std.u16.MAX.to_u64() || !is_mainnet && args[0] != "futurenet" || seconds == 0 {
+      std.sys.Stdio.eprintln("usage:\n  follow futurenet [SECONDS [PORT]]\n  follow mainnet FOLDER [SECONDS [PORT]]")
       std.sys.Process.exit(2)
     }
     try {
       if is_mainnet {
-        provide { Web(MAINNET), stellar.node.Unpacked(args[1], ROOM) } { follow(.Mainnet, MAINNET, args[1], seconds)? }
+        provide { Web(MAINNET), stellar.node.Unpacked(args[1], ROOM) } { follow(.Mainnet, MAINNET, args[1], seconds, port.to_u16())? }
       } else {
-        provide { Web(FUTURENET), stellar.buckets.NoStore } { follow(.Futurenet, FUTURENET, "", seconds)? }
+        provide { Web(FUTURENET), stellar.buckets.NoStore } { follow(.Futurenet, FUTURENET, "", seconds, port.to_u16())? }
       }
     } catch {
       why => {
@@ -58,57 +59,43 @@ pub fn main() needs { std.os.Libc, std.sys.Env } {
   }
 }
 
-fn follow(network: stellar.live.Network, root: str, folder: str, seconds: u64) needs { http.Client, std.sys.Fs, stellar.node.Archive, stellar.apply.Contracts, stellar.buckets.Store, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
+fn follow(
+  network: stellar.live.Network,
+  root: str,
+  folder: str,
+  seconds: u64,
+  port: u16,
+) needs { http.Client, std.sys.Fs, stellar.node.Archive, stellar.apply.Contracts, stellar.apply.Rehearsals, stellar.buckets.Store, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { stellar.node.Problem } {
   // it listens first, so that what closes while the state comes in is not missed
   let feed = stellar.live.Feed.open(network, [])
   defer feed.close()
-  let began = std.perf.now_ns()
-  let newest = newest_checkpoint(root)?
-  say("fetching the state of ledger $newest")
-  let in_store = !folder.is_empty()
-  let node = if in_store {
-    tidy(folder, stellar.node.names_of(newest)?)?
-    stellar.node.Node.from_store(network.id(), newest)?
-  } else { stellar.node.Node.at(network.id(), newest)? }
-  let renewed = node.sequence()
-  say("has the state of ledger $newest after ${tenths(std.perf.now_ns() - began)} s")
-  let asked: u64 = 0
-  let confirmed: u32 = 0
-  while std.perf.now_ns() - began < seconds * SECOND {
-    if feed.next(PATIENCE) is .Some(news) {
-      match news {
-        .Joined(peer) => say("listens to ${peer.address}"),
-        .Lost(why) => say(why),
-        .Closed(ledger) => node.hear(stellar.node.Heard { sequence: ledger.sequence.to_u32(), value: ledger.value.clone(), set: ledger.set.clone() }),
-        _ => {},
+  let end = std.perf.now_ns() + seconds * SECOND
+  provide { Desk.Open(network.id(), newest_checkpoint(root)?, folder) } {
+    if port != 0 {
+      serve(mut feed, end, port)?
+    } else {
+      while std.perf.now_ns() < end {
+        listen(mut feed, PATIENCE)
+        Desk.tend()?
       }
     }
-    if node.is_behind() && (asked == 0 || std.perf.now_ns() - asked >= ASK_ARCHIVE) {
-      asked = std.perf.now_ns()
-      let count = node.catch_up() catch {
-        why => {
-          if !why.passes { fail why }
-          say(why.text)
-          0
-        },
-      }
-      if count > 0 { say("closed $count ledgers from the archive, up to ${node.sequence()}") }
+  }
+}
+
+// Gives the desk what there is to hear, and waits for the first of it.
+fn listen(mut feed: stellar.live.Feed, wait: u64) needs { Desk, std.os.Libc, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
+  let patience = wait
+  while feed.next(patience) is .Some(news) {
+    match news {
+      .Joined(peer) => say("listens to ${peer.address}"),
+      .Lost(why) => say(why),
+      .Closed(ledger) => {
+        Desk.hear(stellar.node.Heard { sequence: ledger.sequence.to_u32(), value: ledger.value.clone(), set: ledger.set.clone() })
+        return
+      },
+      _ => {},
     }
-    loop {
-      let start = std.perf.now_ns()
-      let .Some(closed) = node.advance()? else { break }
-      let took = std.perf.now_ns() - start
-      if node.confirmed > confirmed {
-        confirmed = node.confirmed
-        say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(node)} s after its time. The network has the same ledger $confirmed")
-      } else { say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us") }
-    }
-    if in_store && node.sequence() - renewed >= FORGETS && !node.is_behind() {
-      let start = std.perf.now_ns()
-      node.forget()?
-      renewed = node.sequence()
-      say("began anew with ledger $renewed in ${tenths(std.perf.now_ns() - start)} s")
-    }
+    patience = 0
   }
 }
 

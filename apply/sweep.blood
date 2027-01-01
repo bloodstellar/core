@@ -55,6 +55,7 @@ fn Ledger.sweep(
     search.at = next
     if next.bucket_list_level == start.bucket_list_level && next.is_curr_bucket == start.is_curr_bucket { break }
   }
+  if l.is_lacking() { fail .Broken("pieces that nobody pays for are missing") }
   let room = archival.max_entries_to_archive
   let end = search.at
   for left in search.found {
@@ -104,7 +105,11 @@ priv fn Search.go_through(
       if stale_piece(entry, version)? is .Some(form) {
         let name = Name { hash: std.crypto.sha256(form.value.key) }
         if !l.pieces.knows(name) || !l.archived.knows(name) { l.wanted.insert(name, form.value.key.clone()) }
-        if l.is_unpaid(name) && s.names.insert(name) { s.found.push(Left { name, form, then: s.at }) }
+        if l.is_unpaid(name) && s.names.insert(name) {
+          // a partial ledger asks for all of them together, as each try costs a whole ledger
+          let _ = l.pieces.row_of(name)
+          s.found.push(Left { name, form, then: s.at })
+        }
       }
       if size >= s.budget {
         s.budget = 0

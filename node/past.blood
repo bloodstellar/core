@@ -4,6 +4,9 @@ const DATA: i32 = 6
 // what a ledger holds in memory from the start: offers, pools, the code of contracts, settings
 const PINNED: [i32; 4] = [2, 5, 7, 8]
 
+// a ledger that still asks for more after so many tries will not end
+const MOST_TRIES: u32 = 200
+
 /// The state of a network after some ledger, for the most part in a store. It never changes:
 /// what happened since is in the ledger that gets its entries from here.
 pub struct Past {
@@ -97,7 +100,7 @@ pub fn Past.close(
 ) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
   let seq = ledger.header.ledger_seq + 1
   let keys = ledger.foresee(order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the transactions of ledger $seq: $why" } }
-  loop {
+  for _ in 0..MOST_TRIES {
     for key in keys {
       let (entry, archived) = p.find(key)?
       ledger.supply(key, entry, archived) catch { why => fail Problem { text: "an entry for ledger $seq: $why" } }
@@ -110,6 +113,7 @@ pub fn Past.close(
       },
     }
   }
+  fail Problem { text: "ledger $seq asks for more each time, at last for ${keys.len()} entries" }
 }
 
 // the newest form of each entry of a kind

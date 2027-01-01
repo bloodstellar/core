@@ -5,6 +5,7 @@ Package {
   deps: [
     Dep { name: "stellar.xdr" },
     Dep { name: "stellar.apply" },
+    Dep { name: "stellar.tx" },
     Dep { name: "stellar.archive" },
     Dep { name: "stellar.buckets" },
     Dep { name: "stellar.machine" },
