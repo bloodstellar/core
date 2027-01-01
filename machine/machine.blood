@@ -210,7 +210,8 @@ fn Job.run(
     h.invoke(shop, ask)?
   }
   let events = try { h.tell()? }
-  if scene.traced {
+  // the network reports nothing if there was not enough left to write down the events
+  if scene.traced && events is .Ok(_) {
     let spent = h.vs.b.pause()
     h.report_outside()
     if (try { h.all_reports(h.tell_all()?)? }) is .Ok(all) { seen = all }

@@ -12,9 +12,11 @@ layer Weary(instructions: u64, memory: u64): Contracts {
 }
 
 /// What account 1 is told about a call that may do a thousand instructions, and fails after so much
-/// work. `more` is how much memory it used beyond the limit.
-fn told_after(instructions: u64, more: u64) -> stellar.xdr.InvokeHostFunctionResult fails { Error } {
+/// work, and what was reported. `more` is how much memory it used beyond the limit.
+fn told_after(instructions: u64, more: u64) -> (stellar.xdr.InvokeHostFunctionResult, Vec<Vec<u8>>) fails { Error } {
   let t = Town.with_two(30)?
+  t.l.watched = true
+  t.l.traced = true
   let .Some(terms) = t.l.terms()? else { fail .Broken("no contracts here") }
   let memory = terms.settings.compute.tx_memory_limit.to_u64() + more
   let .Tx(e) = t.bare(1, 0, [(1, .InvokeHostFunction(stellar.xdr.InvokeHostFunctionOp { host_function: .UploadContractWasm([]), auth: [] }))])? else {
@@ -26,12 +28,26 @@ fn told_after(instructions: u64, more: u64) -> stellar.xdr.InvokeHostFunctionRes
   let call = read(signed(.Tx(stellar.xdr.TransactionV1Envelope { tx, signatures: [] }), [1])?)?
   let value = stellar.xdr.StellarValue { tx_set_hash: [0; 32], close_time: t.l.header.scp_value.close_time + 5, upgrades: [], ext: .Basic }
   let results = provide { Weary(instructions, memory), stellar.buckets.NoStore } { t.l.close(mut t.buckets, value, [call])? }
-  if results[0].result.result is .TxFailed(ops) && ops[0] is .OpInner(answer) && answer is .InvokeHostFunction(said) { return said }
+  if results[0].result.result is .TxFailed(ops) && ops[0] is .OpInner(answer) && answer is .InvokeHostFunction(said) { return (said, t.l.effects[0].seen.clone()) }
   fail .Broken("the call did not fail by itself")
 }
 
 test "a call that fails is over its limits only if it did more than it may" {
-  assert told_after(1_000, 0)? is .Trapped
-  assert told_after(1_001, 0)? is .ResourceLimitExceeded
-  assert told_after(1_000, 1)? is .ResourceLimitExceeded
+  assert told_after(1_000, 0)?.0 is .Trapped
+  assert told_after(1_001, 0)?.0 is .ResourceLimitExceeded
+  assert told_after(1_000, 1)?.0 is .ResourceLimitExceeded
+}
+
+test "what was too much is reported in the words of the official core" {
+  let (_, none) = told_after(1_000, 0)?
+  assert none.is_empty()
+  let (_, seen) = told_after(1_001, 0)?
+  assert seen.len() == 1
+  let report = stellar.xdr.DiagnosticEvent.decode(seen[0])?
+  assert !report.in_successful_contract_call && report.event.type_ == .Diagnostic
+  let .V0(body) = report.event.body
+  assert body.topics[1] is .SError(.Budget(.ExceededLimit))
+  let .Vec(.Some(said)) = body.data else { assert false; return }
+  assert said[0] is .String(text) && text == std.bytes.of_str("operation instructions exceeds amount specified")
+  assert said[1] is .U64(1_001) && said[2] is .U64(1_000)
 }
