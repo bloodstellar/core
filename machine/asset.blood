@@ -77,7 +77,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       return h.vs.make_amount(left)?
     },
     "approve" => {
-      if is_below_zero(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
       h.ask(shop, args[0])?
       h.keep_instance()?
       for _ in 0..2 { h.vs.b.pay(COPY, SHARED)? }
@@ -99,7 +99,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       return if h.is_authorized(args[0])? { TRUE } else { FALSE }
     },
     "transfer" => {
-      if is_below_zero(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
       let to = if type_of(args[1]) == MUXED_OBJECT { h.plain_address(args[1])? } else { args[1] }
       h.ask(shop, args[0])?
       h.keep_instance()?
@@ -109,7 +109,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say_transfer(args[0], to, id, amount)?
     },
     "transfer_from" => {
-      if is_below_zero(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
       h.ask(shop, args[0])?
       h.keep_instance()?
       h.spend_allowance(args[1], args[0], amount)?
@@ -133,7 +133,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say_amount("burn", .None, args[1], .None, amount)?
     },
     "clawback" => {
-      if is_below_zero(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
       h.vs.b.pay(COPY, SHARED)?
       h.check_clawback(args[0])?
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
@@ -152,7 +152,7 @@ fn Host.run_asset(mut h: Host, shop: Shop) -> u64 fails { Fault } {
       h.say(topics, args[1])?
     },
     "mint" => {
-      if is_below_zero(amount) { fail NEGATIVE }
+      if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
       if h.is_issuer(args[0])? { fail NOT_SUPPORTED }
       let admin = h.ask_admin(shop)?
       h.keep_instance()?
@@ -303,7 +303,7 @@ fn Host.is_issuer(mut h: Host, address: u64) -> bool fails { Fault } {
 }
 
 fn Host.check_burn(mut h: Host, from: u64, amount: stellar.xdr.Int128Parts) fails { Fault } {
-  if is_below_zero(amount) { fail NEGATIVE }
+  if is_below_zero(amount) { fail h.refuse(NEGATIVE, "negative amount is not allowed", [.Plain(.I128(amount))]) }
   if h.noted()? is .Native { fail NOT_SUPPORTED }
   if h.is_issuer(from)? { fail NOT_SUPPORTED }
 }

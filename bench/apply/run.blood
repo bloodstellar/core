@@ -15,6 +15,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Cont
     "replay" | "resume" | "part" => replay(args)?,
     "calls" | "wanted" | "codes" => calls(args)?,
     "against" => against(args)?,
+    "records" => records(args)?,
     "trades" => work_out(args)?,
     _ => fail usage(),
   }
@@ -22,7 +23,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, stellar.apply.Cont
 
 fn usage() -> Problem {
   let text = "usage:"
-  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "part DIR CHECKPOINT UNPACKED [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "trades FIRST COUNT SIZE"] {
+  for form in ["check FILE...", "replay DIR [LAST]", "resume DIR CHECKPOINT [LAST]", "part DIR CHECKPOINT UNPACKED [LAST]", "calls DIR CHECKPOINT [whole|FOLDER]", "wanted DIR CHECKPOINT", "codes DIR CHECKPOINT FOLDER", "against DIR CORE", "records OURS THEIRS", "trades FIRST COUNT SIZE"] {
     text.push("\n  apply-bench $form")
   }
   Problem { text }

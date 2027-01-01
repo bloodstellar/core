@@ -216,7 +216,8 @@ pub struct Effects {
   /// What a contract gave back and what it said, in their wire form.
   pub value: Option<Vec<u8>> = .None
   pub events: Vec<Vec<u8>> = []
-  /// What it reported on the way, if the ledger is `traced`.
+  /// What it reported on the way, if someone wants that too.
+  pub traced: bool = false
   pub seen: Vec<Vec<u8>> = []
   /// What a contract was charged for.
   pub charged: Option<stellar.xdr.SorobanTransactionMetaExtV1> = .None

@@ -54,12 +54,11 @@ struct Kept {
   record: Vec<u8> = []
 }
 
-fn Shelf.put(mut s: Shelf, closed: stellar.node.Closed) {
+fn Shelf.put(mut s: Shelf, closed: stellar.node.Closed) fails { stellar.node.Problem } {
   // after a gap it begins anew, so that the place of a ledger tells its number
   if s.first.to_u64() + s.texts.len() != closed.sequence.to_u64() { s = Shelf { first: closed.sequence } }
   let wire: Vec<u8> = []
-  // it has one, as it was hashed in it
-  stellar.xdr.LedgerHeaderHistoryEntry.write(closed.header, mut wire) catch { _ => {} }
+  stellar.xdr.LedgerHeaderHistoryEntry.write(closed.header, mut wire) catch { _ => fail stellar.node.Problem { text: "the header of ledger ${closed.sequence} has no wire form" } }
   s.texts.push(std.json.encode(told(closed)))
   s.kept.push(Kept { hash: std.enc.hex_32(closed.header.hash), time: closed.header.header.scp_value.close_time, header: wire, record: closed.record.clone() ?? [] })
   if s.texts.len() <= MOST_TOLD { return }

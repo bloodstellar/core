@@ -87,7 +87,7 @@ priv fn Ledger.close_once(
   l.load_frozen()?
   let terms = if order.any({ tx => tx.runs_contract() }) { l.terms()? } else { Option<Terms>.None }
   let whole = l.enter()
-  let effects = [Effects { wanted: l.watched } for _ in order]
+  let effects = [Effects { wanted: l.watched, traced: l.watched && l.traced } for _ in order]
   let fees: Vec<i64> = []
   for i in 0..order.len() {
     let level = l.enter()

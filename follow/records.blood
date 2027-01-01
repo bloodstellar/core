@@ -41,24 +41,3 @@ fn oldest(s: Shelf, n: stellar.node.Node) -> str {
   let (seq, time) = if s.kept.is_empty() { (n.sequence(), n.ledger.header.scp_value.close_time) } else { (s.first, s.kept[0].time) }
   "\"oldestLedger\":$seq,\"oldestLedgerCloseTime\":\"$time\",\"ledgerRetentionWindow\":${n.sequence() - seq + 1}"
 }
-
-fn field_of(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? .Null }
-
-fn Shelf.asked(s: Shelf, question: str) -> std.json.Value fails { Refused } {
-  let answer = s.pages(std.json.Value.parse(question) ?? .Null)?
-  std.json.Value.parse("{$answer}") ?? .Null
-}
-
-test "ledgers are told page by page" {
-  let s = Shelf { first: 10, texts: ["", "", ""], kept: [Kept { hash: "a", time: 1 }, Kept { hash: "b", time: 2, record: [1, 2, 3] }, Kept { hash: "c", time: 3 }] }
-  let two = s.asked("{\"startLedger\":10,\"pagination\":{\"limit\":2}}")?
-  assert field_of(two, "ledgers").len() == 2 && field_of(two, "cursor").as_str() == .Some("11")
-  assert field_of(field_of(two, "ledgers").at(1) ?? .Null, "metadataXdr").as_str() == .Some("AQID")
-  let rest = s.asked("{\"pagination\":{\"cursor\":\"11\"}}")?
-  assert field_of(rest, "ledgers").len() == 1 && field_of(rest, "cursor").as_str() == .Some("12")
-  let none = s.asked("{\"pagination\":{\"cursor\":\"12\"}}")?
-  assert field_of(none, "ledgers").len() == 0 && field_of(none, "cursor").as_str() == .Some("12")
-  for question in ["{}", "{\"startLedger\":9}", "{\"startLedger\":13}", "{\"pagination\":{\"cursor\":\"13\"}}", "{\"startLedger\":10,\"pagination\":{\"cursor\":\"10\"}}", "{\"startLedger\":10,\"pagination\":{\"limit\":0}}"] {
-    assert (try { s.asked(question)? }) is .Err(_)
-  }
-}

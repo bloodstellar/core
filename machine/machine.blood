@@ -212,6 +212,7 @@ fn Job.run(
   let events = try { h.tell()? }
   if scene.traced {
     let spent = h.vs.b.pause()
+    h.report_outside()
     if (try { h.all_reports(h.tell_all()?)? }) is .Ok(all) { seen = all }
     h.vs.b.go_on(spent)
   }

@@ -89,14 +89,14 @@ fn Follower.tend(mut f: Follower) needs { stellar.node.Archive, stellar.apply.Co
         []
       },
     }
-    for one in closed { f.shelf.put(one) }
+    for one in closed { f.shelf.put(one)? }
     if !closed.is_empty() { say("closed ${closed.len()} ledgers from the archive, up to ${f.node.sequence()}") }
   }
   loop {
     let start = std.perf.now_ns()
     let .Some(closed) = f.node.advance()? else { break }
     let took = std.perf.now_ns() - start
-    f.shelf.put(closed)
+    f.shelf.put(closed)?
     if f.node.confirmed > f.confirmed {
       f.confirmed = f.node.confirmed
       say("${closed.sequence}  ${closed.results.len()} transactions in ${took / 1000} us, ${age(f.node)} s after its time. The network has the same ledger ${f.confirmed}")

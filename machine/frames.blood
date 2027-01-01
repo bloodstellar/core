@@ -43,6 +43,7 @@ fn Host.enter_frame(mut h: Host, move frame: Frame) -> Mark fails { Fault } {
 /// Ends a call. What it has done stays only if it went well.
 fn Host.leave_frame(mut h: Host, shop: Shop, mark: Mark, end: Result<u64, Fault>) -> u64 fails { Fault } {
   let result = try { h.keep_work(end?)? }
+  if h.reports.is_some() { h.report_outside() }
   let caller = (try h.callers.pop()).ok() ?? Frame {}
   let frame = std.mem.replace(mut h.frame, move caller)
   if h.callers.is_empty() && h.auth.noted.is_some() {
@@ -153,10 +154,12 @@ fn Host.on_call(mut h: Host, shop: Shop, import: Import, a: [u64]) -> u64 fails 
   let args = h.vs.copy_list(a[2])?
   let contract = h.contract_of(a[0])?
   let name = a[1]
-  if import == .Call { return h.call_contract(shop, contract, name, move args, .Plain)? }
   let depth = h.vs.b.depth
   h.call_contract(shop, contract, name, move args, .Plain) catch {
     fault => {
+      let .Of(error) = fault
+      h.report_error(error, if import == .Call { "contract call failed" } else { "contract try_call failed" }, [.Value(name), .Value(a[2])])
+      if import == .Call { fail fault }
       h.vs.b.depth = depth
       if !can_go_on(fault) { fail fault }
       match fault {
