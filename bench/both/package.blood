@@ -1,6 +1,6 @@
 Package {
   name: "both"
-  version: "0.4.0"
+  version: "0.5.0"
   entry: "both.main"
   deps: [
     Dep { name: "stellar.xdr" },
