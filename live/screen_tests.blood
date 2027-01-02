@@ -245,7 +245,7 @@ layer SmallWindow: std.sys.Tty {
 
 test "a terminal gets a screen of its own, and gets its old one back" {
   let env = std.sys.EnvMap.from([("TERM", "xterm-256color")])?
-  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Fixed(move env), std.os.Libc } {
+  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.Poll.Live } {
     std.sys.Stdio.Capture.set_tty(true)
     let stage = Stage.open("mainnet", true)?
     stage.hear(.Closed(ledger(50, [1, 2], 2 * A_SECOND)))
@@ -266,7 +266,7 @@ test "a terminal gets a screen of its own, and gets its old one back" {
 }
 
 test "lines instead of pictures when nobody is at a terminal" {
-  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Empty, std.os.Libc } {
+  provide { std.sys.Stdio.Capture, SmallWindow, std.sys.Signals.Test, std.sys.Env.Empty, std.sys.SystemFs, std.sys.Poll.Live } {
     let stage = Stage.open("mainnet", true)?
     stage.hear(.Lost("full\x1b[31m"))
     stage.hear(.Waiting(tale(1, A_SECOND)))

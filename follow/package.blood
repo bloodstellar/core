@@ -10,9 +10,8 @@ Package {
     Dep { name: "stellar.buckets" },
     Dep { name: "stellar.machine" },
     Dep { name: "stellar.node", caps: [.Fs] },
-    Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] },
+    Dep { name: "stellar.live", caps: [.Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty] },
     Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     Dep { name: "tls", source: .Blood, caps: [.Fs] },
   ]
-  ffi: Ffi {}
 }

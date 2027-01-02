@@ -25,6 +25,8 @@ const ROUND_AFTER: u64 = 60 * SECOND
 
 const CHUNK: u64 = 65_536
 
+const PEER: std.sys.Token = std.sys.Token { raw: 0 }
+
 // the union, the counter and the code around each message
 const WRAPPING: u64 = 44
 
@@ -50,14 +52,17 @@ pub linear struct Feed {
   // when the phase is over: the next try, or the end of patience
   until: u64
   fd: Option<std.os.Fd>
+  poller: std.sys.Poller
+  // if the poller also tells when the peer can be written
+  writes: bool
   session: Option<stellar.overlay.Session>
   secret: [u8; 32]
   nonce: [u8; 32]
   about: Peer
-  input: Vec<u8>
+  input: std.bytes.Bytes
   at: u64
   read_at: u64
-  output: Vec<u8>
+  output: std.bytes.Bytes
   moved_on: u64
   newest: u64
   ear: Ear
@@ -65,7 +70,7 @@ pub linear struct Feed {
 
 /// A feed that has yet to connect. `peers` are hosts with their ports, such as
 /// `node.example.com:11625`; without any it takes public ones.
-pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys.Random } {
+pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
   let own = if peers.is_empty() { public_peers(network) } else { peers }
   // not everybody should come to the first of the list
   let chance = random()
@@ -80,14 +85,16 @@ pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys
     phase: .Away,
     until: 0,
     fd: .None,
+    poller: std.sys.Poll.open()?,
+    writes: false,
     session: .None,
     secret: [0; 32],
     nonce: [0; 32],
     about: Peer { address: "", version: "", node: "" },
-    input: [],
+    input: std.bytes.Bytes.new(),
     at: 0,
     read_at: 0,
-    output: [],
+    output: std.bytes.Bytes.new(),
     moved_on: 0,
     newest: 0,
     ear: Ear.new(network.id(), trusted(network), std.crypto.SipKey.from_bytes(key)),
@@ -95,8 +102,8 @@ pub fn Feed.open(network: Network, move peers: Vec<str>) -> Feed needs { std.sys
 }
 
 /// A second feed of the same network, which begins with another peer if there is one.
-pub fn Feed.beside(feed: Feed, network: Network) -> Feed needs { std.sys.Random } {
-  let other = Feed.open(network, feed.peers.clone())
+pub fn Feed.beside(feed: Feed, network: Network) -> Feed needs { std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+  let other = Feed.open(network, feed.peers.clone())?
   other.turn = feed.turn + feed.peers.len() / 2
   other
 }
@@ -110,7 +117,7 @@ pub fn Feed.ask_again(mut feed: Feed, since: u32) { if feed.phase is .Joined { f
 
 /// The next piece of news, or `.None` if there is none within `wait` nanoseconds. It connects
 /// and reconnects by itself. Only looking up the name of a peer can take longer than `wait`.
-pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.os.Libc, std.sys.Dns, std.sys.Random } {
+pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random } {
   let deadline = std.perf.now_ns().saturating_add(wait)
   loop {
     if feed.ear.news.pop_front() is .Some(news) { return .Some(news) }
@@ -122,30 +129,33 @@ pub fn Feed.next(mut feed: Feed, wait: u64) -> Option<News> needs { std.os.Libc,
   }
 }
 
-pub fn Feed.close(move feed: Feed) needs { std.os.Libc } {
-  let Feed { fd, .. } = feed
+pub fn Feed.close(move feed: Feed) needs { std.sys.Net, std.sys.Poll } {
+  let Feed { fd, poller, .. } = feed
+  std.sys.Poll.close(mut poller) ?? ()
   hang_up(move fd)
 }
 
-fn hang_up(move fd: Option<std.os.Fd>) needs { std.os.Libc } {
+fn hang_up(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
   match move fd {
-    .Some(open) => std.os.close_quiet(move open),
+    .Some(open) => std.sys.Net.close_quiet(move open),
     .None => {},
   }
 }
 
 // Waits until the peer can be read or written, or until `until`.
-fn Feed.rest(feed: Feed, now: u64, until: u64) needs { std.os.Libc } {
+fn Feed.rest(mut feed: Feed, now: u64, until: u64) needs { std.sys.Poll } {
   // the retries of the ear come due without a sound from the peer
   let most = std.num.min(until.saturating_sub(now), SECOND)
-  let time = ((most + 999_999) / 1_000_000).to_i32()
-  let events = if feed.phase is .Reaching || !feed.output.is_empty() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
-  let raw = if std.os.borrow_fd_opt(feed.fd) is .Some(fd) { fd.raw_fd() } else { -1 }
-  let _ = std.os.term_poll(raw, events, time)
+  let writes = feed.phase is .Reaching || !feed.output.is_empty()
+  if writes != feed.writes && std.os.borrow_fd_opt(feed.fd) is .Some(fd) {
+    std.sys.Poll.modify_fd(mut feed.poller, fd, PEER, interest(writes)) ?? ()
+    feed.writes = writes
+  }
+  let _ = feed.is_ready(most)
 }
 
 // Does what can be done without waiting, and tells whether there may be more to do at once.
-fn Feed.step(mut feed: Feed, now: u64) -> bool needs { std.os.Libc, std.sys.Dns, std.sys.Random } {
+fn Feed.step(mut feed: Feed, now: u64) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random } {
   match feed.phase {
     .Away => {
       if now < feed.until { return false }
@@ -157,7 +167,7 @@ fn Feed.step(mut feed: Feed, now: u64) -> bool needs { std.os.Libc, std.sys.Dns,
         feed.lose("does not answer", now)
         return true
       }
-      if !feed.is_ready(std.os.POLLOUT) { return false }
+      if !feed.is_ready(0) { return false }
       feed.greet(now)
       true
     },
@@ -179,12 +189,17 @@ fn Feed.step(mut feed: Feed, now: u64) -> bool needs { std.os.Libc, std.sys.Dns,
   }
 }
 
-fn Feed.is_ready(feed: Feed, events: i16) -> bool needs { std.os.Libc } {
-  let .Some(fd) = std.os.borrow_fd_opt(feed.fd) else { return false }
-  std.os.term_poll(fd.raw_fd(), events, 0) > 0
+fn Feed.is_ready(mut feed: Feed, wait: u64) -> bool needs { std.sys.Poll } {
+  let events: Vec<std.sys.PollEvent> = []
+  (std.sys.Poll.wait(mut feed.poller, mut events, .Some(wait)) ?? 0) > 0
 }
 
-fn Feed.reach(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Dns } {
+fn interest(writes: bool) -> std.sys.Interest {
+  let reads = std.sys.Interest.of(.Readable)
+  if writes { reads.with(.Writable) } else { reads }
+}
+
+fn Feed.reach(mut feed: Feed, now: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll } {
   if feed.peers.is_empty() {
     feed.until = std.u64.MAX
     return
@@ -196,9 +211,9 @@ fn Feed.reach(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Dns } {
     feed.lose("has no address", now)
     return
   }
-  let started = std.os.tcp_connect_start(place) catch {
+  let started = std.sys.Net.connect_start(place) catch {
     e => {
-      feed.lose("cannot be reached (${e.name()})", now)
+      feed.lose("cannot be reached (${e.kind.message()})", now)
       return
     },
   }
@@ -206,6 +221,15 @@ fn Feed.reach(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Dns } {
     .Connected { fd } | .InProgress { fd } => {
       hang_up(std.mem.replace(mut feed.fd, .Some(move fd)))
     },
+  }
+  if std.os.borrow_fd_opt(feed.fd) is .Some(fd) {
+    feed.writes = true
+    std.sys.Poll.register_fd(mut feed.poller, fd, PEER, interest(true)) catch {
+      e => {
+        feed.lose("cannot be reached (${e.kind.message()})", now)
+        return
+      },
+    }
   }
   feed.phase = .Reaching
   feed.until = now + REACH_WITHIN
@@ -222,11 +246,11 @@ fn look_up(address: str) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
   (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok()
 }
 
-fn Feed.greet(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Random } {
+fn Feed.greet(mut feed: Feed, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
   let .Some(fd) = feed.fd else { return }
-  std.os.tcp_connect_finish(fd) catch {
+  std.sys.Net.connect_finish(fd) catch {
     e => {
-      feed.lose("cannot be reached (${e.name()})", now)
+      feed.lose("cannot be reached (${e.kind.message()})", now)
       return
     },
   }
@@ -252,12 +276,12 @@ fn Feed.greet(mut feed: Feed, now: u64) needs { std.os.Libc, std.sys.Random } {
     nonce: feed.nonce,
   })
   let zero = stellar.xdr.HmacSha256Mac { mac: [0; 32] }
-  stellar.overlay.frame(.V0(stellar.xdr.AuthenticatedMessageV0 { sequence: 0, message: hello, mac: zero }), mut feed.output) ?? ()
+  feed.say(.V0(stellar.xdr.AuthenticatedMessageV0 { sequence: 0, message: hello, mac: zero }))
   feed.flush(now)
 }
 
 // Takes in one message, or reads more bytes if none is whole yet.
-fn Feed.read(mut feed: Feed, now: u64) -> bool needs { std.os.Libc } {
+fn Feed.read(mut feed: Feed, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
   let from = feed.at
   let end = from
   let framed = stellar.overlay.read_framed(feed.input, mut end, feed.session is .Some(_)) catch {
@@ -271,13 +295,13 @@ fn Feed.read(mut feed: Feed, now: u64) -> bool needs { std.os.Libc } {
     feed.take(wrapped, end - from - 4 - WRAPPING, now)
     return true
   }
-  feed.input.drop_front(feed.at)
+  feed.input.consume(feed.at)
   feed.at = 0
   let .Some(fd) = feed.fd else { return false }
-  let got = feed.input.read_from_fd(fd, CHUNK) catch {
+  let got = std.sys.Net.recv_upto(fd, mut feed.input, CHUNK) catch {
     e => {
-      if e.code == std.os.EAGAIN { return false }
-      feed.lose("broke off (${e.name()})", now)
+      if e.kind is .WouldBlock { return false }
+      feed.lose("broke off (${e.kind.message()})", now)
       return true
     },
   }
@@ -290,7 +314,7 @@ fn Feed.read(mut feed: Feed, now: u64) -> bool needs { std.os.Libc } {
   true
 }
 
-fn Feed.take(mut feed: Feed, move wrapped: stellar.xdr.AuthenticatedMessage, size: u64, now: u64) needs { std.os.Libc } {
+fn Feed.take(mut feed: Feed, move wrapped: stellar.xdr.AuthenticatedMessage, size: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
   let .Some(session) = std.mem.replace(mut feed.session, .None) else {
     let .V0(body) = wrapped
     match body.message {
@@ -330,7 +354,7 @@ fn Feed.take(mut feed: Feed, move wrapped: stellar.xdr.AuthenticatedMessage, siz
   }
 }
 
-fn Feed.meet(mut feed: Feed, hello: stellar.xdr.Hello, now: u64) needs { std.os.Libc } {
+fn Feed.meet(mut feed: Feed, hello: stellar.xdr.Hello, now: u64) needs { std.sys.Net, std.sys.Poll } {
   if hello.network_id != feed.network {
     feed.lose("is of another network", now)
     return
@@ -355,13 +379,19 @@ fn Feed.meet(mut feed: Feed, hello: stellar.xdr.Hello, now: u64) needs { std.os.
   feed.ear.replies.push_front(.Auth(stellar.xdr.Auth { flags: FLOW_CONTROL_BYTES }))
 }
 
-fn Feed.answer(mut feed: Feed, now: u64) needs { std.os.Libc } {
+fn Feed.answer(mut feed: Feed, now: u64) needs { std.sys.Net, std.sys.Poll } {
   if feed.session is .None { return }
   while feed.ear.replies.pop_front() is .Some(message) {
     let sealed = feed.seal(message) ?? return
-    stellar.overlay.frame(sealed, mut feed.output) ?? ()
+    feed.say(sealed)
   }
   feed.flush(now)
+}
+
+fn Feed.say(mut feed: Feed, message: stellar.xdr.AuthenticatedMessage) {
+  let framed: Vec<u8> = []
+  stellar.overlay.frame(message, mut framed) ?? ()
+  feed.output.push_bytes(framed)
 }
 
 fn Feed.seal(mut feed: Feed, move message: stellar.xdr.StellarMessage) -> Option<stellar.xdr.AuthenticatedMessage> {
@@ -371,20 +401,21 @@ fn Feed.seal(mut feed: Feed, move message: stellar.xdr.StellarMessage) -> Option
   sealed
 }
 
-fn Feed.flush(mut feed: Feed, now: u64) needs { std.os.Libc } {
+fn Feed.flush(mut feed: Feed, now: u64) needs { std.sys.Net, std.sys.Poll } {
   while !feed.output.is_empty() {
     let .Some(fd) = feed.fd else { return }
-    let sent = std.os.send(fd, feed.output) catch {
+    let sent = std.sys.Net.send_from(fd, feed.output, 0) catch {
       e => {
-        if e.code != std.os.EAGAIN || feed.output.len() > MOST_UNSENT { feed.lose("broke off (${e.name()})", now) }
+        if !(e.kind is .WouldBlock) || feed.output.len() > MOST_UNSENT { feed.lose("broke off (${e.kind.message()})", now) }
         return
       },
     }
-    feed.output.drop_front(sent)
+    feed.output.consume(sent)
   }
 }
 
-fn Feed.lose(mut feed: Feed, why: str, now: u64) needs { std.os.Libc } {
+fn Feed.lose(mut feed: Feed, why: str, now: u64) needs { std.sys.Net, std.sys.Poll } {
+  if std.os.borrow_fd_opt(feed.fd) is .Some(fd) { std.sys.Poll.deregister_fd(mut feed.poller, fd) ?? () }
   hang_up(std.mem.replace(mut feed.fd, .None))
   feed.session = .None
   feed.output.clear()
