@@ -1,7 +1,8 @@
 namespace stellar.live
 
-const STDIN: i32 = 0
 const STDOUT: i32 = 1
+
+const KEYS: std.sys.Token = std.sys.Token { raw: 0 }
 
 const BETWEEN_PICTURES: u64 = 50_000_000
 
@@ -15,6 +16,9 @@ pub linear struct Stage {
   priv painter: Painter
   priv signals: std.sys.SignalWatcher
   priv moving: bool
+  priv keyboard: Option<std.os.Fd>
+  priv screen: Option<std.os.Fd>
+  priv poller: std.sys.Poller
   /// How the terminal took keys before.
   priv keys: Option<std.sys.TtyMode>
   priv painted: u64
@@ -22,24 +26,27 @@ pub linear struct Stage {
 }
 
 /// `made_up` marks all that is shown as not from the real network.
-pub fn Stage.open(network: str, made_up: bool) -> Stage needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+pub fn Stage.open(network: str, made_up: bool) -> Stage needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Env, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
   let term = std.sys.Env.var("TERM") ?? "dumb"
   let moving = std.sys.Stdio.is_tty(STDOUT) && term != "dumb"
   let plain = (std.sys.Env.var("NO_COLOR") ?? "") != ""
   let many = term.contains("256") || (std.sys.Env.var("COLORTERM") ?? "") != ""
+  let poller = std.sys.Poll.open()?
   let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
   let stage = Stage {
     sight: Sight.new(network, made_up),
     painter: Painter.new(if many && !plain { .Many } else { .None }),
     signals: move signals,
     moving,
+    keyboard: if moving { stream("/dev/stdin", .Read) } else { .None },
+    screen: if moving { stream("/dev/stdout", .WriteOnly) } else { .None },
+    poller,
     keys: .None,
     painted: 0,
     unsaid: [],
   }
   if moving {
-    // without it, keys that are pressed would show up in the picture
-    stage.keys = keys_off()
+    stage.take_keys()
     try { std.sys.Stdio.write_out(Painter.enter())? } catch {
       e => {
         stage.close()
@@ -66,9 +73,9 @@ pub fn Stage.hear(mut s: Stage, news: News) {
 
 /// Shows what is new, if it is time for that. Call it at least every 50 ms. It returns false
 /// when the reader wants to leave.
-pub fn Stage.turn(mut s: Stage, now: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
+pub fn Stage.turn(mut s: Stage, now: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
   if std.sys.Signals.try_recv(s.signals)? is .Some(_) { return false }
-  if s.keys is .Some(_) && wants_to_leave() { return false }
+  if s.keys is .Some(_) && s.wants_to_leave() { return false }
   if !s.moving {
     for line in s.unsaid { std.sys.Stdio.write_out("$line\n")? }
     s.unsaid.clear()
@@ -76,50 +83,58 @@ pub fn Stage.turn(mut s: Stage, now: u64) -> bool needs { std.sys.Stdio, std.sys
   }
   if s.painted != 0 && now < s.painted + BETWEEN_PICTURES { return true }
   s.painted = now
-  let (width, height) = window()
+  let (width, height) = s.window()
   let change = s.painter.paint(s.sight.frame(width, height, now))
   if !change.is_empty() { std.sys.Stdio.write_out(change)? }
   true
 }
 
 /// Puts the terminal back. What fails here is ignored, as the terminal may be gone.
-pub fn Stage.close(move s: Stage) needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
-  let Stage { signals, moving, keys, .. } = move s
+pub fn Stage.close(move s: Stage) needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Fs, std.sys.Poll } {
+  let Stage { signals, moving, keys, keyboard, screen, poller, .. } = move s
   if moving { std.sys.Stdio.write_out(Painter.leave()) ?? () }
-  if keys is .Some(mode) {
-    let fd = std.os.from_raw(STDIN)
-    std.sys.Tty.restore(fd, mode) ?? ()
-    let _ = std.os.into_raw(move fd)
-  }
+  if keys is .Some(mode) && keyboard is .Some(fd) { std.sys.Tty.restore(fd, mode) ?? () }
+  std.sys.Poll.close(mut poller) ?? ()
+  give_back(move keyboard)
+  give_back(move screen)
   std.sys.Signals.close(move signals) ?? ()
 }
 
-fn keys_off() -> Option<std.sys.TtyMode> needs { std.sys.Tty, std.os.Libc } {
-  let fd = std.os.from_raw(STDIN)
-  let mode = (try std.sys.Tty.raw_mode(fd)).ok()
-  let _ = std.os.into_raw(move fd)
-  mode
+// A handle of its own for one of the standard streams.
+fn stream(path: str, how: std.sys.OpenHow) -> Option<std.os.Fd> needs { std.sys.Fs } {
+  (try std.sys.Fs.open(path, how)).ok()
 }
 
-fn window() -> (u64, u64) needs { std.sys.Tty, std.os.Libc } {
-  let fd = std.os.from_raw(STDOUT)
-  let size = (try std.sys.Tty.winsize(fd)).ok()
-  let _ = std.os.into_raw(move fd)
-  match size {
+fn give_back(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+  match move fd {
+    .Some(open) => std.sys.Fs.close_quiet(move open),
+    .None => {},
+  }
+}
+
+fn Stage.window(s: Stage) -> (u64, u64) needs { std.sys.Tty } {
+  let .Some(screen) = s.screen else { return (80, 24) }
+  match (try std.sys.Tty.winsize(screen)).ok() {
     .Some(found) if found.cols > 0 && found.rows > 0 => (found.cols.to_u64(), found.rows.to_u64()),
     _ => (80, 24),
   }
 }
 
+/// Without it, keys that are pressed would show up in the picture.
+fn Stage.take_keys(mut s: Stage) needs { std.sys.Poll, std.sys.Tty } {
+  let .Some(keyboard) = s.keyboard else { return }
+  let mode = std.sys.Tty.raw_mode(keyboard) ?? return
+  s.keys = .Some(mode)
+  std.sys.Poll.register_fd(mut s.poller, keyboard.borrow(), KEYS, std.sys.Interest.of(.Readable)) ?? ()
+}
+
 /// Reads the keys that were pressed. In this mode Ctrl-C is a key as well.
-fn wants_to_leave() -> bool needs { std.os.Libc } {
-  let ready = std.os.poll_batch(STDIN, std.os.POLLIN)
-  let count = std.os.Libc.poll(mut ready, std.ffi.CNfds.from_u64(1), 0) ?? 0
-  if count <= 0 || ready.items[0].revents & std.os.POLLIN == 0 { return false }
-  let fd = std.os.from_raw(STDIN)
-  let bytes: [u8; 64] = [0; 64]
-  let got = fd.read(mut bytes) ?? 0
-  let _ = std.os.into_raw(move fd)
-  for i in 0..got { if bytes[i] == CTRL_C || bytes[i] == CTRL_D || bytes[i] == 'q' { return true } }
+fn Stage.wants_to_leave(mut s: Stage) -> bool needs { std.sys.Fs, std.sys.Poll } {
+  let events: Vec<std.sys.PollEvent> = []
+  if (std.sys.Poll.wait(mut s.poller, mut events, .Some(0)) ?? 0) == 0 { return false }
+  let .Some(keyboard) = s.keyboard else { return false }
+  let pressed = std.bytes.Bytes.new()
+  let _ = std.sys.Fs.read_some(keyboard, mut pressed) ?? 0
+  for key in pressed.view_of() { if key == CTRL_C || key == CTRL_D || key == 'q' { return true } }
   false
 }

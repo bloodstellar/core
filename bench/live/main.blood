@@ -6,7 +6,7 @@ const USAGE: str = "usage:
 
 struct Problem { text: str }
 
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
   let args = std.os.args()
   try {
     if args.len() > 0 && args[0] == "still" {
@@ -32,7 +32,7 @@ fn number(args: Vec<str>, i: u64, otherwise: u64) -> u64 fails { Problem } {
   std.text.parse_u64(args[i]) catch { _ => fail Problem { text: USAGE } }
 }
 
-fn play(seed: u64, seconds: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+fn play(seed: u64, seconds: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
   let start = std.perf.now_ns()
   let end = if seconds == 0 { std.u64.MAX } else { start + seconds * SECOND }
   let story = Story.new(seed, start)

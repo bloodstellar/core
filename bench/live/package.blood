@@ -4,7 +4,6 @@ Package {
   entry: "live_demo.main"
   deps: [
     Dep { name: "stellar.xdr" }
-    Dep { name: "stellar.live", allow_ffi: true, caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty] }
+    Dep { name: "stellar.live", caps: [.Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty] }
   ]
-  ffi: Ffi {}
 }

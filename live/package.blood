@@ -9,7 +9,5 @@ Package {
     Dep { name: "stellar.scp" }
     Dep { name: "stellar.overlay" }
   ]
-  caps: [.Env, .Net, .Process, .Random, .Stdio, .Tty]
-  test_caps: [.Fs]
-  ffi: Ffi {}
+  caps: [.Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty]
 }

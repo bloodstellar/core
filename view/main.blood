@@ -6,7 +6,7 @@ const MOST_SECONDS: u64 = 1_000_000
 const PATIENCE: u64 = 40_000_000
 
 /// Shows a network as one of its nodes tells of it, or prints that, one line for each piece of news.
-pub fn main() needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+pub fn main() needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
   let arguments = std.os.args()
   let as_text = !arguments.is_empty() && arguments[0] == "text"
   let at: u64 = if as_text { 1 } else { 0 }
@@ -29,7 +29,12 @@ pub fn main() needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Process, st
     }
     let seconds = if arguments.len() > 2 { std.text.parse_u64(arguments[2]) ?? 0 } else { 60 }
     if seconds > 0 && seconds <= MOST_SECONDS {
-      print(network, rest(arguments, 3), seconds)
+      print(network, rest(arguments, 3), seconds) catch {
+        e => {
+          std.sys.Stdio.eprintln("cannot watch a connection: $e")
+          std.sys.Process.exit(1)
+        },
+      }
       return
     }
   }
@@ -39,18 +44,18 @@ pub fn main() needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Process, st
 
 fn rest(arguments: Vec<str>, from: u64) -> Vec<str> { arguments.slice(std.num.min(from, arguments.len()), arguments.len()) }
 
-fn show(network: stellar.live.Network, name: str, peers: Vec<str>) needs { std.os.Libc, std.sys.Dns, std.sys.Env, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+fn show(network: stellar.live.Network, name: str, peers: Vec<str>) needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
   let stage = stellar.live.Stage.open(name, false)?
   defer stage.close()
-  let feed = stellar.live.Feed.open(network, peers.clone())
+  let feed = stellar.live.Feed.open(network, peers.clone())?
   defer feed.close()
   while stage.turn(std.perf.now_ns())? {
     if feed.next(PATIENCE) is .Some(news) { stage.hear(news) }
   }
 }
 
-fn print(network: stellar.live.Network, peers: Vec<str>, seconds: u64) needs { std.os.Libc, std.sys.Dns, std.sys.Random, std.sys.Stdio } {
-  let feed = stellar.live.Feed.open(network, peers.clone())
+fn print(network: stellar.live.Network, peers: Vec<str>, seconds: u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+  let feed = stellar.live.Feed.open(network, peers.clone())?
   let end = std.perf.now_ns() + seconds * 1_000_000_000
   loop {
     let now = std.perf.now_ns()

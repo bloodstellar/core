@@ -5,6 +5,9 @@
 - `follow` no longer needs more memory the longer it runs. It forgets what its files have as well every 64 ledgers, which takes less time than one ledger, and begins with 0.2 GB less.
 - `follow` no longer stops at a ledger in which one order goes through more than about a hundred offers.
 - `follow` tells programs that ask for ledgers out of range so in the words of the official server.
+- `stellar.live`, `follow`, `live` and `watch` use the system through the services of Blood alone. In your `package.blood`, take out the `allow_ffi` of `stellar.live` and add `.Fs` to its `caps`. `Feed.open` and `Feed.beside` can now fail, with `std.sys.IoError`.
+- `watch` takes names of hosts, not only their addresses.
+- The compiled contracts for tests and benchmarks are not in the repository any more. `sh tools/contracts.sh` gets them and checks their hashes.
 - `stellar.apply` has `Ledger.forget` in place of `Ledger.emptied`, and `Ledger.foresee` can look at more offers.
 
 ## 0.5.0 (2027-01-01)

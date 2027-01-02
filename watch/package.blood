@@ -3,5 +3,4 @@ Package {
   version: "0.5.0"
   entry: "watch.main"
   deps: [Dep { name: "stellar.xdr" }, Dep { name: "stellar.overlay" }]
-  ffi: Ffi {}
 }
