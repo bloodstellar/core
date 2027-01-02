@@ -71,21 +71,26 @@ fn entry_of(body: [u8]) -> stellar.xdr.LedgerEntry fails { Problem } {
   stellar.xdr.LedgerEntry.decode(body[4..]) catch { why => fail Problem { text: "an entry of a bucket: $why" } }
 }
 
-/// Makes a ledger forget every entry that the buckets have as well.
-pub fn renew(mut ledger: stellar.apply.Ledger, buckets: stellar.buckets.Buckets, move older: Past) -> Past needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
-  let past = Past.of(buckets, .Some(older))?
-  let next = ledger.emptied()
-  past.begin(mut next)?
-  ledger = next
-  past
+/// Makes a ledger forget every entry that it can get from the buckets as well.
+pub fn renew(mut ledger: stellar.apply.Ledger, buckets: stellar.buckets.Buckets, move older: Past) -> Past needs { stellar.buckets.Store } fails { Problem } {
+  ledger.forget()
+  Past.of(buckets, .Some(older))?
 }
 
 /// Gives a new ledger what it has to have from the start, and lets it ask for the rest.
 pub fn Past.begin(p: Past, mut ledger: stellar.apply.Ledger) needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
   for kind in PINNED {
-    for entry in p.all(kind)? { ledger.put(entry.clone()) catch { why => fail Problem { text: "an entry of a bucket: $why" } } }
+    let walks = p.walks(kind)?
+    while next_of(walks) is .Some(at) {
+      if stellar.xdr.load_i32(walks[at].body(), 0) != GONE {
+        let entry = entry_of(walks[at].body())?
+        ledger.put(entry) catch { why => fail Problem { text: "an entry of a bucket: $why" } }
+        // or else the ledger keeps room to undo a million entries
+        ledger.settle()
+      }
+      pass(mut walks, at)?
+    }
   }
-  ledger.settle()
   ledger.wake() catch { stellar.apply.Error.Broken(why) => fail Problem { text: why } }
   ledger.make_partial(p.size_of_data()?)
 }
@@ -100,6 +105,7 @@ pub fn Past.close(
 ) -> Vec<stellar.xdr.TransactionResultPair> needs { stellar.buckets.Store, stellar.apply.Contracts } fails { Problem } {
   let seq = ledger.header.ledger_seq + 1
   let keys = ledger.foresee(order) catch { stellar.apply.Error.Broken(why) => fail Problem { text: "the transactions of ledger $seq: $why" } }
+  let offers = stellar.apply.LIKELY_OFFERS
   for _ in 0..MOST_TRIES {
     for key in keys {
       let (entry, archived) = p.find(key)?
@@ -109,22 +115,14 @@ pub fn Past.close(
       stellar.apply.Error.Broken(why) => {
         if !ledger.is_lacking() { fail Problem { text: "ledger $seq cannot close: $why" } }
         keys = ledger.lacks() catch { stellar.apply.Error.Broken(more) => fail Problem { text: "ledger $seq cannot close: $more" } }
+        // an order may go through hundreds of offers, and meets the next one only after this one is there
+        offers = offers.saturating_mul(2)
+        keys.append_move(ledger.foresee(order, offers) catch { stellar.apply.Error.Broken(more) => fail Problem { text: "ledger $seq cannot close: $more" } })
         continue
       },
     }
   }
   fail Problem { text: "ledger $seq asks for more each time, at last for ${keys.len()} entries" }
-}
-
-// the newest form of each entry of a kind
-fn Past.all(p: Past, kind: i32) -> Vec<stellar.xdr.LedgerEntry> needs { stellar.buckets.Store } fails { Problem } {
-  let found: Vec<stellar.xdr.LedgerEntry> = []
-  let walks = p.walks(kind)?
-  while next_of(walks) is .Some(at) {
-    if stellar.xdr.load_i32(walks[at].body(), 0) != GONE { found.push(entry_of(walks[at].body())?) }
-    pass(mut walks, at)?
-  }
-  found
 }
 
 fn Past.size_of_data(p: Past) -> u64 needs { stellar.buckets.Store } fails { Problem } {

@@ -6,9 +6,9 @@ const MAINNET: str = "https://history.stellar.org/prd/core-live/core_live_001"
 // how large two buckets may be together to be merged in memory
 const ROOM: u64 = 64 << 20
 
-// Every ledger of mainnet leaves about a thousand entries in memory. After so many it is cheaper to
-// read again what is needed.
-const FORGETS: u32 = 2000
+// Every ledger of mainnet leaves up to a few thousand entries in memory, for the most part of contracts
+// that nobody pays for any more. To forget them takes less time than one ledger.
+const FORGETS: u32 = 64
 
 const MOST_FILE: u64 = 1 << 30
 const SECOND: u64 = 1_000_000_000

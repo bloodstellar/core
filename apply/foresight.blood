@@ -1,10 +1,12 @@
 namespace stellar.apply
 
-// Offers that one order is likely to meet at most. Each further one takes another try.
-const LIKELY_OFFERS: u64 = 24
+/// Offers that one order is likely to meet at most.
+pub const LIKELY_OFFERS: u64 = 24
 
 /// What some transactions will look up that the ledger does not know yet.
 struct Foresight {
+  // how many offers of each market to look at
+  offers: u64
   accounts: Set<stellar.xdr.PublicKey> = Set.new()
   lines: Set<LineKey> = Set.new()
   keys: Vec<stellar.xdr.LedgerKey> = []
@@ -23,7 +25,7 @@ fn Foresight.any_line(mut f: Foresight, l: Ledger, key: LineKey) { if !l.lines.k
 fn Foresight.market(mut f: Foresight, l: Ledger, selling: stellar.xdr.Asset, buying: stellar.xdr.Asset) {
   let .Some(slot) = l.books.index_of_opt(Pair { selling, buying }) else { return }
   let spots = l.spots[l.books.values_view()[slot]]
-  for i in 0..std.num.min(spots.len(), LIKELY_OFFERS) {
+  for i in 0..std.num.min(spots.len(), f.offers) {
     let seller = l.offers.rows[spots[spots.len() - 1 - i].at].value.seller_id
     f.account(l, seller)
     f.line(l, seller, selling)
@@ -113,9 +115,10 @@ fn Foresight.pool(mut f: Foresight, mut l: Ledger, owner: stellar.xdr.PublicKey,
 }
 
 /// The keys of what is likely to be looked up when these transactions run, and of every piece
-/// that their contracts name, other than what the ledger knows already.
-pub fn Ledger.foresee(mut l: Ledger, order: Vec<Tx>) -> Vec<stellar.xdr.LedgerKey> fails { Error } {
-  let f = Foresight {}
+/// that their contracts name, other than what the ledger knows already. `offers` is how many offers
+/// an order may meet, best ones first. Those that it meets beyond are only found one at a time.
+pub fn Ledger.foresee(mut l: Ledger, order: Vec<Tx>, offers: u64 = LIKELY_OFFERS) -> Vec<stellar.xdr.LedgerKey> fails { Error } {
+  let f = Foresight { offers }
   l.wanted.clear()
   let pieces: Set<Name> = Set.new()
   for tx in order {

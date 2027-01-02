@@ -9,15 +9,26 @@ pub fn Ledger.make_partial(mut l: Ledger, data_size: u64) {
   l.mark_partial(true)
 }
 
-/// A ledger at the same point that knows no entry yet. It takes over the room of the contracts,
-/// so the older one cannot go on.
-pub fn Ledger.emptied(l: Ledger) -> Ledger {
-  let next = Ledger.new(l.network, l.header.clone())
-  next.room = l.room
-  next.repairs = l.repairs.clone()
-  next.watched = l.watched
-  next.traced = l.traced
-  next
+/// Lets a partial ledger forget all that it has to ask for anyway, also what is gone. Whoever
+/// brings entries has to know by now what the ledger did to them.
+pub fn Ledger.forget(mut l: Ledger) {
+  let pieces: Table<Name, Piece> = Table.new()
+  for row in move std.mem.take(mut l.pieces.rows) {
+    if row.live && row.value.is_code() {
+      let name = Name { hash: std.crypto.sha256(row.value.key) }
+      let _ = pieces.add(name, row)
+    }
+  }
+  l.pieces = pieces
+  l.accounts = Table.new()
+  l.lines = Table.new()
+  l.data = Table.new()
+  l.claims = Table.new()
+  l.lives = Table.new()
+  l.archived = Table.new()
+  l.wanted.clear()
+  l.settle()
+  l.mark_partial(true)
 }
 
 priv fn Ledger.mark_partial(mut l: Ledger, partial: bool) {
